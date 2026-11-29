@@ -122,7 +122,11 @@ async fn drive(
     let mut admitted = [false; 3];
     tokio::pin!(shutdown);
     loop {
-        for outbound in state.reconcile(started.elapsed())? {
+        let now = started.elapsed();
+        if let Some(proposal) = state.propose_operation()? {
+            state.accept_operation(proposal, now)?;
+        }
+        for outbound in state.poll_operation(now)? {
             links[outbound.node]
                 .as_ref()
                 .context("native command has no original node channel")?
@@ -152,7 +156,8 @@ async fn drive(
             }
             result = &mut shutdown, if !stopping => {
                 result?;
-                state.request_shutdown(started.elapsed())?;
+                let proposal = state.propose_shutdown()?;
+                state.accept_shutdown(proposal, started.elapsed())?;
                 stopping = true;
             }
             accepted = listener.accept() => {
@@ -200,7 +205,8 @@ async fn drive(
                     continue;
                 }
             };
-            let response = state.observe(node, &incoming.message)?;
+            let proposal = state.propose_observation(node, &incoming.message)?;
+            let response = state.accept_observation(proposal)?;
             if let Some(response) = response {
                 if let Some(reply) = incoming.reply.take() {
                     reply

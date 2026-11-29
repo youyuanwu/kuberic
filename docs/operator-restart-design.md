@@ -688,14 +688,14 @@ store adapter cannot supply them on fube's behalf.
 
 Recommended increments:
 
-Start the first increment with the
-[handoff proposal/acceptance seam](move-forward-proposal.md#step-1-refactor-the-existing-fm-policy).
-This preserves in-memory standalone acceptance and current refusal behavior;
-it is preparatory work, not completion of the authority/core refactor.
+The [Step 1 fresh-session FM refactor](move-forward-proposal.md#step-1-refactor-the-existing-fm-policy)
+is complete for the existing volatile 3/2 profile: shared immutable planning,
+explicit in-memory acceptance and separate native effects preserve current
+refusal behavior. This does not complete durable authority or restart recovery.
 
 1. **Minimal authority and convergence:** add only the missing C/T, owner and
-   non-derivable fence/receipt fields to KubericSet. Extract the pure FM
-   decision core and validated `AuthorityView`; replace the autonomous
+   non-derivable fence/receipt fields to KubericSet. Use the shared pure FM
+   decision core through a validated `AuthorityView`; replace the autonomous
    Kubernetes `ProcessFm` path rather than adding persistence callbacks.
    Make watch/native-event/requeue reconciliation derive execution modes and
    progress through a single-object CAS gate, with read-only observers and

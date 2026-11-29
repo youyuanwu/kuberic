@@ -93,6 +93,33 @@ pub struct AppHostLossProposal {
     reconfiguration: Reconfiguration,
 }
 
+/// Final loss-reconfiguration evidence and an unaccepted fresh repair allocation.
+#[derive(Clone, Debug, PartialEq)]
+#[must_use]
+pub struct AppHostLossCompletionProposal {
+    authority: ProposalAuthority,
+    baseline: ConfigurationReply,
+    configuration: DoReconfiguration,
+    reconfiguration: Reconfiguration,
+    report: ReplicaUp,
+    repair: Repair,
+    completion: Outbound,
+    reply: ConfigurationReply,
+}
+
+/// An unaccepted native candidate recommendation and its frozen successor request.
+#[derive(Clone, Debug, PartialEq)]
+#[must_use]
+pub struct CandidateChangeProposal {
+    authority: ProposalAuthority,
+    node: usize,
+    report: Configuration,
+    request: DoReconfiguration,
+    configuration: DoReconfiguration,
+    target: usize,
+    reply: FailoverUnitReply,
+}
+
 /// A frozen admission request derived from actual native creation/build completions.
 #[derive(Clone, Debug, PartialEq)]
 #[must_use]
@@ -112,6 +139,66 @@ pub struct AdmissionCompletionProposal {
     predecessor_loss: Option<ReplicaUp>,
     completion: Outbound,
     reply: ConfigurationReply,
+}
+
+/// A native command selected without accepting intent or changing execution bookkeeping.
+#[derive(Clone, Debug, PartialEq)]
+#[must_use]
+pub struct OperationProposal {
+    authority: ProposalAuthority,
+    operation: Operation,
+    outbound: Outbound,
+    admission: Option<AdmissionProposal>,
+}
+
+/// Exact create/build/delete evidence, not yet recorded as completed native work.
+#[derive(Clone, Debug, PartialEq)]
+#[must_use]
+pub struct LifecycleCompletionProposal {
+    authority: ProposalAuthority,
+    request: Outbound,
+    completion: Outbound,
+    outcome: LifecycleCompletion,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum LifecycleCompletion {
+    Primary(Box<AddPrimaryReply>),
+    Build(Box<AddReplicaReply>),
+    RepairBuild(Box<AddReplicaReply>),
+    Delete(usize),
+    RepairDelete(usize),
+}
+
+/// Validated native evidence and any justified reply, awaiting explicit acceptance.
+#[derive(Clone, Debug, PartialEq)]
+#[must_use]
+pub struct ObservationProposal {
+    authority: ProposalAuthority,
+    observation: Outbound,
+    decision: ObservationDecision,
+    response: Option<Outbound>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum ObservationDecision {
+    NoChange,
+    NodeUp(Box<NodeUp>),
+    Bootstrap,
+    AppHostLoss(Box<AppHostLossProposal>),
+    CandidateChange(Box<CandidateChangeProposal>),
+    SwitchoverCompletion(Box<SwitchoverCompletionProposal>),
+    AdmissionCompletion(Box<AdmissionCompletionProposal>),
+    AppHostLossCompletion(Box<AppHostLossCompletionProposal>),
+    LifecycleCompletion(Box<LifecycleCompletionProposal>),
+}
+
+/// A shutdown decision frozen against completed Serving membership.
+#[derive(Clone, Debug, PartialEq)]
+#[must_use]
+pub struct ShutdownProposal {
+    authority: ProposalAuthority,
+    baseline: ConfigurationReply,
 }
 
 #[derive(Clone, Debug)]
@@ -143,7 +230,7 @@ impl PartialEq for Outbound {
 
 impl Eq for Outbound {}
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Operation {
     Primary,
     Build(usize),
@@ -394,8 +481,16 @@ impl State {
     }
 
     fn reconcile_inner(&mut self, now: Duration) -> Result<Vec<Outbound>> {
+        self.validate_time(now)?;
+        if let Some(proposal) = self.propose_operation()? {
+            self.accept_operation(proposal, now)?;
+        }
+        self.poll_operation(now)
+    }
+
+    fn validate_time(&self, now: Duration) -> Result<()> {
         self.healthy()?;
-        self.clock(now)?;
+        ensure!(now >= self.now, "FM clock moved backwards");
         if let Some(stopping) = self.stopping_at {
             ensure!(
                 self.phase() == Phase::Stopped
@@ -408,16 +503,22 @@ impl State {
                 now < Duration::from_millis(self.config.operation_timeout_ms),
                 "fresh node bootstrap timed out"
             );
-            return Ok(Vec::new());
         }
-        if self.pending.is_none() {
-            self.pending = self.next_operation()?.map(|(operation, outbound)| Pending {
-                operation,
-                outbound,
-                started: now,
-                sent: None,
-            });
+        Ok(())
+    }
+
+    /// Advances only local retry/timeout bookkeeping for an already accepted operation.
+    pub fn poll_operation(&mut self, now: Duration) -> Result<Vec<Outbound>> {
+        let result = self.poll_operation_inner(now);
+        if let Err(error) = &result {
+            self.fail(format!("{error:#}"));
         }
+        result
+    }
+
+    fn poll_operation_inner(&mut self, now: Duration) -> Result<Vec<Outbound>> {
+        self.validate_time(now)?;
+        self.clock(now)?;
         let Some(pending) = &mut self.pending else {
             return Ok(Vec::new());
         };
@@ -436,8 +537,14 @@ impl State {
         Ok(Vec::new())
     }
 
-    fn next_operation(&mut self) -> Result<Option<(Operation, Outbound)>> {
+    /// Selects a command from accepted authority and native evidence without mutation.
+    pub fn propose_operation(&self) -> Result<Option<OperationProposal>> {
+        self.healthy()?;
+        if self.pending.is_some() || self.phase() == Phase::Bootstrap {
+            return Ok(None);
+        }
         let generation = self.config.generation()?;
+        let mut admission = None;
         let (operation, node, message) = if self.stopping_at.is_some() {
             let Some(node) = (0..3)
                 .filter(|node| *node != self.primary)
@@ -455,7 +562,6 @@ impl State {
                 },
                 false,
             );
-            self.deleting[node] = true;
             (
                 Operation::Delete(node),
                 node,
@@ -530,7 +636,8 @@ impl State {
                     )?,
                 )
             } else {
-                let message = self.admission_message(&generation)?;
+                let (proposal, message) = self.admission_message(&generation)?;
+                admission = proposal;
                 (Operation::RepairConfigure, self.primary, message)
             }
         } else if self.primary_reply.is_none() {
@@ -563,12 +670,68 @@ impl State {
                 add_replica_message(&request, &generation)?,
             )
         } else if self.configured.is_none() {
-            let message = self.admission_message(&generation)?;
+            let (proposal, message) = self.admission_message(&generation)?;
+            admission = proposal;
             (Operation::Configure, self.primary, message)
         } else {
             return Ok(None);
         };
-        Ok(Some((operation, Outbound { node, message })))
+        Ok(Some(OperationProposal {
+            authority: self.proposal_authority()?,
+            operation,
+            outbound: Outbound { node, message },
+            admission,
+        }))
+    }
+
+    /// Freezes an eligible command; exact duplicates leave local retry clocks untouched.
+    pub fn accept_operation(&mut self, proposal: OperationProposal, now: Duration) -> Result<()> {
+        self.healthy()?;
+        ensure!(
+            proposal.authority == self.proposal_authority()?,
+            "operation proposal targets a different deployment or FM authority"
+        );
+        if let Some(pending) = &self.pending {
+            ensure!(
+                pending.operation == proposal.operation && pending.outbound == proposal.outbound,
+                "operation proposal differs from the retained native request"
+            );
+            if let Some(admission) = &proposal.admission {
+                ensure!(
+                    self.configuration.as_ref() == Some(&admission.configuration),
+                    "operation proposal differs from accepted admission"
+                );
+            }
+            return Ok(());
+        }
+        let expected = self
+            .propose_operation()?
+            .context("operation is no longer eligible")?;
+        ensure!(
+            proposal.operation == expected.operation
+                && proposal.outbound == expected.outbound
+                && (proposal.admission == expected.admission
+                    || (expected.admission.is_none()
+                        && proposal.admission.as_ref().is_some_and(|admission| {
+                            self.configuration.as_ref() == Some(&admission.configuration)
+                        }))),
+            "operation proposal differs from current authority or native evidence"
+        );
+        self.validate_time(now)?;
+        self.clock(now)?;
+        if let Some(admission) = proposal.admission {
+            self.accept_admission(admission)?;
+        }
+        if let Operation::Delete(node) = proposal.operation {
+            self.deleting[node] = true;
+        }
+        self.pending = Some(Pending {
+            operation: proposal.operation,
+            outbound: proposal.outbound,
+            started: now,
+            sent: None,
+        });
+        Ok(())
     }
 
     /// Returns no proposal until required native work completes, or if already accepted.
@@ -662,23 +825,25 @@ impl State {
         Ok(())
     }
 
-    fn admission_message(&mut self, generation: &GenerationHeader) -> Result<Message> {
-        if let Some(proposal) = self.propose_admission()? {
-            let message = do_reconfiguration_message(&proposal.configuration, generation)?;
-            self.accept_admission(proposal)?;
-            Ok(message)
-        } else {
-            Ok(do_reconfiguration_message(
-                self.configuration
-                    .as_ref()
-                    .context("missing accepted admission")?,
-                generation,
-            )?)
-        }
+    fn admission_message(
+        &self,
+        generation: &GenerationHeader,
+    ) -> Result<(Option<AdmissionProposal>, Message)> {
+        let proposal = self.propose_admission()?;
+        let configuration = proposal
+            .as_ref()
+            .map(|proposal| &proposal.configuration)
+            .or(self.configuration.as_ref())
+            .context("missing admission intent")?;
+        let message = do_reconfiguration_message(configuration, generation)?;
+        Ok((proposal, message))
     }
 
     pub fn observe(&mut self, node: usize, message: &Message) -> Result<Option<Message>> {
-        let result = self.observe_inner(node, message);
+        let result = (|| {
+            let proposal = self.propose_observation(node, message)?;
+            self.accept_observation(proposal)
+        })();
         if let Err(error) = &result {
             self.fail(format!("{error:#}"));
         }
@@ -718,10 +883,16 @@ impl State {
         Ok(action)
     }
 
-    fn observe_inner(&mut self, node: usize, message: &Message) -> Result<Option<Message>> {
+    /// Validates native evidence and plans replies/decisions without accepting any of them.
+    pub fn propose_observation(
+        &self,
+        node: usize,
+        message: &Message,
+    ) -> Result<ObservationProposal> {
         let action = self.native_action(node, message)?;
         let action = action.as_str();
         let generation = self.config.generation()?;
+        let mut decision = ObservationDecision::NoChange;
         let response = match action {
             "NodeUp" => {
                 let body = decode_node_up(message)?;
@@ -739,7 +910,7 @@ impl State {
                     "NodeUp changed the original node address, version or description"
                 );
                 let ack = NodeUpAck::fresh_activated(body.node.version.clone(), 0)?;
-                self.node_up[node] = Some(body);
+                decision = ObservationDecision::NodeUp(Box::new(body));
                 Some(node_up_ack_message(&ack, &generation)?)
             }
             "ReplicaUp" => {
@@ -752,16 +923,14 @@ impl State {
                     self.node_up[node].is_some(),
                     "ReplicaUp arrived before NodeUp"
                 );
-                if self
+                let retired = self
                     .retired_losses
                     .iter()
-                    .any(|(source, original)| *source == node && original == &body)
+                    .any(|(source, original)| *source == node && original == &body);
+                if !retired && body.replicas.0.is_empty() && body.dropped.0.is_empty() && body.last
                 {
-                    return Ok(Some(replica_up_reply_message(&body, &generation)?));
-                }
-                if body.replicas.0.is_empty() && body.dropped.0.is_empty() && body.last {
-                    self.bootstrapped[node] = true;
-                } else {
+                    decision = ObservationDecision::Bootstrap;
+                } else if !retired {
                     self.validate_app_host_loss_report(node, &body)?;
                     let report = &body.dropped.0[0];
                     if self.deleting[node]
@@ -775,7 +944,7 @@ impl State {
                             "dropped inventory changed the retained deletion epoch"
                         );
                     } else if let Some(proposal) = self.propose_app_host_loss(node, &body)? {
-                        self.accept_app_host_loss(proposal)?;
+                        decision = ObservationDecision::AppHostLoss(Box::new(proposal));
                     }
                 }
                 Some(replica_up_reply_message(&body, &generation)?)
@@ -849,71 +1018,163 @@ impl State {
             "ChangeConfiguration" => {
                 let (body, owner) = decode_change_configuration(message)?;
                 ensure!(owner == Owner::Fm, "foreign candidate-change owner");
-                let reply = self.change_configuration(node, body)?;
-                Some(change_configuration_reply_message(&reply, &generation)?)
+                let reply = if let Some(proposal) = self.propose_candidate_change(node, &body)? {
+                    let reply = change_configuration_reply_message(&proposal.reply, &generation)?;
+                    decision = ObservationDecision::CandidateChange(Box::new(proposal));
+                    reply
+                } else {
+                    change_configuration_reply_message(
+                        &self
+                            .retained_candidate_change(node, &body)
+                            .context("missing retained candidate acknowledgement")?
+                            .reply,
+                        &generation,
+                    )?
+                };
+                Some(reply)
             }
             "AddPrimaryReply"
             | "AddReplicaReply"
             | "DoReconfigurationReply"
             | "DeleteReplicaReply" => {
-                if self.completion_seen(node, action, message) {
-                    return Ok(None);
-                }
-                if action == "DoReconfigurationReply" {
+                let retained = self.completion_seen(node, action, message);
+                let retired = if !retained && action == "DoReconfigurationReply" {
                     let (reply, owner) = decode_do_reconfiguration_reply(message)?;
                     ensure!(owner == Owner::Fm, "foreign configuration completion owner");
-                    if self.candidate_changes.iter().any(|change| {
+                    self.candidate_changes.iter().any(|change| {
                         change.node == node
                             && Self::loss_completion_matches(&reply, &change.request.configuration)
-                    }) {
-                        return Ok(None);
-                    }
-                }
-                if action == "DoReconfigurationReply"
-                    && self.pending.as_ref().is_some_and(|pending| {
-                        matches!(pending.operation, Operation::Switchover(_))
                     })
-                {
-                    let proposal = self
-                        .propose_switchover_completion(node, message)?
-                        .context("missing unaccepted handoff completion")?;
-                    self.accept_switchover_completion(proposal)?;
-                } else if action == "DoReconfigurationReply"
-                    && self.reconfiguration.is_none()
-                    && self.pending.as_ref().is_some_and(|pending| {
-                        matches!(
-                            pending.operation,
-                            Operation::Configure | Operation::RepairConfigure
-                        )
-                    })
-                {
-                    let proposal = self
-                        .propose_admission_completion(node, message)?
-                        .context("missing unaccepted admission completion")?;
-                    self.accept_admission_completion(proposal)?;
                 } else {
-                    self.complete(node, action, message)?;
-                    self.record_completion(node, action, message);
-                    self.pending = None;
+                    false
+                };
+                if !retained && !retired {
+                    if action == "DoReconfigurationReply"
+                        && self.pending.as_ref().is_some_and(|pending| {
+                            matches!(pending.operation, Operation::Switchover(_))
+                        })
+                    {
+                        let proposal = self
+                            .propose_switchover_completion(node, message)?
+                            .context("missing unaccepted handoff completion")?;
+                        decision = ObservationDecision::SwitchoverCompletion(Box::new(proposal));
+                    } else if action == "DoReconfigurationReply"
+                        && self.reconfiguration.is_none()
+                        && self.pending.as_ref().is_some_and(|pending| {
+                            matches!(
+                                pending.operation,
+                                Operation::Configure | Operation::RepairConfigure
+                            )
+                        })
+                    {
+                        let proposal = self
+                            .propose_admission_completion(node, message)?
+                            .context("missing unaccepted admission completion")?;
+                        decision = ObservationDecision::AdmissionCompletion(Box::new(proposal));
+                    } else if action == "DoReconfigurationReply"
+                        && self.reconfiguration.is_some()
+                        && self.pending.as_ref().is_some_and(|pending| {
+                            matches!(pending.operation, Operation::Configure)
+                        })
+                    {
+                        let proposal = self
+                            .propose_app_host_loss_completion(node, message)?
+                            .context("missing unaccepted application-loss completion")?;
+                        decision = ObservationDecision::AppHostLossCompletion(Box::new(proposal));
+                    } else {
+                        let proposal = self
+                            .propose_lifecycle_completion(node, message)?
+                            .context("missing unaccepted lifecycle completion")?;
+                        decision = ObservationDecision::LifecycleCompletion(Box::new(proposal));
+                    }
                 }
                 None
             }
             _ => bail!("unsupported external-FM action: {action}"),
         };
-        Ok(response)
+        Ok(ObservationProposal {
+            authority: self.proposal_authority()?,
+            observation: Outbound {
+                node,
+                message: message.clone(),
+            },
+            decision,
+            response: response.map(|message| Outbound { node, message }),
+        })
     }
 
-    fn change_configuration(
-        &mut self,
+    /// Records/accepts current evidence before returning its justified native reply.
+    pub fn accept_observation(&mut self, proposal: ObservationProposal) -> Result<Option<Message>> {
+        self.healthy()?;
+        ensure!(
+            proposal.authority == self.proposal_authority()?,
+            "observation proposal targets a different deployment or FM authority"
+        );
+        let expected =
+            self.propose_observation(proposal.observation.node, &proposal.observation.message)?;
+        ensure!(
+            proposal.response == expected.response,
+            "observation proposal changed its justified native response"
+        );
+        if expected.decision != ObservationDecision::NoChange {
+            ensure!(
+                proposal == expected,
+                "observation proposal differs from current native evidence"
+            );
+            match proposal.decision {
+                ObservationDecision::NoChange => {}
+                ObservationDecision::NodeUp(body) => {
+                    self.node_up[proposal.observation.node] = Some(*body)
+                }
+                ObservationDecision::Bootstrap => {
+                    self.bootstrapped[proposal.observation.node] = true
+                }
+                ObservationDecision::AppHostLoss(proposal) => {
+                    self.accept_app_host_loss(*proposal)?
+                }
+                ObservationDecision::CandidateChange(proposal) => {
+                    self.accept_candidate_change(*proposal)?
+                }
+                ObservationDecision::SwitchoverCompletion(proposal) => {
+                    self.accept_switchover_completion(*proposal)?
+                }
+                ObservationDecision::AdmissionCompletion(proposal) => {
+                    self.accept_admission_completion(*proposal)?
+                }
+                ObservationDecision::AppHostLossCompletion(proposal) => {
+                    self.accept_app_host_loss_completion(*proposal)?
+                }
+                ObservationDecision::LifecycleCompletion(proposal) => {
+                    self.accept_lifecycle_completion(*proposal)?
+                }
+            }
+        }
+        Ok(expected.response.map(|response| response.message))
+    }
+
+    fn retained_candidate_change(
+        &self,
         node: usize,
-        report: Configuration,
-    ) -> Result<FailoverUnitReply> {
-        if let Some(previous) = self
-            .candidate_changes
+        report: &Configuration,
+    ) -> Option<&CandidateChange> {
+        self.candidate_changes
             .iter()
-            .find(|change| change.node == node && change.report == report)
-        {
-            return Ok(previous.reply.clone());
+            .find(|change| change.node == node && change.report == *report)
+    }
+
+    /// Validates the native recommendation without allocating an epoch or resetting retries.
+    pub fn propose_candidate_change(
+        &self,
+        node: usize,
+        report: &Configuration,
+    ) -> Result<Option<CandidateChangeProposal>> {
+        self.healthy()?;
+        ensure!(
+            node < self.config.nodes.len() && !self.disconnected[node] && self.bootstrapped[node],
+            "foreign, disconnected or unregistered candidate-change source"
+        );
+        if self.retained_candidate_change(node, report).is_some() {
+            return Ok(None);
         }
         let Some(Reconfiguration::Failover(candidate)) = self.reconfiguration else {
             bail!("candidate change requires an active Primary failover");
@@ -1014,13 +1275,48 @@ impl State {
             unit: next.configuration.unit.clone(),
             error: 0,
         };
+        Ok(Some(CandidateChangeProposal {
+            authority: self.proposal_authority()?,
+            node,
+            report: report.clone(),
+            request: request.clone(),
+            configuration: next,
+            target: selected,
+            reply,
+        }))
+    }
+
+    /// Accepts current intent or an exact retained decision without restarting its work.
+    pub fn accept_candidate_change(&mut self, proposal: CandidateChangeProposal) -> Result<()> {
+        self.healthy()?;
+        ensure!(
+            proposal.authority == self.proposal_authority()?,
+            "candidate-change proposal targets a different deployment or FM authority"
+        );
+        if let Some(expected) = self.propose_candidate_change(proposal.node, &proposal.report)? {
+            ensure!(
+                proposal == expected,
+                "candidate-change proposal differs from current native intent or recommendation"
+            );
+        } else {
+            let previous = self
+                .retained_candidate_change(proposal.node, &proposal.report)
+                .context("missing retained candidate decision")?;
+            ensure!(
+                previous.request == proposal.request && previous.reply == proposal.reply,
+                "candidate-change proposal differs from the retained request or acknowledgement"
+            );
+            return Ok(());
+        }
         let outbound = Outbound {
-            node: selected,
-            message: do_reconfiguration_message(&next, &self.config.generation()?)?,
+            node: proposal.target,
+            message: do_reconfiguration_message(
+                &proposal.configuration,
+                &self.config.generation()?,
+            )?,
         };
-        let previous = request.clone();
-        self.configuration = Some(next);
-        self.reconfiguration = Some(Reconfiguration::Failover(selected));
+        self.configuration = Some(proposal.configuration);
+        self.reconfiguration = Some(Reconfiguration::Failover(proposal.target));
         self.pending = Some(Pending {
             operation: Operation::Configure,
             outbound,
@@ -1031,12 +1327,12 @@ impl State {
             self.candidate_changes.pop_front();
         }
         self.candidate_changes.push_back(CandidateChange {
-            node,
-            report,
-            request: previous,
-            reply: reply.clone(),
+            node: proposal.node,
+            report: proposal.report,
+            request: proposal.request,
+            reply: proposal.reply,
         });
-        Ok(reply)
+        Ok(())
     }
 
     fn loss_completion_matches(reply: &ConfigurationReply, request: &Configuration) -> bool {
@@ -1108,6 +1404,128 @@ impl State {
             replica.previous_role = NativeReplicaRole::None;
         }
         expected
+    }
+
+    /// Plans completion and repair allocation without advancing Primary, membership or retries.
+    pub fn propose_app_host_loss_completion(
+        &self,
+        node: usize,
+        message: &Message,
+    ) -> Result<Option<AppHostLossCompletionProposal>> {
+        let action = self.native_action(node, message)?;
+        ensure!(
+            action == "DoReconfigurationReply",
+            "application-loss completion requires a final configuration reply"
+        );
+        if self.completion_seen(node, &action, message) {
+            return Ok(None);
+        }
+        let pending = self
+            .pending
+            .as_ref()
+            .context("unsolicited native completion")?;
+        ensure!(
+            matches!(pending.operation, Operation::Configure),
+            "completion does not target retained loss reconfiguration"
+        );
+        ensure!(
+            node == pending.outbound.node,
+            "completion came from the wrong original channel"
+        );
+        let reconfiguration = self
+            .reconfiguration
+            .context("missing loss reconfiguration")?;
+        ensure!(
+            self.repair.is_none(),
+            "loss completion cannot replace existing repair work"
+        );
+        let configuration = self
+            .configuration
+            .as_ref()
+            .context("missing frozen configuration")?;
+        let (reply, owner) = decode_do_reconfiguration_reply(message)?;
+        ensure!(
+            owner == Owner::Fm && reply.error == 0,
+            "DoReconfigurationReply failed with native error {}",
+            reply.error
+        );
+        let request = &configuration.configuration;
+        ensure!(
+            Self::loss_completion_matches(&reply, request),
+            "loss reconfiguration completion differs from the retained epoch, quorum or original membership"
+        );
+        if matches!(reconfiguration, Reconfiguration::RemoveSecondary(_)) {
+            let mut expected = Self::completion_membership(request);
+            expected
+                .replicas
+                .0
+                .retain(|replica| replica.current_role.is_active());
+            ensure!(
+                expected
+                    .replicas
+                    .0
+                    .iter()
+                    .all(|replica| { reply.replicas.0.iter().any(|actual| actual == replica) }),
+                "secondary removal changed the admitted primary or survivor endpoints"
+            );
+        }
+        let (lost, report) = self
+            .losses
+            .iter()
+            .enumerate()
+            .find_map(|(node, report)| report.as_ref().map(|report| (node, report)))
+            .context("missing failed replica")?;
+        Ok(Some(AppHostLossCompletionProposal {
+            authority: self.proposal_authority()?,
+            baseline: self
+                .configured
+                .as_ref()
+                .context("missing loss base")?
+                .clone(),
+            configuration: configuration.clone(),
+            reconfiguration,
+            report: report.clone(),
+            repair: self.fresh_repair(lost)?,
+            completion: Outbound {
+                node,
+                message: message.clone(),
+            },
+            reply,
+        }))
+    }
+
+    /// Revalidates completion/allocation together; exact retained duplicates preserve newer work.
+    pub fn accept_app_host_loss_completion(
+        &mut self,
+        proposal: AppHostLossCompletionProposal,
+    ) -> Result<()> {
+        self.healthy()?;
+        ensure!(
+            proposal.authority == self.proposal_authority()?,
+            "application-loss completion proposal targets a different deployment or FM authority"
+        );
+        if let Some(expected) = self.propose_app_host_loss_completion(
+            proposal.completion.node,
+            &proposal.completion.message,
+        )? {
+            ensure!(
+                proposal == expected,
+                "application-loss completion proposal differs from current membership, intent or repair allocation"
+            );
+            if let Reconfiguration::Failover(candidate) = proposal.reconfiguration {
+                self.primary = candidate;
+            }
+            self.configured = Some(proposal.reply);
+            self.reconfiguration = None;
+            self.repair = Some(proposal.repair);
+            self.record_completion(
+                proposal.completion.node,
+                "DoReconfigurationReply",
+                &proposal.completion.message,
+            );
+            self.pending = None;
+        }
+        Ok(())
     }
 
     /// Validates final admission evidence without updating membership or repair identities.
@@ -1348,7 +1766,23 @@ impl State {
         Ok(())
     }
 
-    fn complete(&mut self, node: usize, action: &str, message: &Message) -> Result<()> {
+    /// Validates actual lifecycle completion without recording outcomes or clearing requests.
+    pub fn propose_lifecycle_completion(
+        &self,
+        node: usize,
+        message: &Message,
+    ) -> Result<Option<LifecycleCompletionProposal>> {
+        let action = self.native_action(node, message)?;
+        ensure!(
+            matches!(
+                action.as_str(),
+                "AddPrimaryReply" | "AddReplicaReply" | "DeleteReplicaReply"
+            ),
+            "lifecycle completion requires a create, build or delete reply"
+        );
+        if self.completion_seen(node, &action, message) {
+            return Ok(None);
+        }
         let pending = self
             .pending
             .as_ref()
@@ -1357,10 +1791,10 @@ impl State {
             node == pending.outbound.node,
             "completion came from the wrong original channel"
         );
-        match (pending.operation, action) {
+        let outcome = match (pending.operation, action.as_str()) {
             (Operation::RepairBuild(target), "AddReplicaReply") => {
                 let (reply, owner) = decode_add_replica_reply(message)?;
-                let repair = self.repair.as_mut().context("missing retained repair")?;
+                let repair = self.repair.as_ref().context("missing retained repair")?;
                 ensure!(
                     owner == Owner::Fm
                         && reply.error == 0
@@ -1383,7 +1817,7 @@ impl State {
                         && !reply.replica.replication_endpoint.is_empty(),
                     "repair build did not complete the exact fresh Ready Idle"
                 );
-                repair.built = Some(reply);
+                LifecycleCompletion::RepairBuild(Box::new(reply))
             }
             (Operation::Primary, "AddPrimaryReply") | (Operation::Build(_), "AddReplicaReply") => {
                 let (reply, owner) = if action == "AddPrimaryReply" {
@@ -1423,52 +1857,10 @@ impl State {
                     "completion is not the exact Ready primary or built Idle"
                 );
                 if target == self.primary {
-                    self.primary_reply = Some(reply);
+                    LifecycleCompletion::Primary(Box::new(reply))
                 } else {
-                    self.builds.push(reply);
+                    LifecycleCompletion::Build(Box::new(reply))
                 }
-            }
-            (Operation::Configure, "DoReconfigurationReply") => {
-                let (reply, owner) = decode_do_reconfiguration_reply(message)?;
-                ensure!(
-                    owner == Owner::Fm && reply.error == 0,
-                    "DoReconfigurationReply failed with native error {}",
-                    reply.error
-                );
-                let request = &self
-                    .configuration
-                    .as_ref()
-                    .context("missing frozen configuration")?
-                    .configuration;
-                let reconfiguration = self
-                    .reconfiguration
-                    .context("missing loss reconfiguration")?;
-                let mut expected = Self::completion_membership(request);
-                expected
-                    .replicas
-                    .0
-                    .retain(|replica| replica.current_role.is_active());
-                ensure!(
-                    Self::loss_completion_matches(&reply, request),
-                    "loss reconfiguration completion differs from the retained epoch, quorum or original membership"
-                );
-                match reconfiguration {
-                    Reconfiguration::Failover(candidate) => self.primary = candidate,
-                    Reconfiguration::RemoveSecondary(_) => ensure!(
-                        expected.replicas.0.iter().all(|replica| {
-                            reply.replicas.0.iter().any(|actual| actual == replica)
-                        }),
-                        "secondary removal changed the admitted primary or survivor endpoints"
-                    ),
-                }
-                self.reconfiguration = None;
-                let lost = self
-                    .losses
-                    .iter()
-                    .position(Option::is_some)
-                    .context("missing failed replica")?;
-                self.repair = Some(self.fresh_repair(lost)?);
-                self.configured = Some(reply);
             }
             (Operation::Delete(target) | Operation::RepairDelete(target), "DeleteReplicaReply") => {
                 let (reply, owner) = decode_delete_replica_reply(message)?;
@@ -1483,15 +1875,68 @@ impl State {
                     "deletion completion differs from the exact original replica"
                 );
                 if matches!(pending.operation, Operation::RepairDelete(_)) {
-                    self.repair
-                        .as_mut()
-                        .context("missing retained repair")?
-                        .deleted = true;
+                    ensure!(self.repair.is_some(), "missing retained repair");
+                    LifecycleCompletion::RepairDelete(target)
                 } else {
-                    self.deleted[target] = true;
+                    LifecycleCompletion::Delete(target)
                 }
             }
             _ => bail!("unexpected {action} for the retained native operation"),
+        };
+        Ok(Some(LifecycleCompletionProposal {
+            authority: self.proposal_authority()?,
+            request: pending.outbound.clone(),
+            completion: Outbound {
+                node,
+                message: message.clone(),
+            },
+            outcome,
+        }))
+    }
+
+    /// Records current lifecycle evidence; retained exact replies cannot clear later work.
+    pub fn accept_lifecycle_completion(
+        &mut self,
+        proposal: LifecycleCompletionProposal,
+    ) -> Result<()> {
+        self.healthy()?;
+        ensure!(
+            proposal.authority == self.proposal_authority()?,
+            "lifecycle completion targets a different deployment or FM authority"
+        );
+        if let Some(expected) = self
+            .propose_lifecycle_completion(proposal.completion.node, &proposal.completion.message)?
+        {
+            ensure!(
+                proposal == expected,
+                "lifecycle completion differs from the current exact request"
+            );
+            let action = wire::action(&proposal.completion.message).map_err(anyhow::Error::msg)?;
+            match proposal.outcome {
+                LifecycleCompletion::Primary(reply) => self.primary_reply = Some(*reply),
+                LifecycleCompletion::Build(reply) => self.builds.push(*reply),
+                LifecycleCompletion::RepairBuild(reply) => {
+                    self.repair
+                        .as_mut()
+                        .context("missing retained repair")?
+                        .built = Some(*reply);
+                }
+                LifecycleCompletion::Delete(node) => self.deleted[node] = true,
+                LifecycleCompletion::RepairDelete(node) => {
+                    let repair = self.repair.as_mut().context("missing retained repair")?;
+                    ensure!(
+                        repair.node == node,
+                        "repair deletion changed its retained target"
+                    );
+                    repair.deleted = true;
+                }
+            }
+            self.record_completion(
+                proposal.completion.node,
+                &action,
+                &proposal.completion.message,
+            );
+            self.pending = None;
         }
         Ok(())
     }
@@ -1890,19 +2335,47 @@ impl State {
 
     pub fn request_shutdown(&mut self, now: Duration) -> Result<()> {
         let result = (|| {
-            self.healthy()?;
-            self.clock(now)?;
-            ensure!(
-                self.phase() == Phase::Serving,
-                "shutdown before initial create completes requires external node teardown"
-            );
-            self.stopping_at = Some(now);
-            Ok(())
+            let proposal = self.propose_shutdown()?;
+            self.accept_shutdown(proposal, now)
         })();
         if let Err(error) = &result {
             self.fail(format!("{error:#}"));
         }
         result
+    }
+
+    pub fn propose_shutdown(&self) -> Result<ShutdownProposal> {
+        self.healthy()?;
+        ensure!(
+            self.phase() == Phase::Serving,
+            "shutdown before initial create completes requires external node teardown"
+        );
+        Ok(ShutdownProposal {
+            authority: self.proposal_authority()?,
+            baseline: self
+                .configured
+                .as_ref()
+                .context("missing shutdown membership")?
+                .clone(),
+        })
+    }
+
+    pub fn accept_shutdown(&mut self, proposal: ShutdownProposal, now: Duration) -> Result<()> {
+        self.healthy()?;
+        ensure!(
+            proposal.authority == self.proposal_authority()?
+                && self.configured.as_ref() == Some(&proposal.baseline),
+            "shutdown proposal differs from current FM authority or completed membership"
+        );
+        if self.stopping_at.is_none() {
+            ensure!(
+                proposal == self.propose_shutdown()?,
+                "shutdown proposal is no longer eligible"
+            );
+            self.clock(now)?;
+            self.stopping_at = Some(now);
+        }
+        Ok(())
     }
 
     pub fn disconnected(&mut self, node: usize) -> Result<()> {

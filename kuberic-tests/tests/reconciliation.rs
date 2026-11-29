@@ -9,16 +9,432 @@ use kuberic_fm::{Phase, State};
 
 use support::*;
 
+fn accept_planned_observation(
+    state: &mut State,
+    node: usize,
+    message: &furpc::Message,
+) -> Option<furpc::Message> {
+    let unchanged = state.status();
+    let proposal = state.propose_observation(node, message).unwrap();
+    assert_eq!(state.propose_observation(node, message).unwrap(), proposal);
+    assert_eq!(state.status(), unchanged);
+    let response = state.accept_observation(proposal.clone()).unwrap();
+    let accepted = state.status();
+    let duplicate = state.accept_observation(proposal).unwrap();
+    match (&response, &duplicate) {
+        (Some(response), Some(duplicate)) => assert_message_eq(response, duplicate),
+        (None, None) => {}
+        _ => panic!("duplicate native observation changed its reply"),
+    }
+    assert_eq!(state.status(), accepted);
+    response
+}
+
+#[test]
+fn explicit_standalone_acceptance_preserves_fresh_lifecycle_and_owned_shutdown() {
+    let config = config();
+    let mut state = State::new(config.clone()).unwrap();
+    assert!(state.propose_operation().unwrap().is_none());
+    assert!(state.poll_operation(Duration::ZERO).unwrap().is_empty());
+    for node in 0..3 {
+        assert!(accept_planned_observation(&mut state, node, &node_up(&config, node)).is_some());
+        assert!(state.propose_operation().unwrap().is_none());
+        let report = ReplicaUp {
+            last: true,
+            ..ReplicaUp::default()
+        };
+        assert!(accept_planned_observation(
+            &mut state,
+            node,
+            &replica_up_message(&report, Owner::Fm).unwrap(),
+        )
+        .is_some());
+    }
+    let mut completed = None;
+    for stage in 0..4 {
+        let now = Duration::from_millis(stage * 200);
+        let unchanged = state.status();
+        let proposal = state.propose_operation().unwrap().unwrap();
+        assert_eq!(state.propose_operation().unwrap(), Some(proposal.clone()));
+        assert_eq!(state.status(), unchanged);
+        assert!(state.poll_operation(now).unwrap().is_empty());
+        state.accept_operation(proposal.clone(), now).unwrap();
+        state
+            .accept_operation(
+                proposal,
+                now + Duration::from_millis(config.operation_timeout_ms - 1),
+            )
+            .unwrap();
+        let command = state.poll_operation(now).unwrap().pop().unwrap();
+        assert!(state
+            .poll_operation(now + Duration::from_millis(99))
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            state
+                .poll_operation(now + Duration::from_millis(100))
+                .unwrap(),
+            vec![command.clone()]
+        );
+        let reply = completion(&command.message);
+        assert!(state.status().service_endpoint.is_none());
+        if wire::action(&reply).unwrap() == "DoReconfigurationReply" {
+            completed = Some(decode_do_reconfiguration_reply(&reply).unwrap().0);
+        } else {
+            assert!(state
+                .propose_lifecycle_completion(command.node, &reply)
+                .unwrap()
+                .is_some());
+        }
+        assert!(accept_planned_observation(&mut state, command.node, &reply).is_none());
+    }
+    assert_eq!(state.phase(), Phase::Serving);
+    let unchanged = state.status();
+    let shutdown = state.propose_shutdown().unwrap();
+    assert_eq!(state.propose_shutdown().unwrap(), shutdown);
+    assert_eq!(state.status(), unchanged);
+    state
+        .accept_shutdown(shutdown.clone(), Duration::from_millis(800))
+        .unwrap();
+    state
+        .accept_shutdown(
+            shutdown,
+            Duration::from_millis(800 + config.shutdown_timeout_ms - 1),
+        )
+        .unwrap();
+    for stage in 0..3 {
+        let now = Duration::from_millis(800 + stage * 200);
+        let unchanged = state.status();
+        let proposal = state.propose_operation().unwrap().unwrap();
+        assert_eq!(state.propose_operation().unwrap(), Some(proposal.clone()));
+        assert_eq!(state.status(), unchanged);
+        let report = if stage == 0 {
+            let report = replica_up_message(
+                &current_app_host_loss(&config, completed.as_ref().unwrap(), 0),
+                Owner::Fm,
+            )
+            .unwrap();
+            assert!(state.propose_observation(0, &report).is_err());
+            assert_eq!(state.status(), unchanged);
+            Some(report)
+        } else {
+            None
+        };
+        assert!(state.poll_operation(now).unwrap().is_empty());
+        state.accept_operation(proposal.clone(), now).unwrap();
+        state.accept_operation(proposal, now).unwrap();
+        if let Some(report) = report {
+            assert!(state.propose_observation(0, &report).is_ok());
+        }
+        let command = state.poll_operation(now).unwrap().pop().unwrap();
+        let reply = completion(&command.message);
+        let unchanged = state.status();
+        let completion = state
+            .propose_lifecycle_completion(command.node, &reply)
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.status(), unchanged);
+        state
+            .accept_lifecycle_completion(completion.clone())
+            .unwrap();
+        state.accept_lifecycle_completion(completion).unwrap();
+        assert!(accept_planned_observation(&mut state, command.node, &reply).is_none());
+    }
+    assert_eq!(state.phase(), Phase::AwaitingNodeShutdown);
+    for node in 0..3 {
+        state.disconnected(node).unwrap();
+    }
+    assert_eq!(state.phase(), Phase::Stopped);
+}
+
+#[test]
+fn standalone_proposals_reject_foreign_scope_and_stale_native_operations() {
+    for changed in ["deployment", "fm_instance", "replica_instance"] {
+        let config = config();
+        let mut foreign = config.clone();
+        match changed {
+            "deployment" => foreign.deployment = "33333333-3333-4333-8333-333333333333".into(),
+            "fm_instance" => foreign.fm.identity.instance += 1,
+            "replica_instance" => foreign.nodes[1].replica_instance += 1,
+            _ => unreachable!(),
+        }
+        let mut state = State::new(config.clone()).unwrap();
+        bootstrap(&mut state, &config);
+        let operation = state.propose_operation().unwrap().unwrap();
+        state
+            .accept_operation(operation.clone(), Duration::ZERO)
+            .unwrap();
+        let pending = state.poll_operation(Duration::ZERO).unwrap().pop().unwrap();
+        let mut other = State::new(foreign.clone()).unwrap();
+        bootstrap(&mut other, &foreign);
+        let foreign_operation = other.propose_operation().unwrap().unwrap();
+        other
+            .accept_operation(foreign_operation.clone(), Duration::ZERO)
+            .unwrap();
+        let command = other.poll_operation(Duration::ZERO).unwrap().pop().unwrap();
+        let reply = completion(&command.message);
+        let lifecycle = other
+            .propose_lifecycle_completion(command.node, &reply)
+            .unwrap()
+            .unwrap();
+        let observation = other.propose_observation(command.node, &reply).unwrap();
+        let unchanged = state.status();
+        assert!(
+            state
+                .accept_operation(foreign_operation, Duration::ZERO)
+                .is_err(),
+            "{changed}"
+        );
+        assert!(
+            state.accept_lifecycle_completion(lifecycle).is_err(),
+            "{changed}"
+        );
+        assert!(state.accept_observation(observation).is_err(), "{changed}");
+        assert_eq!(state.status(), unchanged);
+        assert_eq!(
+            state.poll_operation(Duration::from_millis(100)).unwrap(),
+            vec![pending.clone()]
+        );
+        assert!(accept_planned_observation(
+            &mut state,
+            pending.node,
+            &completion(&pending.message)
+        )
+        .is_none());
+        let next = state.propose_operation().unwrap().unwrap();
+        state
+            .accept_operation(next, Duration::from_millis(100))
+            .unwrap();
+        let building = state.status();
+        assert!(state
+            .accept_operation(operation, Duration::from_millis(100))
+            .is_err());
+        assert_eq!(state.status(), building);
+        assert_eq!(
+            wire::action(&state.poll_operation(Duration::from_millis(100)).unwrap()[0].message)
+                .unwrap(),
+            "AddReplica"
+        );
+    }
+}
+
+#[test]
+fn shutdown_proposal_cannot_replace_an_accepted_handoff() {
+    let config = config();
+    let mut state = State::new(config.clone()).unwrap();
+    bootstrap(&mut state, &config);
+    serving(&mut state);
+    let shutdown = state.propose_shutdown().unwrap();
+    let epoch = state.status().configuration_epoch.unwrap();
+    state
+        .request_switchover("1", epoch, Duration::ZERO)
+        .unwrap();
+    let switching = state.status();
+    assert!(state.accept_shutdown(shutdown, Duration::ZERO).is_err());
+    assert_eq!(state.status(), switching);
+    let proposal = state.propose_operation().unwrap().unwrap();
+    assert_eq!(state.status(), switching);
+    state.accept_operation(proposal, Duration::ZERO).unwrap();
+    let command = state.poll_operation(Duration::ZERO).unwrap().pop().unwrap();
+    assert_eq!(wire::action(&command.message).unwrap(), "DoReconfiguration");
+}
+
 fn start_failover(state: &mut State, config: &kuberic_fm::Config) -> kuberic_fm::Outbound {
+    start_app_host_loss(state, config, 1)
+}
+
+fn start_app_host_loss(
+    state: &mut State,
+    config: &kuberic_fm::Config,
+    victim: usize,
+) -> kuberic_fm::Outbound {
     let replies = serving(state);
     let committed = decode_do_reconfiguration_reply(&replies[3].1).unwrap().0;
     state
         .observe(
-            1,
-            &replica_up_message(&current_app_host_loss(config, &committed, 1), Owner::Fm).unwrap(),
+            victim,
+            &replica_up_message(
+                &current_app_host_loss(config, &committed, victim),
+                Owner::Fm,
+            )
+            .unwrap(),
         )
         .unwrap();
     state.reconcile(Duration::ZERO).unwrap().pop().unwrap()
+}
+
+#[test]
+fn application_loss_completion_plans_repair_without_advancing_authority_or_pending_work() {
+    for victim in 0..3 {
+        let config = config();
+        let mut state = State::new(config.clone()).unwrap();
+        bootstrap(&mut state, &config);
+        let command = start_app_host_loss(&mut state, &config, victim);
+        let reply = completion(&command.message);
+        let unchanged = state.status();
+        assert!(state
+            .propose_app_host_loss_completion((command.node + 1) % 3, &reply)
+            .is_err());
+        let proposal = state
+            .propose_app_host_loss_completion(command.node, &reply)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            state
+                .propose_app_host_loss_completion(command.node, &reply)
+                .unwrap(),
+            Some(proposal.clone())
+        );
+        assert_eq!(state.status(), unchanged);
+        assert_eq!(
+            state.reconcile(Duration::from_millis(100)).unwrap(),
+            vec![command.clone()]
+        );
+        state
+            .accept_app_host_loss_completion(proposal.clone())
+            .unwrap();
+        let completed = state.status();
+        assert_eq!(state.phase(), Phase::Restoring);
+        assert_eq!(
+            completed.primary_node_id,
+            config.nodes[command.node].identity.id
+        );
+        let final_reply = decode_do_reconfiguration_reply(&reply).unwrap().0;
+        assert_eq!(
+            completed.configuration_epoch,
+            Some(final_reply.unit.current.configuration)
+        );
+        let deletion = state
+            .reconcile(Duration::from_millis(100))
+            .unwrap()
+            .pop()
+            .unwrap();
+        let predecessor = decode_delete_replica(&deletion.message)
+            .unwrap()
+            .0
+            .replica
+            .0;
+        assert_eq!(deletion.node, victim);
+        assert_eq!(
+            predecessor.unit.current.configuration,
+            unchanged.configuration_epoch.unwrap()
+        );
+        assert_eq!(
+            (predecessor.replica.id, predecessor.replica.instance),
+            (
+                config.nodes[victim].replica_id,
+                config.nodes[victim].replica_instance
+            )
+        );
+        state
+            .accept_app_host_loss_completion(proposal.clone())
+            .unwrap();
+        state.observe(command.node, &reply).unwrap();
+        assert!(state
+            .propose_app_host_loss_completion(command.node, &reply)
+            .unwrap()
+            .is_none());
+        assert_eq!(state.status(), completed);
+        assert_eq!(
+            state.reconcile(Duration::from_millis(200)).unwrap(),
+            vec![deletion.clone()]
+        );
+        state
+            .observe(deletion.node, &completion(&deletion.message))
+            .unwrap();
+        let build = state
+            .reconcile(Duration::from_millis(200))
+            .unwrap()
+            .pop()
+            .unwrap();
+        let fresh = decode_add_replica(&build.message).unwrap().0.replica;
+        let maximum = config
+            .nodes
+            .iter()
+            .flat_map(|node| [node.replica_id, node.replica_instance])
+            .max()
+            .unwrap();
+        assert_eq!((fresh.id, fresh.instance), (maximum + 1, maximum + 1));
+        state.accept_app_host_loss_completion(proposal).unwrap();
+        assert_eq!(
+            state.reconcile(Duration::from_millis(300)).unwrap(),
+            vec![build]
+        );
+    }
+}
+
+#[test]
+fn application_loss_completion_revalidates_fm_authority_and_original_predecessor() {
+    for changed in [
+        "deployment",
+        "fm_instance",
+        "fm_generation",
+        "replica_instance",
+    ] {
+        let config = config();
+        let mut foreign = config.clone();
+        match changed {
+            "deployment" => foreign.deployment = "33333333-3333-4333-8333-333333333333".into(),
+            "fm_instance" => foreign.fm.identity.instance += 1,
+            "fm_generation" => foreign.fm.generation += 1,
+            "replica_instance" => foreign.nodes[1].replica_instance += 1,
+            _ => unreachable!(),
+        }
+        let mut state = State::new(config.clone()).unwrap();
+        bootstrap(&mut state, &config);
+        let pending = start_failover(&mut state, &config);
+        let mut other = State::new(foreign.clone()).unwrap();
+        bootstrap(&mut other, &foreign);
+        let command = start_failover(&mut other, &foreign);
+        let reply = completion(&command.message);
+        if changed == "replica_instance" {
+            assert_message_eq(&reply, &completion(&pending.message));
+        }
+        let proposal = other
+            .propose_app_host_loss_completion(command.node, &reply)
+            .unwrap()
+            .unwrap();
+        let unchanged = state.status();
+        assert!(
+            state.accept_app_host_loss_completion(proposal).is_err(),
+            "{changed}"
+        );
+        assert_eq!(state.status(), unchanged);
+        assert_eq!(
+            state.reconcile(Duration::from_millis(100)).unwrap(),
+            vec![pending]
+        );
+    }
+}
+
+#[test]
+fn exhausted_repair_identity_never_partially_accepts_a_loss_completion() {
+    for victim in [0, 1] {
+        let mut config = config();
+        config.nodes[2].replica_instance = i64::MAX;
+        let mut state = State::new(config.clone()).unwrap();
+        bootstrap(&mut state, &config);
+        let command = start_app_host_loss(&mut state, &config, victim);
+        let reply = completion(&command.message);
+        let unchanged = state.status();
+        let error = state
+            .propose_app_host_loss_completion(command.node, &reply)
+            .unwrap_err();
+        assert!(error.to_string().contains("repair identity overflow"));
+        assert_eq!(state.status(), unchanged);
+        assert_eq!(
+            state.reconcile(Duration::from_millis(100)).unwrap(),
+            vec![command.clone()]
+        );
+        let error = state.observe(command.node, &reply).unwrap_err();
+        assert!(error.to_string().contains("repair identity overflow"));
+        let blocked = state.status();
+        assert_eq!(blocked.phase, Phase::ControlUnknown);
+        assert_eq!(blocked.primary_node_id, unchanged.primary_node_id);
+        assert_eq!(blocked.configuration_epoch, unchanged.configuration_epoch);
+        assert_eq!(blocked.restoring_node_id, unchanged.restoring_node_id);
+        assert!(blocked.service_endpoint.is_none());
+    }
 }
 
 fn pending_admission(
@@ -177,6 +593,160 @@ fn application_loss_acceptance_revalidates_authority_and_native_membership() {
 }
 
 #[test]
+fn candidate_change_planning_and_competing_reports_preserve_exact_issued_work() {
+    let config = config();
+    let mut state = State::new(config.clone()).unwrap();
+    bootstrap(&mut state, &config);
+    let original = start_failover(&mut state, &config);
+    let request = decode_do_reconfiguration(&original.message).unwrap().0;
+    let report = candidate_change(&request, &config.nodes[2].identity.native().unwrap());
+    let unchanged = state.status();
+    let proposal = state
+        .propose_candidate_change(original.node, &report)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        state
+            .propose_candidate_change(original.node, &report)
+            .unwrap(),
+        Some(proposal.clone())
+    );
+    let mut competing = report.clone();
+    competing
+        .replicas
+        .0
+        .iter_mut()
+        .find(|replica| replica.last_lsn >= 0)
+        .unwrap()
+        .last_lsn += 1;
+    let competing = state
+        .propose_candidate_change(original.node, &competing)
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.status(), unchanged);
+    assert_eq!(
+        state.reconcile(Duration::from_millis(100)).unwrap(),
+        vec![original.clone()]
+    );
+    state.accept_candidate_change(proposal.clone()).unwrap();
+    assert!(state.accept_candidate_change(competing).is_err());
+    assert_eq!(state.status(), unchanged);
+    let redirected = state
+        .reconcile(Duration::from_millis(100))
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(redirected.node, 2);
+    let next = decode_do_reconfiguration(&redirected.message).unwrap().0;
+    assert_eq!(
+        next.configuration.unit.current.configuration,
+        request.configuration.unit.current.configuration + 0x1_0000_0001
+    );
+    assert_eq!(
+        next.configuration.unit.previous,
+        request.configuration.unit.previous
+    );
+    state.accept_candidate_change(proposal.clone()).unwrap();
+    assert!(state
+        .propose_candidate_change(original.node, &report)
+        .unwrap()
+        .is_none());
+    let message = change_configuration_message(&report, Owner::Fm).unwrap();
+    let ack = state.observe(original.node, &message).unwrap().unwrap();
+    assert_eq!(
+        decode_change_configuration_reply(&ack).unwrap().0.unit,
+        next.configuration.unit
+    );
+    assert_eq!(
+        state.reconcile(Duration::from_millis(200)).unwrap(),
+        vec![redirected.clone()]
+    );
+    state
+        .observe(redirected.node, &completion(&redirected.message))
+        .unwrap();
+    let deletion = state
+        .reconcile(Duration::from_millis(200))
+        .unwrap()
+        .pop()
+        .unwrap();
+    let restoring = state.status();
+    state.accept_candidate_change(proposal).unwrap();
+    assert_message_eq(
+        &state.observe(original.node, &message).unwrap().unwrap(),
+        &ack,
+    );
+    assert_eq!(state.status(), restoring);
+    assert_eq!(
+        state.reconcile(Duration::from_millis(300)).unwrap(),
+        vec![deletion]
+    );
+}
+
+#[test]
+fn candidate_change_acceptance_revalidates_authority_and_frozen_native_intent() {
+    for changed in [
+        "deployment",
+        "fm_instance",
+        "fm_generation",
+        "replica_instance",
+    ] {
+        let config = config();
+        let mut foreign = config.clone();
+        match changed {
+            "deployment" => foreign.deployment = "33333333-3333-4333-8333-333333333333".into(),
+            "fm_instance" => foreign.fm.identity.instance += 1,
+            "fm_generation" => foreign.fm.generation += 1,
+            "replica_instance" => foreign.nodes[1].replica_instance += 1,
+            _ => unreachable!(),
+        }
+        let mut state = State::new(config.clone()).unwrap();
+        bootstrap(&mut state, &config);
+        let pending = start_failover(&mut state, &config);
+        let mut other = State::new(foreign.clone()).unwrap();
+        bootstrap(&mut other, &foreign);
+        let command = start_failover(&mut other, &foreign);
+        let request = decode_do_reconfiguration(&command.message).unwrap().0;
+        let report = candidate_change(&request, &foreign.nodes[2].identity.native().unwrap());
+        let proposal = other
+            .propose_candidate_change(command.node, &report)
+            .unwrap()
+            .unwrap();
+        let unchanged = state.status();
+        assert!(
+            state.accept_candidate_change(proposal.clone()).is_err(),
+            "{changed}"
+        );
+        assert_eq!(state.status(), unchanged);
+        assert_eq!(
+            state.reconcile(Duration::from_millis(100)).unwrap(),
+            vec![pending.clone()]
+        );
+
+        let request = decode_do_reconfiguration(&pending.message).unwrap().0;
+        let report = candidate_change(&request, &config.nodes[2].identity.native().unwrap());
+        let local = state
+            .propose_candidate_change(pending.node, &report)
+            .unwrap()
+            .unwrap();
+        state.accept_candidate_change(local).unwrap();
+        assert!(
+            state.accept_candidate_change(proposal).is_err(),
+            "{changed}"
+        );
+        assert_eq!(state.status(), unchanged);
+        assert_eq!(
+            state
+                .reconcile(Duration::from_millis(100))
+                .unwrap()
+                .pop()
+                .unwrap()
+                .node,
+            2
+        );
+    }
+}
+
+#[test]
 fn candidate_redirection_retains_pc_and_requires_new_candidate_completion_before_repair_and_handoff(
 ) {
     for handoff in [false, true] {
@@ -204,12 +774,22 @@ fn candidate_redirection_retains_pc_and_requires_new_candidate_completion_before
             .unwrap();
         let initial = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
         let intent = decode_do_reconfiguration(&initial.message).unwrap().0;
+        let stale_completion = state
+            .propose_app_host_loss_completion(initial.node, &completion(&initial.message))
+            .unwrap()
+            .unwrap();
         let selected = 2;
-        let report = change_configuration_message(
-            &candidate_change(&intent, &config.nodes[selected].identity.native().unwrap()),
-            Owner::Fm,
-        )
-        .unwrap();
+        let recommendation =
+            candidate_change(&intent, &config.nodes[selected].identity.native().unwrap());
+        let unchanged = state.status();
+        let proposal = state
+            .propose_candidate_change(initial.node, &recommendation)
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.status(), unchanged);
+        assert!(state.reconcile(Duration::ZERO).unwrap().is_empty());
+        state.accept_candidate_change(proposal.clone()).unwrap();
+        let report = change_configuration_message(&recommendation, Owner::Fm).unwrap();
         let ack = state.observe(initial.node, &report).unwrap().unwrap();
         let (ack_body, generation) = decode_change_configuration_reply(&ack).unwrap();
         assert_eq!(generation, config.generation().unwrap());
@@ -256,6 +836,11 @@ fn candidate_redirection_retains_pc_and_requires_new_candidate_completion_before
         }
         let replay = state.observe(initial.node, &report).unwrap().unwrap();
         assert_message_eq(&replay, &ack);
+        let unchanged = state.status();
+        assert!(state
+            .accept_app_host_loss_completion(stale_completion)
+            .is_err());
+        assert_eq!(state.status(), unchanged);
         state
             .observe(initial.node, &completion(&initial.message))
             .unwrap();
@@ -283,9 +868,17 @@ fn candidate_redirection_retains_pc_and_requires_new_candidate_completion_before
             state.reconcile(Duration::from_millis(100)).unwrap(),
             vec![redirected.clone()]
         );
-        state
-            .observe(selected, &completion(&redirected.message))
+        let reply = completion(&redirected.message);
+        let unchanged = state.status();
+        let completion_proposal = state
+            .propose_app_host_loss_completion(selected, &reply)
+            .unwrap()
             .unwrap();
+        assert_eq!(state.status(), unchanged);
+        state
+            .accept_app_host_loss_completion(completion_proposal)
+            .unwrap();
+        state.observe(selected, &reply).unwrap();
         assert_eq!(state.phase(), Phase::Restoring);
         assert_eq!(
             state.status().primary_node_id,
@@ -317,6 +910,9 @@ fn candidate_redirection_retains_pc_and_requires_new_candidate_completion_before
             .unwrap()
             .pop()
             .unwrap();
+        let switching = state.status();
+        state.accept_candidate_change(proposal).unwrap();
+        assert_eq!(state.status(), switching);
         state.observe(lost, &completion(&command.message)).unwrap();
         state.request_shutdown(Duration::from_millis(100)).unwrap();
         let mut deleted = Vec::new();
@@ -385,6 +981,14 @@ fn candidate_change_rejects_changed_authority_and_ambiguous_or_ineligible_progre
             }
             16 => report.replicas.0[0].first_lsn = 1,
             _ => owner = Owner::Fmm,
+        }
+        let unchanged = state.status();
+        if owner == Owner::Fm {
+            assert!(
+                state.propose_candidate_change(source, &report).is_err(),
+                "fault {fault}"
+            );
+            assert_eq!(state.status(), unchanged);
         }
         assert!(
             state
@@ -485,28 +1089,36 @@ fn candidate_redirection_duplicates_preserve_deadlines_and_new_rounds_are_bounde
         for round in 0..=config.nodes.len() {
             let intent = decode_do_reconfiguration(&command.message).unwrap().0;
             let selected = if command.node == 0 { 2 } else { 0 };
-            let report = change_configuration_message(
-                &candidate_change(&intent, &config.nodes[selected].identity.native().unwrap()),
-                Owner::Fm,
-            )
-            .unwrap();
+            let recommendation =
+                candidate_change(&intent, &config.nodes[selected].identity.native().unwrap());
+            let unchanged = state.status();
+            let proposal = state.propose_candidate_change(command.node, &recommendation);
+            assert_eq!(state.status(), unchanged);
+            let report = change_configuration_message(&recommendation, Owner::Fm).unwrap();
             let source = command.node;
             let result = state.observe(source, &report);
             if exhaust && round == config.nodes.len() {
+                assert!(proposal
+                    .unwrap_err()
+                    .to_string()
+                    .contains("budget exhausted"));
                 assert!(result.unwrap_err().to_string().contains("budget exhausted"));
                 break;
             }
+            let proposal = proposal.unwrap().unwrap();
+            state.accept_candidate_change(proposal.clone()).unwrap();
             let next = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
             let ack = result.unwrap().unwrap();
             assert_message_eq(&state.observe(source, &report).unwrap().unwrap(), &ack);
             command = next;
             if !exhaust {
-                retained = Some((source, report));
+                retained = Some((source, report, proposal));
                 break;
             }
         }
-        if let Some((source, report)) = retained {
+        if let Some((source, report, proposal)) = retained {
             for now in (100..config.operation_timeout_ms).step_by(100) {
+                state.accept_candidate_change(proposal.clone()).unwrap();
                 state.observe(source, &report).unwrap();
                 assert_eq!(
                     state.reconcile(Duration::from_millis(now)).unwrap(),
@@ -564,11 +1176,17 @@ fn candidate_change_is_not_admitted_outside_an_issued_primary_failover() {
                 request = decode_do_reconfiguration(&command.message).unwrap().0;
             }
         }
-        let report = change_configuration_message(
-            &candidate_change(&request, &config.nodes[2].identity.native().unwrap()),
-            Owner::Fm,
-        )
-        .unwrap();
+        let recommendation =
+            candidate_change(&request, &config.nodes[2].identity.native().unwrap());
+        let unchanged = state.status();
+        assert!(
+            state
+                .propose_candidate_change(source, &recommendation)
+                .is_err(),
+            "phase {phase}"
+        );
+        assert_eq!(state.status(), unchanged);
+        let report = change_configuration_message(&recommendation, Owner::Fm).unwrap();
         assert!(state.observe(source, &report).is_err(), "phase {phase}");
         assert_eq!(state.phase(), Phase::ControlUnknown);
         assert!(state.status().service_endpoint.is_none());
@@ -2164,12 +2782,13 @@ fn secondary_removal_requires_exact_survivors_and_preserved_primary_endpoint() {
             3 => reply.error = -1,
             _ => unreachable!(),
         }
+        let message = do_reconfiguration_reply_message(&reply, Owner::Fm).unwrap();
+        let unchanged = state.status();
         assert!(state
-            .observe(
-                command.node,
-                &do_reconfiguration_reply_message(&reply, Owner::Fm).unwrap()
-            )
+            .propose_app_host_loss_completion(command.node, &message)
             .is_err());
+        assert_eq!(state.status(), unchanged);
+        assert!(state.observe(command.node, &message).is_err());
         assert_eq!(state.phase(), Phase::ControlUnknown);
         assert!(state.status().service_endpoint.is_none());
     }
@@ -2264,8 +2883,19 @@ fn repeated_loss_reports_do_not_extend_a_missing_failover_completion_deadline() 
     let report =
         replica_up_message(&app_host_loss(&config, &committed.unit, 1), Owner::Fm).unwrap();
     state.observe(1, &report).unwrap();
-    state.reconcile(Duration::ZERO).unwrap();
+    let command = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
+    let reply = completion(&command.message);
+    let proposal = state
+        .propose_app_host_loss_completion(command.node, &reply)
+        .unwrap()
+        .unwrap();
     state.observe(1, &report).unwrap();
+    assert_eq!(
+        state
+            .propose_app_host_loss_completion(command.node, &reply)
+            .unwrap(),
+        Some(proposal)
+    );
     assert!(state
         .reconcile(Duration::from_millis(config.operation_timeout_ms))
         .is_err());
@@ -2301,12 +2931,13 @@ fn failover_completion_requires_exact_epoch_membership_quorum_and_success() {
             4 => reply.error = -1,
             _ => unreachable!(),
         }
+        let message = do_reconfiguration_reply_message(&reply, Owner::Fm).unwrap();
+        let unchanged = state.status();
         assert!(state
-            .observe(
-                command.node,
-                &do_reconfiguration_reply_message(&reply, Owner::Fm).unwrap()
-            )
+            .propose_app_host_loss_completion(command.node, &message)
             .is_err());
+        assert_eq!(state.status(), unchanged);
+        assert!(state.observe(command.node, &message).is_err());
         assert_eq!(state.phase(), Phase::ControlUnknown);
         assert!(state.status().service_endpoint.is_none());
     }

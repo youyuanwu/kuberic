@@ -1,6 +1,7 @@
 # Proposal: move Kuberic forward with its own FM
 
-**Status: proposed roadmap; initial decision seams implemented.** This is the
+**Status: Step 1 complete for the current fresh volatile 3/2 profile;
+Steps 2-5 remain proposed.** This is the
 implementation direction for the
 [operator restart design](operator-restart-design.md) and
 [minimal state contract](operator-restart-state.md), not another authority
@@ -190,6 +191,25 @@ planned without mutation, revalidated at acceptance and accepted before the
 report ACK. Exact retained reports cannot overwrite current intent, including
 after candidate redirection. Both seams share original FM-authority fencing.
 
+Final loss-reconfiguration replies use `State::propose_app_host_loss_completion`
+and `State::accept_app_host_loss_completion`. Planning validates the exact
+survivors/current candidate and computes the fresh repair identity without
+advancing completed membership or enabling repair effects. Acceptance
+revalidates the original FM authority, completed baseline, frozen intent and
+predecessor report before completing the configuration and accepting repair
+allocation together. Allocation failure cannot partially change Primary or
+clear intent; retained duplicates cannot overwrite later repair work.
+
+Native candidate redirection uses `State::propose_candidate_change` and
+`State::accept_candidate_change`. Planning validates an issued failover's
+exact original-channel recommendation without allocating another epoch,
+consuming its redirection budget or resetting retries. Acceptance revalidates
+FM authority and frozen intent, then retains the exact request/acknowledgement
+for replay. The native observation path encodes its ACK before acceptance;
+acceptance also validates outbound encoding before mutation. RA remains the
+candidate/history authority. Genuine unequal-history native qualification
+remains deferred; this seam preserves the existing scripted handler coverage.
+
 Bootstrap and repair admission use `State::propose_admission` and
 `State::accept_admission`, with the same authority fence. Proposals require
 actual native creation/build completions; repair also requires predecessor
@@ -202,22 +222,44 @@ Their final replies use `State::propose_admission_completion` and
 pending retries and predecessor/fresh identities. Acceptance revalidates
 authority, exact intent and retained repair evidence before completing
 membership, retiring the predecessor report and advancing repair identities.
-Exact retained duplicates cannot clear later work. Loss-reconfiguration and
-other native lifecycle completions remain to be separated.
+Exact retained duplicates cannot clear later work.
 
-This is preparatory work, not completion of the whole pure-core refactor.
-Then separate accepted authority, retained session-local observations and
-effect execution across bootstrap, failover, repair, handoff and replay in
-small increments, reusing the same decision/acceptance boundary.
+Create/build/delete replies use `State::propose_lifecycle_completion` and
+`State::accept_lifecycle_completion`. `State::propose_observation` validates
+bootstrap reports, native evidence and justified ACKs through one typed
+decision envelope; `State::accept_observation` revalidates and records/accepts
+them before returning a reply. Notifications do not need separate policy
+proposal types. Actual outcomes and exact retained replay, not incidental
+inventory or endpoint reports, discharge native work.
 
-Adapt the standalone driver to accept proposals in memory and execute their
-effects. Preserve existing supported journeys and refusal behavior; do not
-claim restart support or silently change the old deployment's timeout policy.
-Keep protocol/evidence validation shared with the future Kubernetes driver.
+`State::propose_operation` selects commands without accepting admission,
+marking deletion or changing retry clocks. `State::accept_operation` freezes
+eligible intent and the exact command; `State::poll_operation` manages only
+local retry/timeout bookkeeping. Shutdown uses the same explicit
+proposal/acceptance boundary against completed membership. The existing
+`State` facade retains accepted authority, native evidence and session-local
+execution records; immutable planning, acceptance and execution bookkeeping
+are distinct APIs, not a serialized or restorable `State`.
+
+The standalone driver explicitly plans and accepts operations, observations
+and shutdown in memory, then executes native effects. Existing `reconcile`,
+`observe` and `request_shutdown` entry points remain compatibility wrappers.
+Shared validation and policy are independently evaluable without a socket or
+Kubernetes client. Current fatal timeouts, original-channel ownership and
+fresh-only/restart refusal remain unchanged.
 
 **Exit:** focused core/wire and real-process tests preserve native semantics,
 exact retries, final-completion barriers and existing owned shutdown. The core
 is independently evaluable without a socket or Kubernetes client.
+
+**Exit verified for the supported fresh profile:** focused
+reconciliation/controller/wire/teardown suites, the full real-process suite
+with `--test-threads=2`, formatting and workspace Clippy pass. Real-process
+validation covers bootstrap, handoff, application-loss repair, interrupted
+build/admission refusal, quorum/progress refusal and owned teardown.
+Default-parallel process behavior and genuine unequal-history candidate
+redirection are not newly qualified. No CRD, discovery, fube protocol or
+restart capability is added by Step 1.
 
 ### Step 2: make the Kubernetes reconciler the sole FM authority writer
 
