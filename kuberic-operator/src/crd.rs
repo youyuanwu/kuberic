@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, net::SocketAddrV4};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::SocketAddrV4,
+};
 
 use anyhow::{ensure, Result};
 use kube::CustomResource;
@@ -186,6 +189,10 @@ pub struct Teardown {
     pub started_unix_ms: u64,
     pub deadline_unix_ms: u64,
     pub stage: TeardownStage,
+    #[serde(default)]
+    pub native_deleted: BTreeSet<String>,
+    #[serde(default)]
+    pub cleanup_confirmed: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

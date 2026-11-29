@@ -50,7 +50,7 @@ pub trait ProcessApi: Send + Sync {
     async fn reserve(&self, allocation: &Allocation) -> Result<()>;
     async fn allocation(&self) -> Result<Option<Allocation>>;
 
-    /// Retain exact original-child receipts through finalizer completion.
+    /// Read and retain exact original-child evidence without mutating resources.
     /// Pod disappearance and native/channel completion are not cleanup receipts.
     async fn observe(&self, cohort: &FrozenCohort) -> Result<Option<ProcessObservation>>;
 }

@@ -717,6 +717,195 @@ async fn bootstrap_observes_pods_but_native_replies_alone_authorize_routing() {
 }
 
 #[tokio::test]
+async fn bootstrap_completion_cas_precedes_routing_through_conflicts_and_lost_replies() {
+    let fixture = Fixture::new().await;
+    fixture.provision().await;
+    fixture.fm.create().await;
+    let native = fixture.fm.observe().await.unwrap().unwrap().status;
+    let observation = fixture.controller.observe(NAME).await.unwrap();
+    let plan = evaluate(&observation, &support::settings());
+    let Plan::Status(completion) = &plan else {
+        panic!("completion must precede routing: {plan:?}");
+    };
+    assert_eq!(completion.configuration_epoch, native.configuration_epoch);
+    assert_eq!(
+        completion.primary_node_id.as_ref(),
+        Some(&native.primary_node_id)
+    );
+    assert!(completion.service_endpoint.is_none());
+    assert_ne!(completion.phase, ControllerPhase::Serving);
+
+    fixture.api.conflict_next(Kind::Set, true);
+    assert!(fixture
+        .controller
+        .apply(&observation, plan.clone())
+        .await
+        .is_err());
+    let uncommitted = fixture.set().await.status.unwrap();
+    assert!(uncommitted.configuration_epoch.is_none());
+    assert!(uncommitted.primary_node_id.is_none());
+    assert_disabled(&fixture).await;
+
+    fixture.api.lose_next_response(Kind::Set, true);
+    assert!(fixture.recreate().reconcile(NAME).await.is_err());
+    assert_eq!(
+        fixture.set().await.status.as_ref(),
+        Some(completion.as_ref())
+    );
+    assert_disabled(&fixture).await;
+    let committed = fixture.controller.observe(NAME).await.unwrap();
+    let routing = evaluate(&committed, &support::settings());
+    assert!(matches!(routing, Plan::Route(_)));
+    fixture.controller.apply(&committed, routing).await.unwrap();
+    assert_eq!(
+        fixture.set().await.status.as_ref(),
+        Some(completion.as_ref())
+    );
+    fixture.drive().await;
+    let serving = fixture.set().await.status.unwrap();
+    assert_eq!(serving.phase, ControllerPhase::Serving);
+    assert_eq!(serving.configuration_epoch, native.configuration_epoch);
+    assert_eq!(
+        serving.primary_node_id.as_ref(),
+        Some(&native.primary_node_id)
+    );
+    fixture.api.check();
+}
+
+#[tokio::test]
+async fn loss_and_repair_completion_cas_preserve_valid_routing_and_never_publish_early() {
+    for victim in [1, 0] {
+        let fixture = Fixture::new().await;
+        fixture.serving().await;
+        let original = fixture.set().await.status.unwrap();
+        let original_selector = selector(&fixture).await;
+        fixture.fm.lose_application(victim).await;
+        fixture.drive().await;
+        let pending = fixture.set().await.status.unwrap();
+        let pending_selector = selector(&fixture).await;
+        let removal = fixture.fm.command().await;
+        fixture.fm.complete(&removal).await;
+        let native = fixture.fm.observe().await.unwrap().unwrap().status;
+        assert!(native.configuration_epoch > original.configuration_epoch);
+        let observation = fixture.controller.observe(NAME).await.unwrap();
+        let plan = evaluate(&observation, &support::settings());
+        assert!(matches!(plan, Plan::Status(_)));
+        fixture.api.conflict_next(Kind::Set, true);
+        assert!(fixture.controller.apply(&observation, plan).await.is_err());
+        assert_eq!(fixture.set().await.status.as_ref(), Some(&pending));
+        assert_eq!(selector(&fixture).await, pending_selector);
+        if victim == 1 {
+            assert_disabled(&fixture).await;
+        } else {
+            assert_eq!(pending_selector, original_selector);
+        }
+
+        fixture.api.lose_next_response(Kind::Set, true);
+        assert!(fixture.controller.reconcile(NAME).await.is_err());
+        let reduced = fixture.set().await.status.unwrap();
+        assert_eq!(reduced.configuration_epoch, native.configuration_epoch);
+        assert_eq!(
+            reduced.primary_node_id.as_ref(),
+            Some(&native.primary_node_id)
+        );
+        assert_eq!(reduced.target_primary_node_id, reduced.primary_node_id);
+        assert_eq!(selector(&fixture).await, pending_selector);
+        fixture.drive().await;
+        let reduced = fixture.set().await.status.unwrap();
+        let reduced_selector = selector(&fixture).await;
+        assert_eq!(reduced.phase, ControllerPhase::Restoring);
+        assert!(reduced.service_endpoint.is_some());
+
+        fixture.fm.restore().await;
+        let repaired = fixture.fm.observe().await.unwrap().unwrap().status;
+        assert!(repaired.configuration_epoch > reduced.configuration_epoch);
+        let observation = fixture.controller.observe(NAME).await.unwrap();
+        let plan = evaluate(&observation, &support::settings());
+        assert!(matches!(plan, Plan::Status(_)));
+        fixture.api.conflict_next(Kind::Set, true);
+        assert!(fixture.controller.apply(&observation, plan).await.is_err());
+        assert_eq!(fixture.set().await.status.as_ref(), Some(&reduced));
+        assert_eq!(selector(&fixture).await, reduced_selector);
+        fixture.api.lose_next_response(Kind::Set, true);
+        assert!(fixture.recreate().reconcile(NAME).await.is_err());
+        let committed = fixture.set().await.status.unwrap();
+        assert_eq!(committed.configuration_epoch, repaired.configuration_epoch);
+        assert_eq!(committed.primary_node_id, reduced.primary_node_id);
+        assert_eq!(committed.service_endpoint, reduced.service_endpoint);
+        assert_eq!(selector(&fixture).await, reduced_selector);
+        fixture.drive().await;
+        assert_eq!(
+            fixture.set().await.status.unwrap().phase,
+            ControllerPhase::Serving
+        );
+        fixture.api.check();
+    }
+}
+
+#[tokio::test]
+async fn stale_completion_and_routing_cannot_skip_a_later_same_primary_configuration() {
+    let fixture = Fixture::new().await;
+    fixture.provision().await;
+    fixture.fm.create().await;
+    let observation = fixture.controller.observe(NAME).await.unwrap();
+    let plan = evaluate(&observation, &support::settings());
+    assert!(matches!(plan, Plan::Status(_)));
+    fixture.fm.lose_application(0).await;
+    let removal = fixture.fm.command().await;
+    fixture.fm.complete(&removal).await;
+    fixture.fm.restore().await;
+    let latest = fixture.fm.observe().await.unwrap().unwrap().status;
+    let error = fixture
+        .controller
+        .apply(&observation, plan)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<StaleObservation>(),
+        Some(&StaleObservation::Premise)
+    );
+    let uncommitted = fixture.set().await.status.unwrap();
+    assert!(uncommitted.primary_node_id.is_none());
+    assert!(uncommitted.configuration_epoch.is_none());
+    assert_disabled(&fixture).await;
+    fixture.controller.reconcile(NAME).await.unwrap();
+    let committed = fixture.set().await.status.unwrap();
+    assert_eq!(committed.configuration_epoch, latest.configuration_epoch);
+    let observation = fixture.controller.observe(NAME).await.unwrap();
+    let routing = evaluate(&observation, &support::settings());
+    assert!(matches!(routing, Plan::Route(_)));
+    fixture.fm.lose_application(0).await;
+    let removal = fixture.fm.command().await;
+    fixture.fm.complete(&removal).await;
+    fixture.fm.restore().await;
+    let latest = fixture.fm.observe().await.unwrap().unwrap().status;
+    assert_eq!(
+        committed.primary_node_id.as_ref(),
+        Some(&latest.primary_node_id)
+    );
+    assert!(latest.configuration_epoch > committed.configuration_epoch);
+    let error = fixture
+        .controller
+        .apply(&observation, routing)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<StaleObservation>(),
+        Some(&StaleObservation::Premise)
+    );
+    assert_eq!(fixture.set().await.status.as_ref(), Some(&committed));
+    assert_disabled(&fixture).await;
+    fixture.drive().await;
+    let current = fixture.set().await.status.unwrap();
+    assert_eq!(current.configuration_epoch, latest.configuration_epoch);
+    assert_eq!(
+        current.primary_node_id.as_ref(),
+        Some(&latest.primary_node_id)
+    );
+    fixture.api.check();
+}
+
+#[tokio::test]
 async fn cohort_uid_ip_loss_and_restart_withdraw_routing_without_replacement() {
     for fault in 0..7 {
         let fixture = Fixture::new().await;
@@ -728,7 +917,7 @@ async fn cohort_uid_ip_loss_and_restart_withdraw_routing_without_replacement() {
                 delete(&pod_api, &pod).await;
                 fixture
                     .api
-                    .finalize(NAMESPACE, Kind::Pod, &pod.name_any(), &pod.uid().unwrap());
+                    .lose_object(NAMESPACE, Kind::Pod, &pod.name_any(), &pod.uid().unwrap());
                 if fault == 0 {
                     let mut replacement = pod.clone();
                     replacement.metadata.uid = None;
@@ -978,7 +1167,15 @@ async fn stale_pod_snapshot_cannot_start_a_native_fm_session() {
         .await;
     }
     fixture.controller.reconcile(NAME).await.unwrap();
-    let observation = fixture.controller.observe(NAME).await.unwrap();
+    let observation = loop {
+        let observation = fixture.controller.observe(NAME).await.unwrap();
+        let plan = evaluate(&observation, &support::settings());
+        if matches!(plan, Plan::StartFm(_)) {
+            break observation;
+        }
+        assert!(matches!(plan, Plan::RetainCleanupReport(_)), "{plan:?}");
+        fixture.controller.apply(&observation, plan).await.unwrap();
+    };
     let plan = evaluate(&observation, &support::settings());
     assert!(matches!(plan, Plan::StartFm(_)));
     let pod = observation.pods[0].as_ref().unwrap();
@@ -1008,6 +1205,7 @@ async fn native_transition_rejects_stale_routing_as_retryable_without_publishing
     let fixture = Fixture::new().await;
     fixture.provision().await;
     fixture.fm.create().await;
+    fixture.controller.reconcile(NAME).await.unwrap();
     let observation = fixture.controller.observe(NAME).await.unwrap();
     let plan = evaluate(&observation, &support::settings());
     assert!(matches!(plan, Plan::Route(_)));

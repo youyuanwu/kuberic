@@ -344,6 +344,38 @@ pub(crate) fn evaluate(observation: &Observation, settings: &Settings) -> Result
         teardown.cohort == cohort && component(&teardown.service_uid),
         "retained teardown changed the original frozen cohort"
     );
+    let original_nodes = cohort
+        .allocation
+        .nodes
+        .iter()
+        .map(|node| node.node_id.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    let original_pods = cohort
+        .bindings
+        .iter()
+        .map(|binding| binding.pod_uid.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    ensure!(
+        teardown.native_deleted.is_subset(&original_nodes)
+            && teardown.cleanup_confirmed.is_subset(&original_pods)
+            && (teardown.stage == TeardownStage::NativeDeletion
+                || teardown.native_deleted == original_nodes)
+            && (matches!(
+                teardown.stage,
+                TeardownStage::NativeDeletion | TeardownStage::Pods
+            ) || teardown.cleanup_confirmed == original_pods),
+        "teardown receipts changed or omitted the original cleanup scope"
+    );
+    ensure!(
+        teardown.cleanup_confirmed.iter().all(|uid| {
+            nodes.is_some_and(|nodes| {
+                nodes.iter().any(|node| {
+                    &node.pod_uid == uid && matches!(node.outcome, CleanupState::Complete(_))
+                })
+            })
+        }),
+        "persisted cleanup receipt has no positive original backend evidence"
+    );
     validate_window(
         observation.now_unix_ms,
         teardown.started_unix_ms,
@@ -390,6 +422,34 @@ pub(crate) fn evaluate(observation: &Observation, settings: &Settings) -> Result
                 "retained native deletion receipt lost original authority"
             );
             for (index, pod) in observation.pods.iter().enumerate() {
+                let uid = &cohort.bindings[index].pod_uid;
+                let complete = nodes.is_some_and(|nodes| {
+                    nodes.iter().any(|node| {
+                        &node.pod_uid == uid && matches!(node.outcome, CleanupState::Complete(_))
+                    })
+                });
+                if complete && !teardown.cleanup_confirmed.contains(uid) {
+                    let mut next = status.clone();
+                    next.teardown
+                        .as_mut()
+                        .context("missing accepted teardown")?
+                        .cleanup_confirmed
+                        .insert(uid.clone());
+                    return Ok(Plan::Status(Box::new(next)));
+                }
+                if let Some(pod) = pod {
+                    let held = pod
+                        .finalizers()
+                        .iter()
+                        .any(|value| value == crate::processes::FINALIZER);
+                    ensure!(
+                        held || teardown.cleanup_confirmed.contains(uid),
+                        "original cleanup retention disappeared before receipt acceptance"
+                    );
+                    if held && teardown.cleanup_confirmed.contains(uid) {
+                        return Ok(Plan::ReleaseCleanupReport(index));
+                    }
+                }
                 if pod
                     .as_ref()
                     .is_some_and(|pod| pod.metadata.deletion_timestamp.is_none())

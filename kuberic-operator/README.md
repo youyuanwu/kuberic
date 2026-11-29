@@ -7,6 +7,14 @@ continue to be observed. Each KubericSet UID has its own original in-memory
 FM/process admission and a reserved concrete Pod-IP listener. Name reuse cannot
 reuse another UID's authority.
 
+Before new client publication, the reconciler commits the native-completed
+Primary and configuration epoch by KubericSet status CAS. This gate covers
+bootstrap, handoff, application-loss reconfiguration and final repair
+admission. Conflicts and lost replies reobserve; a stale routing plan cannot
+skip a newer configuration's commit even when its selector is unchanged.
+Same-Primary Secondary repair retains its already-valid route and endpoint.
+These projections are not complete restart-recoverable membership/intent.
+
 The crate's reusable library exports `KubericSet`, `evaluate`, `Reconciler`,
 native FM ownership and cleanup contracts. Planning, reconciliation, runtime
 and supervision remain separate modules. Its binaries are `kuberic-operator`
@@ -77,8 +85,14 @@ UID.
 
 The operator attaches `operator.kuberic.io/cleanup-report` before publishing
 node configuration and retains each Pod until its actual container termination
-message has been validated and cached by the original backend. It removes only
-its own report finalizer. Missing, foreign, restarted or failed evidence blocks
+message has been validated and cached by a read-only original-backend observer.
+The reconciler commits the Pod UID to `status.teardown.cleanupConfirmed` before
+an explicit UID/resourceVersion-fenced effect removes only its own report
+finalizer. `status.teardown.nativeDeleted` records the original Node IDs at the
+all-native-deletion completion barrier, before requesting Pod deletion.
+Both sets are initialized with teardown acceptance and retained through parent
+finalization; neither can replace positive original-owner evidence. Missing,
+foreign, restarted or failed evidence blocks
 the parent, withdraws routing and retains the parent teardown finalizer.
 Pod absence, annotations, channel loss and native deletion acknowledgements
 cannot manufacture physical cleanup evidence.
@@ -89,7 +103,8 @@ They are diagnostic output, not restart-recoverable authority.
 
 ## Restart and shutdown contract
 
-Native ownership and cleanup receipts are intentionally in memory. A new
+Native ownership and full cleanup reports remain in memory; compact teardown
+receipt sets alone cannot reconstruct native closure or process ownership. A new
 operator process **never adopts an existing allocation**, even if its status
 and termination messages look complete. It marks that KubericSet blocked,
 removes client publication and retains cleanup finalizers. A new process may
@@ -116,8 +131,9 @@ matched native loss of a fully admitted Primary application. It drives shared
 native reconfiguration with committed history and a fresh configuration epoch,
 and waits for final quorum/configuration completion before publishing the new
 Primary. During `reconfiguring`, the operator withdraws Service routing; on
-completion it selects the new Primary's exact original Pod UID and records
-`status.primaryNodeId`. It never rewrites the frozen allocation or restarts Pods.
+completion it first commits `status.primaryNodeId` and `configurationEpoch`,
+then selects the new Primary's exact original Pod UID. It never rewrites the
+frozen allocation or restarts Pods.
 
 This is unplanned application-process failover, not the planned handoff below or
 Node/Pod/network-partition recovery. Further loss in the reduced cohort remains

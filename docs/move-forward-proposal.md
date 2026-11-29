@@ -282,10 +282,35 @@ completion-before-routing, competing pure proposals, stale execution/blocking,
 and the deletion window. Existing core/native-wire suites and the full
 real-process suite at `--test-threads=2` pass.
 
+**Publication-completion slice implemented.** Bootstrap admission, successful
+application-loss reconfiguration and final repair admission now share the
+handoff's completed Primary/epoch projection gate. The reconciler commits that
+projection before new dependent client routing or endpoint publication.
+Same-Primary Secondary repair keeps its already-valid route and endpoint;
+configuration-epoch updates still pass through CAS. Conflicts do not publish
+uncommitted completion, lost replies reobserve committed status, and an
+unchanged selector cannot bypass a newer native configuration's commit.
+Focused tests cover those windows and stale completion/routing, and affected
+real-process controller journeys pass at `--test-threads=2`.
+
+**Cleanup receipt/retention slice implemented.** `PodProcesses::observe` reads
+and caches exact termination evidence without Kubernetes mutations. The
+reconciler installs cleanup-report retention before publishing each original
+Node's configuration. Teardown initializes compact `nativeDeleted` and
+`cleanupConfirmed` sets; native deletion completion is committed before Pod
+deletion, and a validated original-Pod cleanup receipt is committed before a
+separate UID/resourceVersion-fenced retention-release effect. Foreign
+finalizers remain intact. Missing, edited, failed or foreign evidence cannot
+release retention. Mock tests cover read-only observation, CAS conflicts/lost
+replies, stale child revisions and edited receipts; affected real-process
+controller journeys pass at `--test-threads=2`. Effect dispatch is boxed to
+bound async-frame stack use, with ordinary test stacks passing.
+
 This is not the whole-lifetime versioned `nativeAuthority` schema or the
 complete `AuthorityView` below. Bootstrap, application loss, repair and native
 shutdown still use the autonomous fresh session; native evidence/cleanup
-ownership remain in memory. No restart, takeover or stable discovery is
+ownership and full reports remain in memory despite compact teardown receipts.
+No restart, takeover or stable discovery is
 enabled, and this is not a persistence callback added to the FM loop.
 
 Implement the versioned authority and `AuthorityView` in the existing operator.

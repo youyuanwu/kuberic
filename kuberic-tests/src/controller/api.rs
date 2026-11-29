@@ -102,6 +102,18 @@ impl MockApi {
         self.store.lock().unwrap().deletes.clone()
     }
 
+    pub fn lose_object(&self, namespace: &str, kind: Kind, name: &str, uid: &str) {
+        let mut store = self.store.lock().unwrap();
+        let key = (namespace.to_owned(), kind, name.to_owned());
+        let object = store.objects.get(&key).expect("lost object exists");
+        assert_eq!(
+            object["metadata"]["uid"], uid,
+            "cannot lose another incarnation"
+        );
+        store.objects.remove(&key);
+        store.revision();
+    }
+
     pub fn finalize(&self, namespace: &str, kind: Kind, name: &str, uid: &str) {
         let mut store = self.store.lock().unwrap();
         let key = (namespace.to_owned(), kind, name.to_owned());

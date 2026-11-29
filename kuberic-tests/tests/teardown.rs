@@ -269,13 +269,200 @@ async fn native_deletes(fixture: &Fixture) {
 async fn pod_deletions(fixture: &Fixture) {
     native_deletes(fixture).await;
     fixture.drive().await;
+    let teardown = fixture.set().await.status.unwrap().teardown.unwrap();
+    assert_eq!(teardown.stage, TeardownStage::Pods);
     assert_eq!(
-        fixture.set().await.status.unwrap().teardown.unwrap().stage,
-        TeardownStage::Pods
+        teardown.native_deleted,
+        teardown
+            .cohort
+            .allocation
+            .nodes
+            .iter()
+            .map(|node| node.node_id.clone())
+            .collect()
     );
     for pod in fixture.pods().await {
         assert!(pod.metadata.deletion_timestamp.is_some());
         assert_eq!(pod.metadata.deletion_grace_period_seconds, Some(30));
+    }
+}
+
+#[tokio::test]
+async fn original_cleanup_receipt_is_committed_before_fenced_retention_release() {
+    use k8s_openapi::api::core::v1::{ContainerState, ContainerStateTerminated, ContainerStatus};
+    use kuberic_operator::{
+        processes::{PodProcesses, FINALIZER as REPORT_FINALIZER},
+        Reconciler, StaleObservation,
+    };
+
+    let mut fixture = Fixture::new().await;
+    let processes = Arc::new(PodProcesses::new(fixture.client.clone(), NAMESPACE));
+    let clock = fixture.clock.clone();
+    fixture.controller = Reconciler::new(
+        fixture.client.clone(),
+        support::settings(),
+        fixture.fm.clone(),
+        processes,
+    )
+    .unwrap()
+    .with_clock(move || Ok(clock.load(Ordering::SeqCst)));
+    fixture.serving().await;
+    let cohort = fixture.set().await.status.unwrap().cohort().unwrap();
+    let pods: Api<Pod> = Api::namespaced(fixture.client.clone(), NAMESPACE);
+    let node = &cohort.allocation.nodes[0];
+    let uid = &cohort.bindings[0].pod_uid;
+    let mut retained = pods.get(&node.pod_name).await.unwrap();
+    retained
+        .metadata
+        .finalizers
+        .as_mut()
+        .unwrap()
+        .push("example.com/retain".into());
+    pods.replace(&node.pod_name, &PostParams::default(), &retained)
+        .await
+        .unwrap();
+    request_delete(&fixture).await;
+    fixture.drive().await;
+    pod_deletions(&fixture).await;
+    let mut pod = pods.get(&node.pod_name).await.unwrap();
+    let report = serde_json::json!({
+        "resource_uid": cohort.allocation.resource_uid, "deployment": cohort.allocation.deployment,
+        "pod_uid": uid, "node_id": node.node_id, "node_reaped": true, "node_exit_success": true,
+        "application_reaped": true, "resources_joined": true, "forced": false
+    });
+    pod.status.as_mut().unwrap().container_statuses = Some(vec![ContainerStatus {
+        name: "node".into(),
+        state: Some(ContainerState {
+            terminated: Some(ContainerStateTerminated {
+                exit_code: 0,
+                message: Some(report.to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }]);
+    let original = pods
+        .replace_status(&node.pod_name, &PostParams::default(), &pod)
+        .await
+        .unwrap();
+    let observation = fixture.controller.observe(NAME).await.unwrap();
+    assert_eq!(pods.get(&node.pod_name).await.unwrap(), original);
+    assert!(matches!(
+        evaluate(&observation, &support::settings()),
+        Plan::Status(_)
+    ));
+    fixture.api.conflict_next(Kind::Set, true);
+    assert!(fixture.controller.reconcile(NAME).await.is_err());
+    assert!(fixture
+        .set()
+        .await
+        .status
+        .unwrap()
+        .teardown
+        .unwrap()
+        .cleanup_confirmed
+        .is_empty());
+    assert_eq!(pods.get(&node.pod_name).await.unwrap(), original);
+    fixture.api.lose_next_response(Kind::Set, true);
+    assert!(fixture.controller.reconcile(NAME).await.is_err());
+    assert!(fixture
+        .set()
+        .await
+        .status
+        .unwrap()
+        .teardown
+        .unwrap()
+        .cleanup_confirmed
+        .contains(uid));
+    assert_eq!(pods.get(&node.pod_name).await.unwrap(), original);
+    let observation = fixture.controller.observe(NAME).await.unwrap();
+    let release = evaluate(&observation, &support::settings());
+    assert_eq!(release, Plan::ReleaseCleanupReport(0));
+    fixture.api.conflict_next(Kind::Pod, false);
+    assert!(fixture
+        .controller
+        .apply(&observation, release)
+        .await
+        .is_err());
+    let observation = fixture.controller.observe(NAME).await.unwrap();
+    let release = evaluate(&observation, &support::settings());
+    let mut pod = pods.get(&node.pod_name).await.unwrap();
+    pod.metadata
+        .annotations
+        .get_or_insert_default()
+        .insert("example.com/concurrent-update".into(), "changed".into());
+    pods.replace(&node.pod_name, &PostParams::default(), &pod)
+        .await
+        .unwrap();
+    let error = fixture
+        .controller
+        .apply(&observation, release)
+        .await
+        .unwrap_err();
+    assert!(error.is::<StaleObservation>());
+    assert!(pods
+        .get(&node.pod_name)
+        .await
+        .unwrap()
+        .finalizers()
+        .iter()
+        .any(|value| value == REPORT_FINALIZER));
+    fixture.controller.reconcile(NAME).await.unwrap();
+    assert_eq!(
+        pods.get(&node.pod_name).await.unwrap().finalizers(),
+        ["example.com/retain"]
+    );
+    assert!(fixture
+        .set()
+        .await
+        .status
+        .unwrap()
+        .teardown
+        .unwrap()
+        .cleanup_confirmed
+        .contains(uid));
+    fixture.api.check();
+}
+
+#[tokio::test]
+async fn edited_cleanup_receipts_cannot_release_original_retention_without_evidence() {
+    for uid_is_original in [false, true] {
+        let fixture = Fixture::new().await;
+        let cohort = begin(&fixture).await;
+        pod_deletions(&fixture).await;
+        let mut set = fixture.set().await;
+        let uid = if uid_is_original {
+            cohort.bindings[0].pod_uid.clone()
+        } else {
+            "foreign".into()
+        };
+        set.status
+            .as_mut()
+            .unwrap()
+            .teardown
+            .as_mut()
+            .unwrap()
+            .cleanup_confirmed
+            .insert(uid);
+        Api::<KubericSet>::namespaced(fixture.client.clone(), NAMESPACE)
+            .replace_status(NAME, &PostParams::default(), &set)
+            .await
+            .unwrap();
+        assert!(fixture
+            .controller
+            .reconcile(NAME)
+            .await
+            .unwrap()
+            .blocked
+            .is_some());
+        for pod in fixture.pods().await {
+            assert!(pod
+                .finalizers()
+                .iter()
+                .any(|value| value == kuberic_operator::processes::FINALIZER));
+        }
+        fixture.api.check();
     }
 }
 
@@ -286,6 +473,7 @@ async fn joined_processes(fixture: &Fixture, cohort: &FrozenCohort) {
             .processes
             .publish(cohort, index, CleanupState::Complete(receipt()))
             .await;
+        fixture.drive().await;
         fixture.api.finalize(
             NAMESPACE,
             Kind::Pod,
@@ -392,7 +580,7 @@ async fn teardown_requires_native_deletion_then_owned_joins_before_resource_rele
     assert_eq!(retained.deadline_unix_ms, original.deadline_unix_ms);
     for index in 0..3 {
         fixture.fm.disconnect(index).await;
-        fixture.api.finalize(
+        fixture.api.lose_object(
             NAMESPACE,
             Kind::Pod,
             &cohort.allocation.nodes[index].pod_name,
@@ -479,7 +667,7 @@ async fn missing_physical_cleanup_times_out_without_certifying_channel_or_api_di
     pod_deletions(&fixture).await;
     for index in 0..3 {
         fixture.fm.disconnect(index).await;
-        fixture.api.finalize(
+        fixture.api.lose_object(
             NAMESPACE,
             Kind::Pod,
             &cohort.allocation.nodes[index].pod_name,
@@ -563,7 +751,7 @@ async fn a_replacement_pod_during_teardown_is_never_deleted_as_the_original() {
         .unwrap();
     fixture
         .api
-        .finalize(NAMESPACE, Kind::Pod, &pod.name_any(), &pod.uid().unwrap());
+        .lose_object(NAMESPACE, Kind::Pod, &pod.name_any(), &pod.uid().unwrap());
     pod.metadata.uid = None;
     pod.metadata.resource_version = None;
     pod.metadata.deletion_timestamp = None;

@@ -530,7 +530,7 @@ The Node supervisor still owns/reaps the actual child and produces the
 incarnation-bound termination report; the replacement operator does not adopt
 a PID or infer a receipt from Pod absence.
 
-Replace the mutating `PodProcesses::observe` pattern with a read-only evidence
+The fresh-only operator now uses a read-only `PodProcesses::observe` evidence
 observer and explicit reconciler-owned retention effects:
 
 ```text
@@ -540,9 +540,14 @@ read-only observer validates original Pod termination report
     -> later tolerate Pod absence using the durable receipt
 ```
 
-Today the validated receipt is cached in memory before removing the Pod
-finalizer. Without a durable intermediate step, a crash can lose the only
-retained evidence after the Pod disappears.
+The validated full report remains cached in the original backend, while
+`status.teardown.cleanupConfirmed` is committed before releasing the Pod report
+finalizer. `nativeDeleted` is committed at the all-native-deletion barrier
+before Pod deletion. Both receipt sets are initialized with teardown acceptance
+and checked against exact original scope and positive backend evidence.
+This closes the fresh-session receipt ordering gap, not cross-session recovery:
+the complete versioned authority, native closure reconstruction and owner-term
+fences below remain proposed.
 
 Installing report retention is also an explicit fenced resource effect,
 required before permitting Pod deletion. An observer cannot add a finalizer
@@ -700,6 +705,12 @@ before native handoff execution and dependent routing respectively. Its
 parent/cohort; the complete versioned lifetime schema, owner terms and other
 FM effect boundaries below remain proposed. Original-session evidence is still
 required, and operator restart remains unsupported.
+
+Bootstrap, application-loss and repair completion now also commit the
+native-completed Primary/epoch projection before dependent client publication.
+This preserves existing same-Primary routing during Secondary repair; it does
+not persist exact membership, accept those native intents before their effects,
+or complete the proposed C/T schema.
 
 1. **Minimal authority and convergence:** add only the missing C/T, owner and
    non-derivable fence/receipt fields to KubericSet. Use the shared pure FM

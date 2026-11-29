@@ -1,6 +1,6 @@
 //! Reusable reconciliation and an experimental single-instance namespace operator.
-//! Native ownership and cleanup receipts are retained in memory; a new runtime
-//! cannot adopt an old allocation.
+//! Native ownership and full cleanup reports are retained in memory. Compact
+//! teardown receipts are persisted, but a new runtime cannot adopt an old allocation.
 
 mod admission;
 mod authority;

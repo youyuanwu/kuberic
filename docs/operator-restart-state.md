@@ -365,6 +365,14 @@ TeardownReceipts {
 These are fields on `status.teardown`, not another object. Missing sets in a
 fully initialized version-1 teardown are invalid; empty means no receipts.
 
+The fresh-only operator now implements these compact sets and explicit
+receipt-before-retention-release effects. It records `nativeDeleted` at the
+all-native-deletion barrier, then `cleanupConfirmed` per validated original
+Pod report. It still requires the original FM/process backends and cached
+full reports; versioned initialization, frozen durable C and reconstruction
+below remain proposed. Older statuses decode missing sets as empty, which
+does not supply a receipt or authorize recovery.
+
 | Field | Commit rule | Retention and reconstruction |
 |---|---|---|
 | `nativeDeleted` | Add a Node only after its exact successful native deletion reply | C is frozen throughout native teardown, so the Node maps to one exact replica/epoch; no duplicate full reply body is needed |

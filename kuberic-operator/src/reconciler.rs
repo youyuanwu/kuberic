@@ -222,7 +222,8 @@ impl Reconciler {
         );
         let observation = self.observe_set(set).await?;
         let plan = crate::evaluate(&observation, &self.settings);
-        self.apply(&observation, plan).await
+        // Keep the large effect-dispatch future out of callers' async frames.
+        Box::pin(self.apply(&observation, plan)).await
     }
 
     pub async fn apply(&self, observation: &Observation, plan: Plan) -> Result<ReconcileOutcome> {
@@ -322,6 +323,23 @@ impl Reconciler {
                     .replace(&pod.name_any(), &PostParams::default(), &pod)
                     .await?;
             }
+            Plan::RetainCleanupReport(index) | Plan::ReleaseCleanupReport(index) => {
+                let mut pod = current
+                    .pods
+                    .get(index)
+                    .and_then(Option::as_ref)
+                    .context("missing original cleanup-report Pod")?
+                    .clone();
+                let finalizers = pod.metadata.finalizers.get_or_insert_default();
+                if matches!(plan, Plan::RetainCleanupReport(_)) {
+                    finalizers.push(crate::processes::FINALIZER.into());
+                } else {
+                    finalizers.retain(|value| value != crate::processes::FINALIZER);
+                }
+                self.pods
+                    .replace(&pod.name_any(), &PostParams::default(), &pod)
+                    .await?;
+            }
             Plan::Freeze(bindings) => {
                 let mut next = accepted;
                 next.bindings = Some(bindings);
@@ -405,6 +423,8 @@ impl Reconciler {
                         .checked_add(self.settings.teardown_timeout_ms)
                         .context("teardown deadline overflow")?,
                     stage: TeardownStage::NativeDeletion,
+                    native_deleted: Default::default(),
+                    cleanup_confirmed: Default::default(),
                 });
                 self.status(set, next).await?;
             }
@@ -415,6 +435,15 @@ impl Reconciler {
                     .as_mut()
                     .context("missing retained teardown")?;
                 teardown.stage = stage;
+                if stage == TeardownStage::Pods {
+                    teardown.native_deleted = teardown
+                        .cohort
+                        .allocation
+                        .nodes
+                        .iter()
+                        .map(|node| node.node_id.clone())
+                        .collect();
+                }
                 next.phase = if stage == TeardownStage::Complete {
                     ControllerPhase::Stopped
                 } else {

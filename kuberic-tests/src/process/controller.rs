@@ -78,6 +78,19 @@ impl Supervisor {
         {
             let uid = pod.uid().unwrap();
             if self.finished.contains(&uid) {
+                if pod.metadata.deletion_timestamp.is_some() && pod.finalizers().is_empty() {
+                    assert!(parent
+                        .status
+                        .as_ref()
+                        .unwrap()
+                        .teardown
+                        .as_ref()
+                        .unwrap()
+                        .cleanup_confirmed
+                        .contains(&uid));
+                    self.api
+                        .finalize(NAMESPACE, support::api::Kind::Pod, &pod.name_any(), &uid);
+                }
                 continue;
             }
             if pod.metadata.deletion_timestamp.is_some() {
@@ -108,12 +121,6 @@ impl Supervisor {
                             self.evidence
                                 .publish(cohort, index, CleanupState::Complete(receipt))
                                 .await;
-                            self.api.finalize(
-                                NAMESPACE,
-                                support::api::Kind::Pod,
-                                &pod.name_any(),
-                                &uid,
-                            );
                         }
                         Err(error) => {
                             self.evidence

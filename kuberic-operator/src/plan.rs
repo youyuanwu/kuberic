@@ -37,6 +37,8 @@ pub enum Plan {
     Freeze(Vec<Binding>),
     StartFm(FrozenCohort),
     ConfigureNode(usize),
+    RetainCleanupReport(usize),
+    ReleaseCleanupReport(usize),
     Route(BTreeMap<String, String>),
     Status(Box<KubericSetStatus>),
     AwaitBootstrap,
@@ -312,6 +314,47 @@ pub fn evaluate(observation: &Observation, settings: &Settings) -> Plan {
     }
 }
 
+fn completed_configuration_status(
+    status: &KubericSetStatus,
+    report: &FmObservation,
+    deleting: bool,
+) -> Result<Option<KubericSetStatus>> {
+    if !matches!(report.status.phase, Phase::Serving | Phase::Restoring) {
+        return Ok(None);
+    }
+    let epoch = report
+        .status
+        .configuration_epoch
+        .context("native publication has no completed configuration")?;
+    ensure!(
+        epoch > 0
+            && status
+                .configuration_epoch
+                .is_none_or(|completed| completed <= epoch),
+        "native completed configuration regressed"
+    );
+    report.primary_index()?;
+    let primary = &report.status.primary_node_id;
+    if status.configuration_epoch == Some(epoch) && status.primary_node_id.as_ref() == Some(primary)
+    {
+        return Ok(None);
+    }
+    let mut next = status.clone();
+    next.configuration_epoch = Some(epoch);
+    next.primary_node_id = Some(primary.clone());
+    next.target_primary_node_id = Some(primary.clone());
+    if deleting || status.primary_node_id.as_ref() != Some(primary) {
+        next.service_endpoint = None;
+    }
+    if deleting {
+        next.phase = ControllerPhase::Stopping;
+    } else if report.status.phase == Phase::Restoring {
+        next.phase = ControllerPhase::Restoring;
+    }
+    next.reason = None;
+    Ok(Some(next))
+}
+
 fn evaluate_inner(observation: &Observation, settings: &Settings) -> Result<Plan> {
     let set = &observation.set;
     ensure!(
@@ -543,6 +586,25 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
         .fm_config()?;
         return Ok(Plan::Freeze(bindings));
     };
+    for (index, pod) in observation.pods.iter().enumerate() {
+        let pod = pod.as_ref().context("missing original Pod")?;
+        if !pod
+            .finalizers()
+            .iter()
+            .any(|value| value == crate::processes::FINALIZER)
+        {
+            let map = observation.config_maps[index]
+                .as_ref()
+                .context("missing original ConfigMap")?;
+            ensure!(
+                pod.metadata.deletion_timestamp.is_none()
+                    && map.immutable != Some(true)
+                    && map.data.as_ref().is_none_or(BTreeMap::is_empty),
+                "original cleanup retention disappeared after node configuration publication"
+            );
+            return Ok(Plan::RetainCleanupReport(index));
+        }
+    }
     let Some(report) = &observation.fm else {
         return Ok(Plan::StartFm(cohort));
     };
@@ -589,10 +651,9 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
                         && report.status.phase == Phase::Serving,
                     "native handoff completion contradicts its final configuration"
                 );
-                let mut next = status.clone();
+                let mut next = completed_configuration_status(status, report, deleting)?
+                    .context("handoff completion did not advance its accepted baseline")?;
                 next.switchover = Some(observed.clone());
-                next.configuration_epoch = Some(intent.configuration_epoch);
-                next.primary_node_id = Some(intent.target_node_id.clone());
                 next.service_endpoint = None;
                 next.phase = if deleting {
                     ControllerPhase::Stopping
@@ -711,6 +772,11 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
                 .is_some_and(|endpoint| !endpoint.is_empty()),
         "serving FM report has no native service endpoint"
     );
+    if !deleting {
+        if let Some(next) = completed_configuration_status(status, report, false)? {
+            return Ok(Plan::Status(Box::new(next)));
+        }
+    }
     let publish = serving && !deleting;
     let primary = report.primary_index()?;
     let selector = if publish {
