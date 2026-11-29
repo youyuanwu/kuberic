@@ -136,11 +136,16 @@ async fn drive(
         }
         tokio::select! {
             Some(request) = requests.recv(), if !stopping => {
-                let result = state.request_switchover(
+                let now = started.elapsed();
+                let result = state.propose_switchover(
                     &request.target_node_id,
                     request.previous_configuration_epoch,
-                    started.elapsed(),
-                );
+                ).and_then(|proposal| {
+                    if let Some(proposal) = proposal {
+                        state.accept_switchover(proposal, now)?;
+                    }
+                    Ok(())
+                });
                 publish(state, previous, observe)?;
                 request.accepted.send(result)
                     .map_err(|_| anyhow::anyhow!("switchover request owner dropped before acceptance"))?;

@@ -503,7 +503,7 @@ raw wire history, an event journal or another application owner.
 ## 6. Current FM field-by-field disposition
 
 This inventory covers every field of the current
-[`State`](../kuberic-fm/src/state.rs#L129-L154), not a serialization plan.
+[`State`](../kuberic-fm/src/state.rs), not a serialization plan.
 Nested state is classified separately where needed.
 
 | Current field | Disposition in the proposed contract |

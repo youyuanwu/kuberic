@@ -308,8 +308,12 @@ Resource effects include installing report retention, releasing it after a
 committed receipt, publishing configuration and updating routing. Observation
 and pre-effect revalidation cannot mutate these resources. Backend-local
 `reserve`/allocation/cohort caches are not recovery authorization; validate
-against the committed view and exact live resources instead. Any local cache
-is disposable and must not require the old process to have admitted the set.
+against the committed view and exact live resources instead. Those admission
+caches are disposable and must not require the old process to have admitted
+the set. Session-local frozen descriptions, outcomes and correlated request
+ownership still need retention until their obligations resolve; losing them
+requires qualified native reconstruction/replay or an explicit blocked cut,
+not success reconstructed from arbitrary new inventory.
 
 ## 5. Control ownership and stable native transport
 
@@ -617,6 +621,10 @@ from existing receipts; it adds no persisted cleanup stage.
 
 ## 9. Required upstream fube contracts
 
+The [move-forward proposal](move-forward-proposal.md) sequences Kuberic-owned
+FM policy and durable reconciliation, treating these upstream contracts as
+explicit recovery gates rather than adopting fube's local FM manager.
+
 The pinned fube baseline is
 `8cccf93fff74615b29b1d99a176870245257505d`. It already has live-session
 generation/LFUM machinery, but its
@@ -679,6 +687,11 @@ store adapter cannot supply them on fube's behalf.
 ## 10. Delivery boundaries
 
 Recommended increments:
+
+Start the first increment with the
+[handoff proposal/acceptance seam](move-forward-proposal.md#step-1-refactor-the-existing-fm-policy).
+This preserves in-memory standalone acceptance and current refusal behavior;
+it is preparatory work, not completion of the authority/core refactor.
 
 1. **Minimal authority and convergence:** add only the missing C/T, owner and
    non-derivable fence/receipt fields to KubericSet. Extract the pure FM

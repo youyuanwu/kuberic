@@ -1,0 +1,329 @@
+# Proposal: move Kuberic forward with its own FM
+
+**Status: proposed roadmap; initial decision seams implemented.** This is the
+implementation direction for the
+[operator restart design](operator-restart-design.md) and
+[minimal state contract](operator-restart-state.md), not another authority
+schema or a claim of restart support.
+
+## 1. Decision
+
+Kuberic should own FM policy and Kubernetes reconciliation. Evolve the existing
+`kuberic-fm` core rather than embedding fube's local FM or rebuilding the
+archived reliability stack.
+
+Use fube for native Node/RA/RAP/Hosting execution, protocol types, codecs and
+control-session adapters. Kuberic owns accepted membership/configuration
+intent, epoch and replica allocation, durable authority and Kubernetes effects.
+RA retains native progress/history analysis, candidate recommendations and
+separate PC/CC quorum checks.
+
+The archived controller's useful pattern remains:
+
+```text
+observe -> evaluate -> commit authority -> execute justified effects
+```
+
+Do not restore its custom agent protocol, broader replacement/recovery
+machinery or parallel operation records merely because the operator owns FM
+policy again. Owning policy is not a reason to reimplement replication,
+copy/build or native reconfiguration.
+
+## 2. Starting point and reuse boundary
+
+Kuberic already implements FM logic in
+[`kuberic-fm/src/state.rs`](../kuberic-fm/src/state.rs). Its process
+[runtime](../kuberic-fm/src/runtime.rs) initializes fresh state, drives native
+commands and publishes observations. The Kubernetes
+[`ProcessFm`](../kuberic-operator/src/fm.rs) adapter wraps that autonomous
+session, while the [reconciler](../kuberic-operator/src/reconciler.rs) performs
+Kubernetes planning and status writes.
+
+That is a useful implementation base, but not the intended recovery boundary:
+the process core advances authority and sends commands before its status
+projection becomes durable. Adding persistence callbacks would retain that
+second decision loop and its crash windows.
+
+Fube's [local FM](../fube/crates/tools/fube-cluster/README.md#fm-process-boundary)
+is not a drop-in replacement. It owns an in-memory ledger and autonomous
+native progress under private same-host launch metadata and cleanup receipts.
+It does not provide a Kubernetes CAS boundary or external-FM restart admission.
+Do not make Kuberic emulate that supervisor interface or fork its manager.
+
+Reuse native adapters and genuinely shared pure helpers where useful. Extract
+a shared helper only when there is a concrete common invariant; do not delay
+Kuberic's controller work to design a general reusable FM framework.
+
+## 3. Target architecture
+
+| Component | Ownership |
+|---|---|
+| Pure `kuberic-fm` policy | Configuration/placement decisions, epoch and replica allocation, exact native evidence validation; no I/O or private authority advancement |
+| Kuberic reconciler | Sole durable authority writer; accepts proposals by KubericSet CAS and dispatches effects only from committed authority |
+| Read-only observers | Exact Kubernetes and native evidence with UID/incarnation/correlation context; no status or finalizer mutations |
+| Native effect/session adapter | Transport, admission, generation negotiation, bounded requests and native event delivery; no independent placement or configuration decisions |
+| Kubernetes effect adapter | UID/resourceVersion-fenced provisioning, routing, retention and cleanup |
+| Fube Node/RA/RAP/Hosting | Native replica execution, history/quorum work, application ownership and actual completion |
+
+```text
+watch / native event / requeue
+    -> observe exact resources and native evidence
+    -> validate committed AuthorityView
+    -> pure policy: proposal / eligible effect / wait / block
+    -> reconciler CAS, if new authority or an essential receipt is needed
+    -> revalidate ownership and execute committed effects
+    -> observe again
+```
+
+The result categories above are conceptual, not new public Rust API
+declarations. An authority proposal cannot send a command. An eligible retry
+of already accepted intent need not create another status write.
+
+Keep one copy of FM policy. Kubernetes planning must not duplicate it, and the
+native adapter must not run another autonomous `ProcessFm` decision task.
+A standalone process driver may use the same core with in-memory acceptance;
+that does not grant the standalone driver durable recovery.
+
+Extend the existing [evaluator](../kuberic-operator/src/plan.rs) and reconciler
+dispatch rather than add another orchestration framework. Keep Kubernetes
+resource/routing predicates there and invoke shared FM policy for native
+authority decisions. These are ownership boundaries, not a requirement for a
+new trait or subsystem per table row.
+
+Native events enqueue the same reconciliation path. Preserve request ownership
+and backpressure; coalescing wakeups must not discard otherwise unrecoverable
+evidence.
+
+## 4. Authority and lifecycle rules
+
+Use the existing KubericSet as the single durable boundary. Its UID identifies
+the lifetime; resourceVersion is an opaque CAS token. Reuse exact allocation
+and resource bindings. The selected state contract retains only:
+
+- The current owner fence and native generation.
+- Completed configuration C: epoch, Primary and exact active identities.
+- One accepted successor T and the outstanding repair identity/anchor.
+- Essential native deletion and positive physical-cleanup receipts.
+
+Derive roles, permitted execution modes and progress from that authority and
+observations. Do not serialize `State`, socket/task handles, full native
+inventories, callback transcripts or RA phase cursors. Retry pacing and attempt
+timeouts stay local; uncertainty cannot allocate another epoch or erase T.
+Native failures remain action-specific and explicit.
+
+Disposable observations are not necessarily discardable between
+reconciliations. Retain bounded session-local frozen descriptions, native
+outcomes and correlated request ownership until their obligations resolve.
+CAS delays/conflicts must not replace an accepted command's endpoint/LSN
+fields with a newer inventory or lose its actual completion. Cached evidence
+does not authorize an uncommitted proposal. If evidence is lost before its
+native reconstruction/replay cut is qualified, block rather than invent
+success. This is neither durable raw-wire history nor recovery authority.
+
+Commit exact intent before its command or destructive report acknowledgement.
+Commit proven completion before effects depending on the new C. Resolve an
+ambiguous API write by directly reading the same parent, not by assuming failure
+and allocating again. Diagnostic writers must preserve canonical authority.
+
+Recovery-enabled lifetimes use a stable FM discovery Service, bound by exact
+UID/address, with a fenced EndpointSlice for the current operator listener.
+Service routing is discovery, not native admission or writer fencing. Original
+Node addresses and peer topology remain unchanged.
+
+Separate the immutable advertised discovery address from disposable concrete
+listener binding. Current startup binds `config.fm.address` and requires the
+listener to match it; that cannot remain the rule when it becomes a ClusterIP.
+Update binding/validation deliberately while preserving exact native identity
+checks. Listener IP/port is not another persisted authority field.
+
+Derive provisioning, native-control and cleanup-only modes:
+
+| Mode | Rule |
+|---|---|
+| Provisioning | Finish permitted original bindings/configuration publication before requiring all Nodes; absence of C does not prove no native command ran |
+| Native control | Admit the current FM owner and obtain required native evidence before replica/configuration work |
+| Cleanup-only | Complete native deletion receipts with no T/repair permit fenced physical/Kubernetes cleanup without reconstructing an FM or reconnecting retired Nodes |
+
+For cleanup, the original supervisor retains the exact lifetime report.
+A read-only observer validates it; the reconciler commits the compact receipt
+before an explicit child-fenced effect releases report retention. Pod absence,
+socket closure, elapsed time and a lost FM task handle are not cleanup evidence.
+
+The detailed [state contract](operator-restart-state.md) remains canonical;
+this roadmap does not introduce a second schema.
+
+## 5. Implementation sequence
+
+### Step 1: refactor the existing FM policy
+
+Start with a handoff proposal/acceptance seam: extract deterministic handoff
+validation and native request construction, then have the existing standalone
+state/driver accept the result in memory. Retain one policy implementation,
+frozen descriptions and the current execution path. Leave CRD, discovery and
+recovery admission unchanged.
+
+**First-slice exit:** evaluating without acceptance changes no authority and
+produces the same intent. Acceptance allocates one epoch; duplicate requests
+remain idempotent and in-flight retargeting is refused. Exact retries and only
+the matched final completion preserve their current behavior. Existing fatal
+timeouts and restart refusal remain unchanged. No upstream fube contract is
+needed.
+
+The preparatory seam is implemented by `State::propose_switchover` and
+`State::accept_switchover`. The standalone runtime explicitly plans and accepts
+in memory; the existing `request_switchover` entry point remains a compatibility
+wrapper. Proposals retain the exact native baseline and reject changed
+membership or deployment/FM authority. Matching accepted duplicates do not
+advance authority or retry clocks. No CRD or restart capability is added.
+
+Verified application-host loss also uses `State::propose_app_host_loss` and
+`State::accept_app_host_loss`. Primary failover and Secondary removal are
+planned without mutation, revalidated at acceptance and accepted before the
+report ACK. Exact retained reports cannot overwrite current intent, including
+after candidate redirection. Both seams share original FM-authority fencing.
+
+Bootstrap and repair admission use `State::propose_admission` and
+`State::accept_admission`, with the same authority fence. Proposals require
+actual native creation/build completions; repair also requires predecessor
+deletion. Acceptance freezes the exact request but does not advance completed
+membership. Dispatch preserves wire validation and retries; only the final
+native configuration reply admits the members.
+
+This is preparatory work, not completion of the whole pure-core refactor.
+Then separate accepted authority, retained session-local observations and
+effect execution across bootstrap, failover, repair, handoff and replay in
+small increments, reusing the same decision/acceptance boundary.
+
+Adapt the standalone driver to accept proposals in memory and execute their
+effects. Preserve existing supported journeys and refusal behavior; do not
+claim restart support or silently change the old deployment's timeout policy.
+Keep protocol/evidence validation shared with the future Kubernetes driver.
+
+**Exit:** focused core/wire and real-process tests preserve native semantics,
+exact retries, final-completion barriers and existing owned shutdown. The core
+is independently evaluable without a socket or Kubernetes client.
+
+### Step 2: make the Kubernetes reconciler the sole FM authority writer
+
+Implement the versioned authority and `AuthorityView` in the existing operator.
+Replace the autonomous Kubernetes `ProcessFm` path with explicit observation
+and effect interfaces using the same FM policy.
+
+Commit allocation/intent/receipts before effects. Remove backend-local
+reservation/session caches as recovery authority. Make finalizer installation
+and release explicit effects, and add the owner/child-projection fences.
+Provision stable FM discovery for new versioned lifetimes.
+
+Fence error handling as well as normal dispatch. The current `block()` path
+rereads resources, invalidates FM control, withdraws routing and clears
+`primary_node_id`; it cannot be reused unchanged with owner terms and canonical
+C. A stale worker must not mutate projections/report retention or invalidate
+another owner's session. Routing withdrawal cannot erase C's Primary.
+
+Keep fresh-only admission and explicit restart refusal while upstream
+cross-session recovery is unavailable. Persisting authority is necessary but
+does not make native progress reconstructible.
+
+**Exit:** mock API tests prove CAS conflict/ambiguous-write handling,
+commit-before-effect, partial provisioning and receipt-before-retention-release.
+Hold native evidence across delayed/conflicting acceptance without changing
+exact retries or issuing a premature destructive ACK. Resume a paused old
+worker through `Blocked` after takeover and verify no new-owner mutation,
+session invalidation or canonical C clearing. Test distinct advertised and
+bound listener addresses with unchanged native identities/topology.
+Real-process and owned KinD journeys preserve current bootstrap, handoff,
+application-crash repair, routing and teardown behavior.
+
+### Step 3: establish the minimum fube recovery capabilities
+
+Work against fube's supported external-Node profile, not its local FM manager.
+The [R1-R6 contract](operator-restart-state.md#5-reconstruction-contract-required-from-fube)
+remains the dependency checklist:
+
+Agree the full contracts upfront, but maintain a per-cut dependency and
+qualification matrix. Stable-cohort recovery needs its exact native basis and
+subsequent ordinary work/shutdown, not every interrupted-lifecycle replay case.
+Interrupted create/build, redirection and teardown recovery can remain separate
+gates; never weaken strict descriptions or stale-owner handling to obtain the
+smaller milestone.
+
+| Capability | Required for Kuberic |
+|---|---|
+| R1/R2: admission and observation | Authorized newer FM takeover even with the old socket alive; original owners survive; nonempty exact-incarnation discovery |
+| R3/R4: outcomes and descriptions | Actual pending/success/failure and native-approved exact retry/completion descriptions across sessions |
+| R5/R6: closure and replay | Exact deletion/cleanup obligations and bounded duplicate/stale handling without historical-success fabrication |
+
+Reuse existing generation, LFUM, logical-target and native replay machinery.
+Extend shared Node/session admission only where the external profile lacks the
+required contract. Existing disconnected local shutdown is a foundation, not
+proof that all composed closure cuts are qualified.
+
+Agree the supersession admission policy, explicit recovery opt-in/version and
+minimum observation/replay surface before enabling it. Neither a greater
+integer, a remote advertisement nor a Kubernetes Lease alone authorizes a Node
+to accept the new FM. Plain TCP is not authentication.
+
+No new fube persistence engine, Kubernetes dependency, production FM service or
+protected replicator/provider method change is required for this failure model.
+Step 3 can proceed alongside Steps 1-2, but its absence must not block the
+controller refactor or be concealed by a success-shaped fallback.
+
+**Exit for each advertised cut:** fube real-process tests establish its required
+handover, exact evidence, stale-owner fencing and transport-drain contracts on
+the specified surviving original owners. Step 4 does not wait for Step 5's
+full interruption matrix. Transport reacquisition and LFUM ACKs alone do not
+satisfy any gate that requires native outcomes.
+
+### Step 4: enable stable-cohort operator restart
+
+Start with a fully admitted 3/2 partition, no accepted in-flight T/repair, and
+all required original owners alive. Load retained authority, claim a new owner,
+establish native fences, observe exact state and resume eligible work.
+
+Require the relevant R1-R6 behavior for this stable recovery and subsequent
+ordinary work/owned shutdown. Matching inventory alone cannot substitute for
+required native completion. Unsupported in-flight or missing-owner cuts block.
+
+**Exit:** restart the operator/FM process without replacing Pods, Nodes or
+applications. Verify unchanged identities and acknowledged data, new writes,
+a later handoff, old-owner rejection and positive owned cleanup. Separately
+qualify Kubernetes CAS/routing fences; FM endpoint withdrawal is not evidence
+that a writer stopped.
+
+### Step 5: enable interrupted lifecycle cuts incrementally
+
+Add only qualified bootstrap, failover/redirection, repair, handoff and teardown
+cuts. Replay the accepted semantic intent without another allocation or weakened
+description checks. Keep native GetLSN/quorum and final RAP completion barriers.
+
+Test commands accepted but not observed, locally completed work with lost
+replies, held real copy/role callbacks, repeated recovery and stale completions.
+For receipt-complete teardown, qualify cleanup-only recovery without fresh
+native admission, including report retention across operator loss.
+
+**Exit:** each advertised cut has exact outcome/receipt and crash-window
+evidence. Unimplemented cuts remain explicit; there is no blanket restart claim.
+Genuine responsive unequal-history RA candidate-redirection qualification
+remains separately deferred, not a prerequisite for the controller refactor.
+
+## 6. Delivery and compatibility
+
+Ship small, self-contained increments with targeted tests, preserving the
+current supported process and Kubernetes journeys. Schema/driver changes must
+keep their directly dependent tests, generated CRD and installation resources
+consistent. Extend existing suites rather than create another test framework.
+
+Enable recovery only for newly created, explicitly versioned lifetimes with
+the required fube capability and durable contract. Do not reinterpret existing
+frozen-Pod-IP/fresh-only deployments as recoverable. State migration and
+automatic operator-image upgrade are separate work.
+
+Use the [feature-parity tracker](feature-parity.md) to record proven capability,
+not implementation milestones. Whole-Node/Pod replacement, durable application
+storage, resize, rolling upgrades, data-loss policy and lost-authority/etcd
+recovery remain out of scope.
+
+**Step 1's handoff, application-loss and admission seams are implemented**, not
+the full FM refactor. Continue with the remaining decision boundaries and acceptance
+coverage before starting durable reconciler integration. Upstream recovery
+remains a separate gate.

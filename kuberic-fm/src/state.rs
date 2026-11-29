@@ -52,6 +52,43 @@ pub struct Switchover {
     pub completed: bool,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct ProposalAuthority {
+    deployment: String,
+    fm: NodeInstance,
+    generation: GenerationHeader,
+}
+
+/// An unaccepted handoff frozen against exact membership and FM authority.
+#[derive(Clone, Debug, PartialEq)]
+#[must_use]
+pub struct SwitchoverProposal {
+    authority: ProposalAuthority,
+    baseline: ConfigurationReply,
+    configuration: DoReconfiguration,
+    switchover: Switchover,
+}
+
+/// A verified application-loss decision, not an acknowledgement or native completion.
+#[derive(Clone, Debug, PartialEq)]
+#[must_use]
+pub struct AppHostLossProposal {
+    authority: ProposalAuthority,
+    node: usize,
+    report: ReplicaUp,
+    baseline: ConfigurationReply,
+    configuration: DoReconfiguration,
+    reconfiguration: Reconfiguration,
+}
+
+/// A frozen admission request derived from actual native creation/build completions.
+#[derive(Clone, Debug, PartialEq)]
+#[must_use]
+pub struct AdmissionProposal {
+    authority: ProposalAuthority,
+    configuration: DoReconfiguration,
+}
+
 #[derive(Clone, Debug)]
 pub struct Outbound {
     pub node: usize,
@@ -93,7 +130,7 @@ enum Operation {
     Switchover(usize),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Reconfiguration {
     Failover(usize),
     RemoveSecondary(usize),
@@ -303,6 +340,19 @@ impl State {
         Ok(())
     }
 
+    fn proposal_authority(&self) -> Result<ProposalAuthority> {
+        Ok(ProposalAuthority {
+            deployment: self.config.deployment.clone(),
+            fm: self
+                .config
+                .fm
+                .identity
+                .native()
+                .map_err(anyhow::Error::msg)?,
+            generation: self.config.generation()?,
+        })
+    }
+
     fn clock(&mut self, now: Duration) -> Result<()> {
         ensure!(now >= self.now, "FM clock moved backwards");
         self.now = now;
@@ -454,32 +504,7 @@ impl State {
                     )?,
                 )
             } else {
-                let completed = self.configured.as_ref().context("missing repair base")?;
-                let mut unit = completed.unit.clone();
-                Self::advance_same_primary_epoch(&mut unit)?;
-                let mut replicas = completed.replicas.clone();
-                for replica in &mut replicas.0 {
-                    replica.previous_role = replica.current_role;
-                }
-                let mut built = repair
-                    .built
-                    .as_ref()
-                    .context("missing repair build")?
-                    .replica
-                    .clone();
-                built.previous_role = NativeReplicaRole::Idle;
-                built.current_role = NativeReplicaRole::Secondary;
-                replicas.0.push(built);
-                let request = DoReconfiguration {
-                    configuration: Configuration {
-                        unit,
-                        replicas,
-                        service: self.initial.service.clone(),
-                    },
-                    phase0_duration: i64::MAX,
-                };
-                let message = do_reconfiguration_message(&request, &generation)?;
-                self.configuration = Some(request);
+                let message = self.admission_message(&generation)?;
                 (Operation::RepairConfigure, self.primary, message)
             }
         } else if self.primary_reply.is_none() {
@@ -512,37 +537,118 @@ impl State {
                 add_replica_message(&request, &generation)?,
             )
         } else if self.configured.is_none() {
-            let mut replicas = vec![self
-                .primary_reply
-                .as_ref()
-                .context("missing primary")?
-                .replica
-                .clone()];
-            replicas[0].previous_role = NativeReplicaRole::Primary;
-            for build in &self.builds {
-                let mut replica = build.replica.clone();
-                replica.previous_role = NativeReplicaRole::Idle;
-                replica.current_role = NativeReplicaRole::Secondary;
-                replicas.push(replica);
-            }
-            let mut unit = self.initial.unit.clone();
-            unit.previous = unit.current;
-            unit.current.configuration += 1;
-            let request = DoReconfiguration {
-                configuration: Configuration {
-                    unit,
-                    replicas: ObjectArray(replicas),
-                    service: self.initial.service.clone(),
-                },
-                phase0_duration: i64::MAX,
-            };
-            let message = do_reconfiguration_message(&request, &generation)?;
-            self.configuration = Some(request);
+            let message = self.admission_message(&generation)?;
             (Operation::Configure, self.primary, message)
         } else {
             return Ok(None);
         };
         Ok(Some((operation, Outbound { node, message })))
+    }
+
+    /// Returns no proposal until required native work completes, or if already accepted.
+    pub fn propose_admission(&self) -> Result<Option<AdmissionProposal>> {
+        self.healthy()?;
+        let configuration = match self.phase() {
+            Phase::Configuring => {
+                let mut replicas = vec![self
+                    .primary_reply
+                    .as_ref()
+                    .context("missing primary")?
+                    .replica
+                    .clone()];
+                replicas[0].previous_role = NativeReplicaRole::Primary;
+                for build in &self.builds {
+                    let mut replica = build.replica.clone();
+                    replica.previous_role = NativeReplicaRole::Idle;
+                    replica.current_role = NativeReplicaRole::Secondary;
+                    replicas.push(replica);
+                }
+                let mut unit = self.initial.unit.clone();
+                Self::advance_same_primary_epoch(&mut unit)?;
+                Configuration {
+                    unit,
+                    replicas: ObjectArray(replicas),
+                    service: self.initial.service.clone(),
+                }
+            }
+            Phase::Restoring if self.reconfiguration.is_none() => {
+                let repair = self.repair.as_ref().context("missing retained repair")?;
+                if !repair.deleted {
+                    return Ok(None);
+                }
+                let Some(built) = &repair.built else {
+                    return Ok(None);
+                };
+                let completed = self.configured.as_ref().context("missing repair base")?;
+                let mut unit = completed.unit.clone();
+                Self::advance_same_primary_epoch(&mut unit)?;
+                let mut replicas = completed.replicas.clone();
+                for replica in &mut replicas.0 {
+                    replica.previous_role = replica.current_role;
+                }
+                let mut built = built.replica.clone();
+                built.previous_role = NativeReplicaRole::Idle;
+                built.current_role = NativeReplicaRole::Secondary;
+                replicas.0.push(built);
+                Configuration {
+                    unit,
+                    replicas,
+                    service: self.initial.service.clone(),
+                }
+            }
+            _ => return Ok(None),
+        };
+        let request = DoReconfiguration {
+            configuration,
+            phase0_duration: i64::MAX,
+        };
+        if self.configuration.as_ref() == Some(&request) {
+            return Ok(None);
+        }
+        ensure!(
+            self.pending.is_none(),
+            "admission requires completion of preceding native work"
+        );
+        Ok(Some(AdmissionProposal {
+            authority: self.proposal_authority()?,
+            configuration: request,
+        }))
+    }
+
+    /// Acceptance freezes intent, not membership; only final native completion admits it.
+    pub fn accept_admission(&mut self, proposal: AdmissionProposal) -> Result<()> {
+        self.healthy()?;
+        ensure!(
+            proposal.authority == self.proposal_authority()?,
+            "admission proposal targets a different deployment or FM authority"
+        );
+        if self.configuration.as_ref() == Some(&proposal.configuration) {
+            return Ok(());
+        }
+        let expected = self
+            .propose_admission()?
+            .context("admission proposal is no longer eligible")?;
+        ensure!(
+            proposal == expected,
+            "admission proposal differs from current native completion evidence"
+        );
+        self.configuration = Some(proposal.configuration);
+        Ok(())
+    }
+
+    fn admission_message(&mut self, generation: &GenerationHeader) -> Result<Message> {
+        if let Some(proposal) = self.propose_admission()? {
+            let message = do_reconfiguration_message(&proposal.configuration, generation)?;
+            self.accept_admission(proposal)?;
+            Ok(message)
+        } else {
+            Ok(do_reconfiguration_message(
+                self.configuration
+                    .as_ref()
+                    .context("missing accepted admission")?,
+                generation,
+            )?)
+        }
     }
 
     pub fn observe(&mut self, node: usize, message: &Message) -> Result<Option<Message>> {
@@ -624,21 +730,8 @@ impl State {
                 if body.replicas.0.is_empty() && body.dropped.0.is_empty() && body.last {
                     self.bootstrapped[node] = true;
                 } else {
-                    ensure!(
-                        !body.last && body.replicas.0.is_empty() && body.dropped.0.len() == 1,
-                        "unsupported replica inventory"
-                    );
+                    self.validate_app_host_loss_report(node, &body)?;
                     let report = &body.dropped.0[0];
-                    ensure!(
-                        report.service == self.initial.service
-                            && report.intermediate == Epoch::default()
-                            && !report.report_from_primary
-                            && !report.local_deleted
-                            && report.replicas.0.len() == 1
-                            && report.replicas.0[0].intermediate_role == NativeReplicaRole::None
-                            && report.replicas.0[0].description == self.dropped(node)?,
-                        "dropped inventory does not match the exact original replica"
-                    );
                     if self.deleting[node]
                         || self
                             .repair
@@ -649,13 +742,8 @@ impl State {
                             report.unit == self.deletion_target(node)?.0,
                             "dropped inventory changed the retained deletion epoch"
                         );
-                    } else if let Some(original) = &self.losses[node] {
-                        ensure!(
-                            original == &body,
-                            "changed original application-loss report"
-                        );
-                    } else {
-                        self.app_host_lost(node, &body)?;
+                    } else if let Some(proposal) = self.propose_app_host_loss(node, &body)? {
+                        self.accept_app_host_loss(proposal)?;
                     }
                 }
                 Some(replica_up_reply_message(&body, &generation)?)
@@ -1190,7 +1278,49 @@ impl State {
         Ok(())
     }
 
-    fn app_host_lost(&mut self, node: usize, report: &ReplicaUp) -> Result<()> {
+    fn validate_app_host_loss_report(&self, node: usize, report: &ReplicaUp) -> Result<()> {
+        ensure!(
+            node < self.config.nodes.len()
+                && !self.disconnected[node]
+                && self.node_up[node].is_some(),
+            "foreign, disconnected or unregistered loss source"
+        );
+        ensure!(
+            !report.from_fmm
+                && !report.last
+                && report.replicas.0.is_empty()
+                && report.dropped.0.len() == 1,
+            "unsupported replica inventory"
+        );
+        let dropped = &report.dropped.0[0];
+        ensure!(
+            dropped.service == self.initial.service
+                && dropped.intermediate == Epoch::default()
+                && !dropped.report_from_primary
+                && !dropped.local_deleted
+                && dropped.replicas.0.len() == 1
+                && dropped.replicas.0[0].intermediate_role == NativeReplicaRole::None
+                && dropped.replicas.0[0].description == self.dropped(node)?,
+            "dropped inventory does not match the exact original replica"
+        );
+        Ok(())
+    }
+
+    /// Returns no proposal for the same currently retained application-loss report.
+    pub fn propose_app_host_loss(
+        &self,
+        node: usize,
+        report: &ReplicaUp,
+    ) -> Result<Option<AppHostLossProposal>> {
+        self.healthy()?;
+        self.validate_app_host_loss_report(node, report)?;
+        if let Some(original) = &self.losses[node] {
+            ensure!(
+                original == report,
+                "changed original application-loss report"
+            );
+            return Ok(None);
+        }
         ensure!(
             self.switchover.as_ref().is_none_or(|swap| swap.completed),
             "application loss during planned switchover is not qualified"
@@ -1270,12 +1400,35 @@ impl State {
                 replica.last_lsn = -1;
             }
         }
-        self.configuration = Some(DoReconfiguration {
-            configuration,
-            phase0_duration: i64::MAX,
-        });
-        self.losses[node] = Some(report.clone());
-        self.reconfiguration = Some(reconfiguration);
+        Ok(Some(AppHostLossProposal {
+            authority: self.proposal_authority()?,
+            node,
+            report: report.clone(),
+            baseline: completed.clone(),
+            configuration: DoReconfiguration {
+                configuration,
+                phase0_duration: i64::MAX,
+            },
+            reconfiguration,
+        }))
+    }
+
+    /// Revalidates the decision; an already retained report cannot replace current intent.
+    pub fn accept_app_host_loss(&mut self, proposal: AppHostLossProposal) -> Result<()> {
+        self.healthy()?;
+        ensure!(
+            proposal.authority == self.proposal_authority()?,
+            "application-loss proposal targets a different deployment or FM authority"
+        );
+        if let Some(expected) = self.propose_app_host_loss(proposal.node, &proposal.report)? {
+            ensure!(
+                proposal == expected,
+                "application-loss proposal differs from the current completed membership"
+            );
+            self.configuration = Some(proposal.configuration);
+            self.losses[proposal.node] = Some(proposal.report);
+            self.reconfiguration = Some(proposal.reconfiguration);
+        }
         Ok(())
     }
 
@@ -1360,12 +1513,12 @@ impl State {
         })
     }
 
-    pub fn request_switchover(
-        &mut self,
+    /// Returns no proposal for an already accepted matching handoff.
+    pub fn propose_switchover(
+        &self,
         target_node_id: &str,
         previous_configuration_epoch: i64,
-        now: Duration,
-    ) -> Result<()> {
+    ) -> Result<Option<SwitchoverProposal>> {
         self.healthy()?;
         if let Some(swap) = self
             .switchover
@@ -1376,7 +1529,7 @@ impl State {
                 swap.target_node_id == target_node_id,
                 "accepted switchover cannot be retargeted"
             );
-            return Ok(());
+            return Ok(None);
         }
         ensure!(
             self.phase() == Phase::Serving && self.pending.is_none(),
@@ -1437,18 +1590,67 @@ impl State {
             replica.last_lsn = -1;
         }
         let configuration_epoch = configuration.unit.current.configuration;
-        self.clock(now)?;
-        self.configuration = Some(DoReconfiguration {
-            configuration,
-            phase0_duration: i64::MAX,
-        });
-        self.switchover = Some(Switchover {
-            source_node_id: self.config.nodes[self.primary].identity.id.clone(),
-            target_node_id: target_node_id.into(),
-            previous_configuration_epoch,
-            configuration_epoch,
-            completed: false,
-        });
+        Ok(Some(SwitchoverProposal {
+            authority: self.proposal_authority()?,
+            baseline: completed.clone(),
+            configuration: DoReconfiguration {
+                configuration,
+                phase0_duration: i64::MAX,
+            },
+            switchover: Switchover {
+                source_node_id: self.config.nodes[self.primary].identity.id.clone(),
+                target_node_id: target_node_id.into(),
+                previous_configuration_epoch,
+                configuration_epoch,
+                completed: false,
+            },
+        }))
+    }
+
+    /// Accepts a current proposal or exact retained duplicate without restarting retries.
+    pub fn accept_switchover(&mut self, proposal: SwitchoverProposal, now: Duration) -> Result<()> {
+        self.healthy()?;
+        ensure!(
+            proposal.authority == self.proposal_authority()?,
+            "switchover proposal targets a different deployment or FM authority"
+        );
+        if let Some(expected) = self.propose_switchover(
+            &proposal.switchover.target_node_id,
+            proposal.switchover.previous_configuration_epoch,
+        )? {
+            ensure!(
+                proposal == expected,
+                "switchover proposal differs from the current completed membership"
+            );
+            self.clock(now)?;
+            self.configuration = Some(proposal.configuration);
+            self.switchover = Some(proposal.switchover);
+        } else {
+            let accepted = self
+                .switchover
+                .as_ref()
+                .context("missing accepted switchover")?;
+            let mut intent = proposal.switchover;
+            intent.completed = accepted.completed;
+            ensure!(
+                intent == *accepted && self.configuration.as_ref() == Some(&proposal.configuration),
+                "switchover proposal differs from the accepted handoff"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn request_switchover(
+        &mut self,
+        target_node_id: &str,
+        previous_configuration_epoch: i64,
+        now: Duration,
+    ) -> Result<()> {
+        if let Some(proposal) =
+            self.propose_switchover(target_node_id, previous_configuration_epoch)?
+        {
+            self.accept_switchover(proposal, now)?;
+        }
         Ok(())
     }
 
