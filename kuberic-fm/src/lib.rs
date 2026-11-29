@@ -8,6 +8,6 @@ pub use config::{Config, ServiceConfig};
 pub use fube_node_runner::{Fm, Identity, Placement};
 pub use runtime::{run, run_guarded, SwitchoverRequest};
 pub use state::{
-    AdmissionProposal, AppHostLossProposal, Outbound, Phase, State, Status, Switchover,
-    SwitchoverProposal,
+    AdmissionCompletionProposal, AdmissionProposal, AppHostLossProposal, Outbound, Phase, State,
+    Status, Switchover, SwitchoverCompletionProposal, SwitchoverProposal,
 };

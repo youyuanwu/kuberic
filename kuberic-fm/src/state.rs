@@ -69,6 +69,18 @@ pub struct SwitchoverProposal {
     switchover: Switchover,
 }
 
+/// A validated final handoff reply, not yet accepted as completed membership.
+#[derive(Clone, Debug, PartialEq)]
+#[must_use]
+pub struct SwitchoverCompletionProposal {
+    authority: ProposalAuthority,
+    baseline: ConfigurationReply,
+    configuration: DoReconfiguration,
+    switchover: Switchover,
+    completion: Outbound,
+    reply: ConfigurationReply,
+}
+
 /// A verified application-loss decision, not an acknowledgement or native completion.
 #[derive(Clone, Debug, PartialEq)]
 #[must_use]
@@ -87,6 +99,19 @@ pub struct AppHostLossProposal {
 pub struct AdmissionProposal {
     authority: ProposalAuthority,
     configuration: DoReconfiguration,
+}
+
+/// A final bootstrap/repair reply frozen against accepted intent and native evidence.
+#[derive(Clone, Debug, PartialEq)]
+#[must_use]
+pub struct AdmissionCompletionProposal {
+    authority: ProposalAuthority,
+    baseline: Option<ConfigurationReply>,
+    configuration: DoReconfiguration,
+    repair: Option<Repair>,
+    predecessor_loss: Option<ReplicaUp>,
+    completion: Outbound,
+    reply: ConfigurationReply,
 }
 
 #[derive(Clone, Debug)]
@@ -156,6 +181,7 @@ struct CandidateChange {
     reply: FailoverUnitReply,
 }
 
+#[derive(Clone, Debug, PartialEq)]
 struct Repair {
     node: usize,
     target: Replica,
@@ -659,7 +685,7 @@ impl State {
         result
     }
 
-    fn observe_inner(&mut self, node: usize, message: &Message) -> Result<Option<Message>> {
+    fn native_action(&self, node: usize, message: &Message) -> Result<String> {
         self.healthy()?;
         ensure!(
             node < 3 && !self.disconnected[node],
@@ -685,11 +711,17 @@ impl State {
             "foreign native FM message actor"
         );
         let action = wire::action(message).map_err(anyhow::Error::msg)?;
-        let action = action.as_str();
         ensure!(
-            self.bootstrapped[node] || matches!(action, "NodeUp" | "ReplicaUp"),
+            self.bootstrapped[node] || matches!(action.as_str(), "NodeUp" | "ReplicaUp"),
             "node report arrived before fresh bootstrap completed"
         );
+        Ok(action)
+    }
+
+    fn observe_inner(&mut self, node: usize, message: &Message) -> Result<Option<Message>> {
+        let action = self.native_action(node, message)?;
+        let action = action.as_str();
+        let generation = self.config.generation()?;
         let response = match action {
             "NodeUp" => {
                 let body = decode_node_up(message)?;
@@ -824,15 +856,7 @@ impl State {
             | "AddReplicaReply"
             | "DoReconfigurationReply"
             | "DeleteReplicaReply" => {
-                if self.completed.iter().any(|completed| {
-                    completed.node == node
-                        && completed.action == action
-                        && completed
-                            .body
-                            .segments()
-                            .flatten()
-                            .eq(message.body().segments().flatten())
-                }) {
+                if self.completion_seen(node, action, message) {
                     return Ok(None);
                 }
                 if action == "DoReconfigurationReply" {
@@ -845,16 +869,33 @@ impl State {
                         return Ok(None);
                     }
                 }
-                self.complete(node, action, message)?;
-                if self.completed.len() == REPLAY_HISTORY {
-                    self.completed.pop_front();
+                if action == "DoReconfigurationReply"
+                    && self.pending.as_ref().is_some_and(|pending| {
+                        matches!(pending.operation, Operation::Switchover(_))
+                    })
+                {
+                    let proposal = self
+                        .propose_switchover_completion(node, message)?
+                        .context("missing unaccepted handoff completion")?;
+                    self.accept_switchover_completion(proposal)?;
+                } else if action == "DoReconfigurationReply"
+                    && self.reconfiguration.is_none()
+                    && self.pending.as_ref().is_some_and(|pending| {
+                        matches!(
+                            pending.operation,
+                            Operation::Configure | Operation::RepairConfigure
+                        )
+                    })
+                {
+                    let proposal = self
+                        .propose_admission_completion(node, message)?
+                        .context("missing unaccepted admission completion")?;
+                    self.accept_admission_completion(proposal)?;
+                } else {
+                    self.complete(node, action, message)?;
+                    self.record_completion(node, action, message);
+                    self.pending = None;
                 }
-                self.completed.push_back(Completion {
-                    node,
-                    action: action.to_owned(),
-                    body: message.body().clone(),
-                });
-                self.pending = None;
                 None
             }
             _ => bail!("unsupported external-FM action: {action}"),
@@ -1037,61 +1078,286 @@ impl State {
             })
     }
 
+    fn completion_seen(&self, node: usize, action: &str, message: &Message) -> bool {
+        self.completed.iter().any(|completed| {
+            completed.node == node
+                && completed.action == action
+                && completed
+                    .body
+                    .segments()
+                    .flatten()
+                    .eq(message.body().segments().flatten())
+        })
+    }
+
+    fn record_completion(&mut self, node: usize, action: &str, message: &Message) {
+        if self.completed.len() == REPLAY_HISTORY {
+            self.completed.pop_front();
+        }
+        self.completed.push_back(Completion {
+            node,
+            action: action.to_owned(),
+            body: message.body().clone(),
+        });
+    }
+
+    fn completion_membership(request: &Configuration) -> Configuration {
+        let mut expected = request.clone();
+        expected.unit.previous = Epoch::default();
+        for replica in &mut expected.replicas.0 {
+            replica.previous_role = NativeReplicaRole::None;
+        }
+        expected
+    }
+
+    /// Validates final admission evidence without updating membership or repair identities.
+    pub fn propose_admission_completion(
+        &self,
+        node: usize,
+        message: &Message,
+    ) -> Result<Option<AdmissionCompletionProposal>> {
+        let action = self.native_action(node, message)?;
+        ensure!(
+            action == "DoReconfigurationReply",
+            "admission completion requires a final configuration reply"
+        );
+        if self.completion_seen(node, &action, message) {
+            return Ok(None);
+        }
+        let pending = self
+            .pending
+            .as_ref()
+            .context("unsolicited native completion")?;
+        ensure!(
+            node == pending.outbound.node,
+            "completion came from the wrong original channel"
+        );
+        ensure!(
+            self.reconfiguration.is_none(),
+            "admission completion cannot accept loss reconfiguration"
+        );
+        let repair = match pending.operation {
+            Operation::Configure => {
+                ensure!(
+                    self.configured.is_none() && self.repair.is_none(),
+                    "bootstrap admission already has completed membership or repair work"
+                );
+                None
+            }
+            Operation::RepairConfigure => {
+                let repair = self.repair.as_ref().context("missing retained repair")?;
+                ensure!(
+                    repair.deleted && repair.built.is_some() && self.configured.is_some(),
+                    "repair admission requires predecessor deletion and actual Ready Idle completion"
+                );
+                Some(repair.clone())
+            }
+            _ => bail!("completion does not target retained bootstrap or repair admission"),
+        };
+        let predecessor_loss = repair
+            .as_ref()
+            .map(|repair| {
+                self.losses[repair.node]
+                    .clone()
+                    .context("missing predecessor loss")
+            })
+            .transpose()?;
+        let configuration = self
+            .configuration
+            .as_ref()
+            .context("missing frozen configuration")?;
+        let (reply, owner) = decode_do_reconfiguration_reply(message)?;
+        ensure!(
+            owner == Owner::Fm && reply.error == 0,
+            "DoReconfigurationReply failed with native error {}",
+            reply.error
+        );
+        let expected = Self::completion_membership(&configuration.configuration);
+        ensure!(
+            reply.unit == expected.unit
+                && reply.replicas.0.len() == 3
+                && expected.replicas.0.iter().all(|replica| {
+                    reply
+                        .replicas
+                        .0
+                        .iter()
+                        .filter(|actual| *actual == replica)
+                        .count()
+                        == 1
+                }),
+            "configuration completion differs from the exact frozen native membership"
+        );
+        Ok(Some(AdmissionCompletionProposal {
+            authority: self.proposal_authority()?,
+            baseline: self.configured.clone(),
+            configuration: configuration.clone(),
+            repair,
+            predecessor_loss,
+            completion: Outbound {
+                node,
+                message: message.clone(),
+            },
+            reply,
+        }))
+    }
+
+    /// Accepts current native evidence; exact retained duplicates cannot discharge newer work.
+    pub fn accept_admission_completion(
+        &mut self,
+        proposal: AdmissionCompletionProposal,
+    ) -> Result<()> {
+        self.healthy()?;
+        ensure!(
+            proposal.authority == self.proposal_authority()?,
+            "admission completion proposal targets a different deployment or FM authority"
+        );
+        if let Some(expected) = self
+            .propose_admission_completion(proposal.completion.node, &proposal.completion.message)?
+        {
+            ensure!(
+                proposal == expected,
+                "admission completion proposal differs from current membership or native evidence"
+            );
+            if let Some(repair) = proposal.repair {
+                let loss = proposal
+                    .predecessor_loss
+                    .context("missing predecessor loss")?;
+                self.identities[repair.node] = (repair.target.id, repair.target.instance);
+                self.repair = None;
+                self.losses[repair.node] = None;
+                if self.retired_losses.len() == REPLAY_HISTORY {
+                    self.retired_losses.pop_front();
+                }
+                self.retired_losses.push_back((repair.node, loss));
+                self.deleting[repair.node] = false;
+            }
+            self.configured = Some(proposal.reply);
+            self.record_completion(
+                proposal.completion.node,
+                "DoReconfigurationReply",
+                &proposal.completion.message,
+            );
+            self.pending = None;
+        }
+        Ok(())
+    }
+
+    /// Validates final native evidence without advancing membership or retry state.
+    pub fn propose_switchover_completion(
+        &self,
+        node: usize,
+        message: &Message,
+    ) -> Result<Option<SwitchoverCompletionProposal>> {
+        let action = self.native_action(node, message)?;
+        ensure!(
+            action == "DoReconfigurationReply",
+            "handoff completion requires a final configuration reply"
+        );
+        if self.completion_seen(node, &action, message) {
+            return Ok(None);
+        }
+        let pending = self
+            .pending
+            .as_ref()
+            .context("unsolicited native completion")?;
+        let Operation::Switchover(target) = pending.operation else {
+            bail!("completion does not target the retained handoff");
+        };
+        ensure!(
+            node == target,
+            "completion came from the wrong original channel"
+        );
+        let switchover = self
+            .switchover
+            .as_ref()
+            .context("missing accepted switchover")?;
+        let configuration = self
+            .configuration
+            .as_ref()
+            .context("missing frozen switchover")?;
+        let (reply, owner) = decode_do_reconfiguration_reply(message)?;
+        let expected = Self::completion_membership(&configuration.configuration);
+        ensure!(
+            owner == Owner::Fm
+                && reply.error == 0
+                && reply.unit == expected.unit
+                && reply.replicas.0.len() == 3
+                && expected.replicas.0.iter().all(|replica| {
+                    reply.replicas.0.iter().filter(|actual| {
+                        let mut normalized = (*actual).clone();
+                        normalized.first_lsn = replica.first_lsn;
+                        normalized.last_lsn = replica.last_lsn;
+                        normalized.service_endpoint = replica.service_endpoint.clone();
+                        normalized == *replica
+                            && if actual.current_role == NativeReplicaRole::Primary {
+                                !actual.service_endpoint.is_empty()
+                            } else {
+                                actual.service_endpoint.is_empty()
+                            }
+                    }).count() == 1
+                }),
+            "switchover completion changed the frozen epoch, identities, roles or endpoints, or failed with native error {}",
+            reply.error
+        );
+        Ok(Some(SwitchoverCompletionProposal {
+            authority: self.proposal_authority()?,
+            baseline: self
+                .configured
+                .as_ref()
+                .context("missing handoff base")?
+                .clone(),
+            configuration: configuration.clone(),
+            switchover: switchover.clone(),
+            completion: Outbound {
+                node,
+                message: message.clone(),
+            },
+            reply,
+        }))
+    }
+
+    /// Accepts exact current evidence; retained duplicate completions leave work untouched.
+    pub fn accept_switchover_completion(
+        &mut self,
+        proposal: SwitchoverCompletionProposal,
+    ) -> Result<()> {
+        self.healthy()?;
+        ensure!(
+            proposal.authority == self.proposal_authority()?,
+            "handoff completion proposal targets a different deployment or FM authority"
+        );
+        if let Some(expected) = self
+            .propose_switchover_completion(proposal.completion.node, &proposal.completion.message)?
+        {
+            ensure!(
+                proposal == expected,
+                "handoff completion proposal differs from current membership or accepted intent"
+            );
+            self.primary = proposal.completion.node;
+            self.configured = Some(proposal.reply);
+            let mut switchover = proposal.switchover;
+            switchover.completed = true;
+            self.switchover = Some(switchover);
+            self.record_completion(
+                proposal.completion.node,
+                "DoReconfigurationReply",
+                &proposal.completion.message,
+            );
+            self.pending = None;
+        }
+        Ok(())
+    }
+
     fn complete(&mut self, node: usize, action: &str, message: &Message) -> Result<()> {
         let pending = self
             .pending
             .as_ref()
             .context("unsolicited native completion")?;
-        let source = match pending.operation {
-            Operation::Switchover(target) => target,
-            _ => pending.outbound.node,
-        };
         ensure!(
-            node == source,
+            node == pending.outbound.node,
             "completion came from the wrong original channel"
         );
         match (pending.operation, action) {
-            (Operation::Switchover(target), "DoReconfigurationReply") => {
-                let (reply, owner) = decode_do_reconfiguration_reply(message)?;
-                let request = &self
-                    .configuration
-                    .as_ref()
-                    .context("missing frozen switchover")?
-                    .configuration;
-                let mut expected = request.clone();
-                expected.unit.previous = Epoch::default();
-                for replica in &mut expected.replicas.0 {
-                    replica.previous_role = NativeReplicaRole::None;
-                }
-                ensure!(
-                    owner == Owner::Fm
-                        && reply.error == 0
-                        && reply.unit == expected.unit
-                        && reply.replicas.0.len() == 3
-                        && expected.replicas.0.iter().all(|replica| {
-                            reply.replicas.0.iter().filter(|actual| {
-                                let mut normalized = (*actual).clone();
-                                normalized.first_lsn = replica.first_lsn;
-                                normalized.last_lsn = replica.last_lsn;
-                                normalized.service_endpoint = replica.service_endpoint.clone();
-                                normalized == *replica
-                                    && if actual.current_role == NativeReplicaRole::Primary {
-                                        !actual.service_endpoint.is_empty()
-                                    } else {
-                                        actual.service_endpoint.is_empty()
-                                    }
-                            }).count() == 1
-                        }),
-                    "switchover completion changed the frozen epoch, identities, roles or endpoints, or failed with native error {}",
-                    reply.error
-                );
-                self.primary = target;
-                self.configured = Some(reply);
-                self.switchover
-                    .as_mut()
-                    .context("missing accepted switchover")?
-                    .completed = true;
-            }
             (Operation::RepairBuild(target), "AddReplicaReply") => {
                 let (reply, owner) = decode_add_replica_reply(message)?;
                 let repair = self.repair.as_mut().context("missing retained repair")?;
@@ -1162,7 +1428,7 @@ impl State {
                     self.builds.push(reply);
                 }
             }
-            (Operation::Configure | Operation::RepairConfigure, "DoReconfigurationReply") => {
+            (Operation::Configure, "DoReconfigurationReply") => {
                 let (reply, owner) = decode_do_reconfiguration_reply(message)?;
                 ensure!(
                     owner == Owner::Fm && reply.error == 0,
@@ -1174,66 +1440,34 @@ impl State {
                     .as_ref()
                     .context("missing frozen configuration")?
                     .configuration;
-                let mut expected = request.clone();
-                expected.unit.previous = Epoch::default();
-                for replica in &mut expected.replicas.0 {
-                    replica.previous_role = NativeReplicaRole::None;
+                let reconfiguration = self
+                    .reconfiguration
+                    .context("missing loss reconfiguration")?;
+                let mut expected = Self::completion_membership(request);
+                expected
+                    .replicas
+                    .0
+                    .retain(|replica| replica.current_role.is_active());
+                ensure!(
+                    Self::loss_completion_matches(&reply, request),
+                    "loss reconfiguration completion differs from the retained epoch, quorum or original membership"
+                );
+                match reconfiguration {
+                    Reconfiguration::Failover(candidate) => self.primary = candidate,
+                    Reconfiguration::RemoveSecondary(_) => ensure!(
+                        expected.replicas.0.iter().all(|replica| {
+                            reply.replicas.0.iter().any(|actual| actual == replica)
+                        }),
+                        "secondary removal changed the admitted primary or survivor endpoints"
+                    ),
                 }
-                if let Some(reconfiguration) = self.reconfiguration {
-                    expected
-                        .replicas
-                        .0
-                        .retain(|replica| replica.current_role.is_active());
-                    ensure!(
-                        Self::loss_completion_matches(&reply, request),
-                        "loss reconfiguration completion differs from the retained epoch, quorum or original membership"
-                    );
-                    match reconfiguration {
-                        Reconfiguration::Failover(candidate) => self.primary = candidate,
-                        Reconfiguration::RemoveSecondary(_) => ensure!(
-                            expected.replicas.0.iter().all(|replica| {
-                                reply.replicas.0.iter().any(|actual| actual == replica)
-                            }),
-                            "secondary removal changed the admitted primary or survivor endpoints"
-                        ),
-                    }
-                    self.reconfiguration = None;
-                    let lost = self
-                        .losses
-                        .iter()
-                        .position(Option::is_some)
-                        .context("missing failed replica")?;
-                    self.repair = Some(self.fresh_repair(lost)?);
-                } else {
-                    ensure!(
-                        reply.unit == expected.unit
-                            && reply.replicas.0.len() == 3
-                            && expected.replicas.0.iter().all(|replica| {
-                                reply
-                                    .replicas
-                                    .0
-                                    .iter()
-                                    .filter(|actual| *actual == replica)
-                                    .count()
-                                    == 1
-                            }),
-                        "configuration completion differs from the exact frozen native membership"
-                    );
-                }
-                if matches!(pending.operation, Operation::RepairConfigure) {
-                    let repair = self.repair.take().context("missing retained repair")?;
-                    self.identities[repair.node] = (repair.target.id, repair.target.instance);
-                    if self.retired_losses.len() == REPLAY_HISTORY {
-                        self.retired_losses.pop_front();
-                    }
-                    self.retired_losses.push_back((
-                        repair.node,
-                        self.losses[repair.node]
-                            .take()
-                            .context("missing predecessor loss")?,
-                    ));
-                    self.deleting[repair.node] = false;
-                }
+                self.reconfiguration = None;
+                let lost = self
+                    .losses
+                    .iter()
+                    .position(Option::is_some)
+                    .context("missing failed replica")?;
+                self.repair = Some(self.fresh_repair(lost)?);
                 self.configured = Some(reply);
             }
             (Operation::Delete(target) | Operation::RepairDelete(target), "DeleteReplicaReply") => {

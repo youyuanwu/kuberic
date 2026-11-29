@@ -176,6 +176,14 @@ wrapper. Proposals retain the exact native baseline and reject changed
 membership or deployment/FM authority. Matching accepted duplicates do not
 advance authority or retry clocks. No CRD or restart capability is added.
 
+Final handoff replies use `State::propose_switchover_completion` and
+`State::accept_switchover_completion`. Planning validates exact native evidence
+without advancing completed membership or clearing retries. Acceptance
+revalidates the original FM authority, completed baseline and frozen handoff
+before updating membership and retaining the exact completion for replay.
+The standalone observation path accepts in memory; retained duplicates cannot
+clear newer pending work.
+
 Verified application-host loss also uses `State::propose_app_host_loss` and
 `State::accept_app_host_loss`. Primary failover and Secondary removal are
 planned without mutation, revalidated at acceptance and accepted before the
@@ -188,6 +196,14 @@ actual native creation/build completions; repair also requires predecessor
 deletion. Acceptance freezes the exact request but does not advance completed
 membership. Dispatch preserves wire validation and retries; only the final
 native configuration reply admits the members.
+
+Their final replies use `State::propose_admission_completion` and
+`State::accept_admission_completion`. Planning preserves the completed baseline,
+pending retries and predecessor/fresh identities. Acceptance revalidates
+authority, exact intent and retained repair evidence before completing
+membership, retiring the predecessor report and advancing repair identities.
+Exact retained duplicates cannot clear later work. Loss-reconfiguration and
+other native lifecycle completions remain to be separated.
 
 This is preparatory work, not completion of the whole pure-core refactor.
 Then separate accepted authority, retained session-local observations and

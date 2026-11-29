@@ -21,6 +21,32 @@ fn start_failover(state: &mut State, config: &kuberic_fm::Config) -> kuberic_fm:
     state.reconcile(Duration::ZERO).unwrap().pop().unwrap()
 }
 
+fn pending_admission(
+    state: &mut State,
+    config: &kuberic_fm::Config,
+    repair: bool,
+) -> kuberic_fm::Outbound {
+    bootstrap(state, config);
+    if repair {
+        let replies = serving(state);
+        let committed = decode_do_reconfiguration_reply(&replies[3].1).unwrap().0;
+        state
+            .observe(
+                0,
+                &replica_up_message(&current_app_host_loss(config, &committed, 0), Owner::Fm)
+                    .unwrap(),
+            )
+            .unwrap();
+    }
+    for _ in 0..3 {
+        let command = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
+        state
+            .observe(command.node, &completion(&command.message))
+            .unwrap();
+    }
+    state.reconcile(Duration::ZERO).unwrap().pop().unwrap()
+}
+
 #[test]
 fn application_loss_proposals_are_pure_and_duplicates_preserve_current_intent() {
     for victim in 0..3 {
@@ -642,29 +668,56 @@ fn planned_switchover_retries_old_primary_and_only_accepts_final_candidate_compl
         assert!(state.status().service_endpoint.is_none());
         state.observe(1, &original[3].1).unwrap();
         let reply = do_reconfiguration_reply_message(&final_reply, Owner::Fm).unwrap();
+        let switching = state.status();
+        let completion_proposal = state
+            .propose_switchover_completion(candidate, &reply)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            state
+                .propose_switchover_completion(candidate, &reply)
+                .unwrap(),
+            Some(completion_proposal.clone())
+        );
+        assert_eq!(state.status(), switching);
+        assert_eq!(
+            state.reconcile(Duration::from_millis(200)).unwrap(),
+            vec![command.clone()]
+        );
+        state
+            .accept_switchover_completion(completion_proposal.clone())
+            .unwrap();
+        let completed = state.status();
+        state
+            .accept_switchover_completion(completion_proposal)
+            .unwrap();
+        assert!(state
+            .propose_switchover_completion(candidate, &reply)
+            .unwrap()
+            .is_none());
         state.observe(candidate, &reply).unwrap();
-        state.observe(candidate, &reply).unwrap();
+        assert_eq!(state.status(), completed);
         assert_eq!(state.phase(), Phase::Serving);
         assert_eq!(&state.status().primary_node_id, target);
         assert!(state.status().switchover.unwrap().completed);
         state
-            .accept_switchover(proposal, Duration::from_millis(100))
+            .accept_switchover(proposal, Duration::from_millis(200))
             .unwrap();
         state
-            .request_switchover(target, epoch, Duration::from_millis(100))
+            .request_switchover(target, epoch, Duration::from_millis(200))
             .unwrap();
         assert!(state
-            .reconcile(Duration::from_millis(100))
+            .reconcile(Duration::from_millis(200))
             .unwrap()
             .is_empty());
         assert!(state
-            .request_switchover(&config.primary_node_id, epoch, Duration::from_millis(100))
+            .request_switchover(&config.primary_node_id, epoch, Duration::from_millis(200))
             .is_err());
-        state.request_shutdown(Duration::from_millis(100)).unwrap();
+        state.request_shutdown(Duration::from_millis(200)).unwrap();
         let mut deleted = Vec::new();
         for _ in 0..3 {
             let deletion = state
-                .reconcile(Duration::from_millis(100))
+                .reconcile(Duration::from_millis(200))
                 .unwrap()
                 .pop()
                 .unwrap();
@@ -684,6 +737,145 @@ fn planned_switchover_retries_old_primary_and_only_accepts_final_candidate_compl
         }
         assert_eq!(deleted.last(), Some(&candidate));
     }
+}
+
+#[test]
+fn switchover_completion_acceptance_revalidates_authority_and_completed_baseline() {
+    for changed in [
+        "deployment",
+        "fm_instance",
+        "fm_generation",
+        "replica_instance",
+        "completed_endpoint",
+    ] {
+        let config = config();
+        let mut state = State::new(config.clone()).unwrap();
+        bootstrap(&mut state, &config);
+        serving(&mut state);
+        let epoch = state.status().configuration_epoch.unwrap();
+
+        let mut foreign = config.clone();
+        match changed {
+            "deployment" => foreign.deployment = "33333333-3333-4333-8333-333333333333".into(),
+            "fm_instance" => foreign.fm.identity.instance += 1,
+            "fm_generation" => foreign.fm.generation += 1,
+            "replica_instance" => foreign.nodes[0].replica_instance += 1,
+            "completed_endpoint" => {}
+            _ => unreachable!(),
+        }
+        let mut other = State::new(foreign.clone()).unwrap();
+        bootstrap(&mut other, &foreign);
+        for step in 0..4 {
+            let command = other.reconcile(Duration::ZERO).unwrap().pop().unwrap();
+            let mut reply = completion(&command.message);
+            if changed == "completed_endpoint" && step == 0 {
+                let mut body = decode_add_primary_reply(&reply).unwrap().0;
+                body.replica.service_endpoint.push_str("/changed");
+                reply = add_primary_reply_message(&body, Owner::Fm).unwrap();
+            }
+            other.observe(command.node, &reply).unwrap();
+        }
+        other
+            .request_switchover("1", epoch, Duration::ZERO)
+            .unwrap();
+        let command = other.reconcile(Duration::ZERO).unwrap().pop().unwrap();
+        let proposal = other
+            .propose_switchover_completion(0, &completion(&command.message))
+            .unwrap()
+            .unwrap();
+
+        let unchanged = state.status();
+        assert!(
+            state
+                .accept_switchover_completion(proposal.clone())
+                .is_err(),
+            "{changed}"
+        );
+        assert_eq!(state.status(), unchanged);
+        assert!(state.reconcile(Duration::ZERO).unwrap().is_empty());
+
+        state
+            .request_switchover("1", epoch, Duration::ZERO)
+            .unwrap();
+        let pending = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
+        let switching = state.status();
+        assert!(
+            state.accept_switchover_completion(proposal).is_err(),
+            "{changed}"
+        );
+        assert_eq!(state.status(), switching);
+        assert_eq!(
+            state.reconcile(Duration::from_millis(100)).unwrap(),
+            vec![pending]
+        );
+    }
+}
+
+#[test]
+fn switchover_completion_replay_cannot_replace_evidence_or_clear_a_later_handoff() {
+    let config = config();
+    let mut state = State::new(config.clone()).unwrap();
+    bootstrap(&mut state, &config);
+    serving(&mut state);
+    let epoch = state.status().configuration_epoch.unwrap();
+    state
+        .request_switchover("1", epoch, Duration::ZERO)
+        .unwrap();
+    let command = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
+    let reply = completion(&command.message);
+    let stale = state
+        .propose_switchover_completion(0, &reply)
+        .unwrap()
+        .unwrap();
+    let mut actual = decode_do_reconfiguration_reply(&reply).unwrap().0;
+    let primary = actual
+        .replicas
+        .0
+        .iter_mut()
+        .find(|replica| replica.current_role == NativeReplicaRole::Primary)
+        .unwrap();
+    primary.service_endpoint.push_str("/native-final");
+    primary.first_lsn = 3;
+    primary.last_lsn = 9;
+    let actual = do_reconfiguration_reply_message(&actual, Owner::Fm).unwrap();
+    let accepted = state
+        .propose_switchover_completion(0, &actual)
+        .unwrap()
+        .unwrap();
+    state.observe(0, &actual).unwrap();
+    let completed = state.status();
+    assert!(state.accept_switchover_completion(stale.clone()).is_err());
+    assert_eq!(state.status(), completed);
+
+    state
+        .request_switchover(
+            &config.primary_node_id,
+            completed.configuration_epoch.unwrap(),
+            Duration::from_millis(100),
+        )
+        .unwrap();
+    let next = state
+        .reconcile(Duration::from_millis(100))
+        .unwrap()
+        .pop()
+        .unwrap();
+    let switching = state.status();
+    state.accept_switchover_completion(accepted).unwrap();
+    state.observe(0, &actual).unwrap();
+    assert!(state
+        .propose_switchover_completion(0, &actual)
+        .unwrap()
+        .is_none());
+    assert!(state.accept_switchover_completion(stale).is_err());
+    assert_eq!(state.status(), switching);
+    assert_eq!(
+        state.reconcile(Duration::from_millis(200)).unwrap(),
+        vec![next]
+    );
+    assert!(state
+        .reconcile(Duration::from_millis(100 + config.operation_timeout_ms))
+        .is_err());
+    assert_eq!(state.phase(), Phase::ControlUnknown);
 }
 
 #[test]
@@ -859,15 +1051,16 @@ fn switchover_rejects_unqualified_starts_and_invalid_or_missing_native_completio
                 continue;
             }
         }
+        let message = do_reconfiguration_reply_message(&reply, Owner::Fm).unwrap();
+        let unchanged = state.status();
         assert!(
             state
-                .observe(
-                    source,
-                    &do_reconfiguration_reply_message(&reply, Owner::Fm).unwrap()
-                )
+                .propose_switchover_completion(source, &message)
                 .is_err(),
             "fault {fault}"
         );
+        assert_eq!(state.status(), unchanged);
+        assert!(state.observe(source, &message).is_err(), "fault {fault}");
         assert_eq!(state.phase(), Phase::ControlUnknown);
         assert!(state.status().service_endpoint.is_none());
     }
@@ -1047,6 +1240,35 @@ fn create_waits_for_semantic_replies_and_publishes_only_final_native_configurati
             .unwrap()
             .is_empty());
         let reply = completion(&outgoing.message);
+        let unchanged = state.status();
+        if step == 3 {
+            let proposal = state
+                .propose_admission_completion(outgoing.node, &reply)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                state
+                    .propose_admission_completion(outgoing.node, &reply)
+                    .unwrap(),
+                Some(proposal.clone())
+            );
+            assert_eq!(state.status(), unchanged);
+            assert_eq!(
+                state.reconcile(now + Duration::from_millis(100)).unwrap(),
+                vec![outgoing.clone()]
+            );
+            state.accept_admission_completion(proposal.clone()).unwrap();
+            state.accept_admission_completion(proposal).unwrap();
+            assert!(state
+                .propose_admission_completion(outgoing.node, &reply)
+                .unwrap()
+                .is_none());
+        } else {
+            assert!(state
+                .propose_admission_completion(outgoing.node, &reply)
+                .is_err());
+            assert_eq!(state.status(), unchanged);
+        }
         state.observe(outgoing.node, &reply).unwrap();
     }
     assert_eq!(
@@ -1081,12 +1303,20 @@ fn admission_requires_own_native_creation_and_build_evidence() {
             .unwrap();
     }
     let proposal = ready.propose_admission().unwrap().unwrap();
+    let final_command = ready.reconcile(Duration::ZERO).unwrap().pop().unwrap();
+    let completion_proposal = ready
+        .propose_admission_completion(final_command.node, &completion(&final_command.message))
+        .unwrap()
+        .unwrap();
     let mut state = State::new(config.clone()).unwrap();
     bootstrap(&mut state, &config);
     for _ in 0..3 {
         let unchanged = state.status();
         assert!(state.propose_admission().unwrap().is_none());
         assert!(state.accept_admission(proposal.clone()).is_err());
+        assert!(state
+            .accept_admission_completion(completion_proposal.clone())
+            .is_err());
         assert_eq!(state.status(), unchanged);
         let command = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
         state
@@ -1097,6 +1327,108 @@ fn admission_requires_own_native_creation_and_build_evidence() {
     state.accept_admission(proposal).unwrap();
     assert!(state.status().configuration_epoch.is_none());
     assert!(state.status().service_endpoint.is_none());
+    let unchanged = state.status();
+    assert!(state
+        .accept_admission_completion(completion_proposal.clone())
+        .is_err());
+    assert_eq!(state.status(), unchanged);
+    state.reconcile(Duration::ZERO).unwrap();
+    state
+        .accept_admission_completion(completion_proposal)
+        .unwrap();
+    assert_eq!(state.phase(), Phase::Serving);
+}
+
+#[test]
+fn admission_completion_revalidates_authority_membership_and_predecessor_receipts() {
+    for repair in [false, true] {
+        for changed in [
+            "deployment",
+            "fm_instance",
+            "fm_generation",
+            "replica_instance",
+        ] {
+            let config = config();
+            let mut foreign = config.clone();
+            match changed {
+                "deployment" => foreign.deployment = "33333333-3333-4333-8333-333333333333".into(),
+                "fm_instance" => foreign.fm.identity.instance += 1,
+                "fm_generation" => foreign.fm.generation += 1,
+                "replica_instance" => foreign.nodes[0].replica_instance += 1,
+                _ => unreachable!(),
+            }
+            let mut state = State::new(config.clone()).unwrap();
+            let pending = pending_admission(&mut state, &config, repair);
+            let mut other = State::new(foreign.clone()).unwrap();
+            let command = pending_admission(&mut other, &foreign, repair);
+            let reply = completion(&command.message);
+            if repair && changed == "replica_instance" {
+                assert_message_eq(&pending.message, &command.message);
+            }
+            let proposal = other
+                .propose_admission_completion(command.node, &reply)
+                .unwrap()
+                .unwrap();
+            let unchanged = state.status();
+            assert!(
+                state.accept_admission_completion(proposal).is_err(),
+                "{repair}/{changed}"
+            );
+            assert_eq!(state.status(), unchanged);
+            assert_eq!(
+                state.reconcile(Duration::from_millis(100)).unwrap(),
+                vec![pending]
+            );
+        }
+    }
+}
+
+#[test]
+fn admission_completion_replay_preserves_later_work_and_requires_retained_exact_evidence() {
+    for repair in [false, true] {
+        let config = config();
+        let mut state = State::new(config.clone()).unwrap();
+        let command = pending_admission(&mut state, &config, repair);
+        let reply = completion(&command.message);
+        let stale = state
+            .propose_admission_completion(command.node, &reply)
+            .unwrap()
+            .unwrap();
+        let mut reordered = decode_do_reconfiguration_reply(&reply).unwrap().0;
+        reordered.replicas.0.reverse();
+        let actual = do_reconfiguration_reply_message(&reordered, Owner::Fm).unwrap();
+        let accepted = state
+            .propose_admission_completion(command.node, &actual)
+            .unwrap()
+            .unwrap();
+        state.observe(command.node, &actual).unwrap();
+        let completed = state.status();
+        assert!(state.accept_admission_completion(stale.clone()).is_err());
+        assert_eq!(state.status(), completed);
+        state.request_shutdown(Duration::from_millis(100)).unwrap();
+        let deletion = state
+            .reconcile(Duration::from_millis(100))
+            .unwrap()
+            .pop()
+            .unwrap();
+        let deleting = state.status();
+        state.accept_admission_completion(accepted).unwrap();
+        state.observe(command.node, &actual).unwrap();
+        assert!(state
+            .propose_admission_completion(command.node, &actual)
+            .unwrap()
+            .is_none());
+        assert!(state.accept_admission_completion(stale).is_err());
+        assert_eq!(state.status(), deleting);
+        assert_eq!(
+            state.reconcile(Duration::from_millis(200)).unwrap(),
+            vec![deletion]
+        );
+        assert!(state
+            .reconcile(Duration::from_millis(100 + config.operation_timeout_ms))
+            .is_err());
+        assert_eq!(state.phase(), Phase::ControlUnknown);
+    }
 }
 
 #[test]
@@ -1267,12 +1599,13 @@ fn final_completion_must_preserve_exact_membership_and_endpoints() {
         } else {
             reply.replicas.0[0].service_endpoint.push_str("/changed");
         }
+        let message = do_reconfiguration_reply_message(&reply, Owner::Fm).unwrap();
+        let unchanged = state.status();
         assert!(state
-            .observe(
-                outgoing.node,
-                &do_reconfiguration_reply_message(&reply, Owner::Fm).unwrap()
-            )
+            .propose_admission_completion(outgoing.node, &message)
             .is_err());
+        assert_eq!(state.status(), unchanged);
+        assert!(state.observe(outgoing.node, &message).is_err());
         assert!(state.status().service_endpoint.is_none());
     }
 }
@@ -1575,8 +1908,24 @@ fn repair_admission_waits_for_ready_build_and_only_final_completion_updates_memb
             vec![command.clone()]
         );
         assert_eq!(state.status(), unchanged);
+        let reply = completion(&command.message);
+        let completion_proposal = state
+            .propose_admission_completion(command.node, &reply)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            state
+                .propose_admission_completion(command.node, &reply)
+                .unwrap(),
+            Some(completion_proposal.clone())
+        );
+        assert_eq!(state.status(), unchanged);
+        assert_eq!(
+            state.reconcile(Duration::from_millis(200)).unwrap(),
+            vec![command.clone()]
+        );
         state
-            .observe(command.node, &completion(&command.message))
+            .accept_admission_completion(completion_proposal.clone())
             .unwrap();
         let completed = state.status();
         assert_eq!(state.phase(), Phase::Serving);
@@ -1584,10 +1933,14 @@ fn repair_admission_waits_for_ready_build_and_only_final_completion_updates_memb
             completed.configuration_epoch,
             unchanged.configuration_epoch.map(|epoch| epoch + 1)
         );
+        state
+            .accept_admission_completion(completion_proposal)
+            .unwrap();
+        state.observe(command.node, &reply).unwrap();
         state.accept_admission(proposal).unwrap();
         assert_eq!(state.status(), completed);
         assert!(state
-            .reconcile(Duration::from_millis(100))
+            .reconcile(Duration::from_millis(200))
             .unwrap()
             .is_empty());
     }
