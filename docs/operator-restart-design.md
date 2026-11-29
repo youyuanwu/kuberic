@@ -618,7 +618,7 @@ from existing receipts; it adds no persisted cleanup stage.
 ## 9. Required upstream fube contracts
 
 The pinned fube baseline is
-`bcece97213f287f96bcb76b8a7e0fa82a0dbce24`. It already has live-session
+`8cccf93fff74615b29b1d99a176870245257505d`. It already has live-session
 generation/LFUM machinery, but its
 [documented scope](../fube/docs/cluster/ExternalFmContainerNode.md#ordinary-fm-lfum-status)
 explicitly does not make that startup recovery or production FM rebuild.
@@ -638,6 +638,15 @@ Native control now uses the shared `furpc` session adapter; the former
 intake, outbound clients and startup-inventory exchanges. Kuberic follows the
 supported bootstrap API without changing its FM authority or adding
 reconnect/restart support.
+
+The shared logical-target layer now supports connection reacquisition and
+explicit incarnation replacement, and the local cluster has manual NodeDown,
+Node restart/rebuild and explicit cold quorum-loss recovery controls. These
+are not external-FM restart admission. The standalone runner still retains
+control uncertainty after original-session loss; Kuberic does not enable those
+local controls or import their data-loss policy by updating this dependency.
+R1-R6 remain contracts to establish for the recovery-enabled external profile,
+not a claim that fube lacks every underlying primitive.
 
 Before Kuberic may enable recovery:
 

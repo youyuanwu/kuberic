@@ -179,8 +179,8 @@ impl State {
                 node: node.identity.native().map_err(anyhow::Error::msg)?,
                 id: node.replica_id,
                 instance: node.replica_instance,
-                current_role: 4,
-                state: 1,
+                current_role: NativeReplicaRole::Primary,
+                state: NativeReplicaState::InBuild,
                 version: service.version.clone(),
                 ..Replica::default()
             },
@@ -467,8 +467,8 @@ impl State {
                     .context("missing repair build")?
                     .replica
                     .clone();
-                built.previous_role = 2;
-                built.current_role = 3;
+                built.previous_role = NativeReplicaRole::Idle;
+                built.current_role = NativeReplicaRole::Secondary;
                 replicas.0.push(built);
                 let request = DoReconfiguration {
                     configuration: Configuration {
@@ -499,8 +499,8 @@ impl State {
                     node: placement.identity.native().map_err(anyhow::Error::msg)?,
                     id: placement.replica_id,
                     instance: placement.replica_instance,
-                    current_role: 2,
-                    state: 1,
+                    current_role: NativeReplicaRole::Idle,
+                    state: NativeReplicaState::InBuild,
                     version: self.initial.service.version.clone(),
                     ..Replica::default()
                 },
@@ -518,11 +518,11 @@ impl State {
                 .context("missing primary")?
                 .replica
                 .clone()];
-            replicas[0].previous_role = 4;
+            replicas[0].previous_role = NativeReplicaRole::Primary;
             for build in &self.builds {
                 let mut replica = build.replica.clone();
-                replica.previous_role = 2;
-                replica.current_role = 3;
+                replica.previous_role = NativeReplicaRole::Idle;
+                replica.current_role = NativeReplicaRole::Secondary;
                 replicas.push(replica);
             }
             let mut unit = self.initial.unit.clone();
@@ -635,7 +635,7 @@ impl State {
                             && !report.report_from_primary
                             && !report.local_deleted
                             && report.replicas.0.len() == 1
-                            && report.replicas.0[0].intermediate_role == 1
+                            && report.replicas.0[0].intermediate_role == NativeReplicaRole::None
                             && report.replicas.0[0].description == self.dropped(node)?,
                         "dropped inventory does not match the exact original replica"
                     );
@@ -828,9 +828,9 @@ impl State {
                 ensure!(
                     selected.is_none()
                         && actual.first_lsn >= 0
-                        && actual.current_role == 3
+                        && actual.current_role == NativeReplicaRole::Secondary
                         && actual.up
-                        && actual.state == 2,
+                        && actual.state == NativeReplicaState::Ready,
                     "candidate change must recommend exactly one live Ready Secondary"
                 );
                 selected = self.config.nodes.iter().position(|placement| {
@@ -872,11 +872,11 @@ impl State {
             .native()
             .map_err(anyhow::Error::msg)?;
         for replica in &mut next.configuration.replicas.0 {
-            if replica.current_role == 4 {
-                replica.current_role = 3;
+            if replica.current_role == NativeReplicaRole::Primary {
+                replica.current_role = NativeReplicaRole::Secondary;
             }
             if replica.node == selected_node {
-                replica.current_role = 4;
+                replica.current_role = NativeReplicaRole::Primary;
             }
             replica.first_lsn = -1;
             replica.last_lsn = -1;
@@ -917,7 +917,7 @@ impl State {
             .replicas
             .0
             .iter()
-            .filter(|replica| replica.current_role >= 3)
+            .filter(|replica| replica.current_role.is_active())
             .collect();
         reply.error == 0
             && reply.unit == unit
@@ -933,12 +933,12 @@ impl State {
                             && actual.id == replica.id
                             && actual.instance == replica.instance
                             && actual.version == replica.version
-                            && actual.previous_role == 1
+                            && actual.previous_role == NativeReplicaRole::None
                             && actual.current_role == replica.current_role
-                            && actual.state == 2
+                            && actual.state == NativeReplicaState::Ready
                             && actual.up
                             && !actual.replication_endpoint.is_empty()
-                            && if actual.current_role == 4 {
+                            && if actual.current_role == NativeReplicaRole::Primary {
                                 !actual.service_endpoint.is_empty()
                             } else {
                                 actual.service_endpoint.is_empty()
@@ -973,7 +973,7 @@ impl State {
                 let mut expected = request.clone();
                 expected.unit.previous = Epoch::default();
                 for replica in &mut expected.replicas.0 {
-                    replica.previous_role = 1;
+                    replica.previous_role = NativeReplicaRole::None;
                 }
                 ensure!(
                     owner == Owner::Fm
@@ -987,7 +987,7 @@ impl State {
                                 normalized.last_lsn = replica.last_lsn;
                                 normalized.service_endpoint = replica.service_endpoint.clone();
                                 normalized == *replica
-                                    && if actual.current_role == 4 {
+                                    && if actual.current_role == NativeReplicaRole::Primary {
                                         !actual.service_endpoint.is_empty()
                                     } else {
                                         actual.service_endpoint.is_empty()
@@ -1021,9 +1021,9 @@ impl State {
                         && reply.replica.id == repair.target.id
                         && reply.replica.instance == repair.target.instance
                         && reply.replica.version == repair.target.version
-                        && reply.replica.previous_role == 1
-                        && reply.replica.current_role == 2
-                        && reply.replica.state == 2
+                        && reply.replica.previous_role == NativeReplicaRole::None
+                        && reply.replica.current_role == NativeReplicaRole::Idle
+                        && reply.replica.state == NativeReplicaState::Ready
                         && reply.replica.up
                         && reply.replica.service_endpoint.is_empty()
                         && !reply.replica.replication_endpoint.is_empty(),
@@ -1052,8 +1052,13 @@ impl State {
                 };
                 self.validate_replica(target, &reply.replica)?;
                 ensure!(
-                    reply.replica.current_role == if target == self.primary { 4 } else { 2 }
-                        && reply.replica.state == 2
+                    reply.replica.current_role
+                        == if target == self.primary {
+                            NativeReplicaRole::Primary
+                        } else {
+                            NativeReplicaRole::Idle
+                        }
+                        && reply.replica.state == NativeReplicaState::Ready
                         && reply.replica.up
                         && !reply.replica.replication_endpoint.is_empty()
                         && if target == self.primary {
@@ -1084,13 +1089,13 @@ impl State {
                 let mut expected = request.clone();
                 expected.unit.previous = Epoch::default();
                 for replica in &mut expected.replicas.0 {
-                    replica.previous_role = 1;
+                    replica.previous_role = NativeReplicaRole::None;
                 }
                 if let Some(reconfiguration) = self.reconfiguration {
                     expected
                         .replicas
                         .0
-                        .retain(|replica| replica.current_role >= 3);
+                        .retain(|replica| replica.current_role.is_active());
                     ensure!(
                         Self::loss_completion_matches(&reply, request),
                         "loss reconfiguration completion differs from the retained epoch, quorum or original membership"
@@ -1203,7 +1208,9 @@ impl State {
                 && completed.unit.previous == Epoch::default()
                 && completed.replicas.0.len() == 3
                 && completed.replicas.0.iter().all(|replica| {
-                    replica.up && replica.state == 2 && replica.current_role >= 3
+                    replica.up
+                        && replica.state == NativeReplicaState::Ready
+                        && replica.current_role.is_active()
                 })
                 && self.losses.iter().all(Option::is_none),
             "application loss has stale history or insufficient original quorum"
@@ -1244,9 +1251,9 @@ impl State {
                     .native()
                     .map_err(anyhow::Error::msg)?
             {
-                replica.current_role = 1;
+                replica.current_role = NativeReplicaRole::None;
                 replica.up = false;
-                replica.state = 3;
+                replica.state = NativeReplicaState::Dropped;
             } else if let Reconfiguration::Failover(candidate) = reconfiguration {
                 if replica.node
                     == self.config.nodes[candidate]
@@ -1254,7 +1261,7 @@ impl State {
                         .native()
                         .map_err(anyhow::Error::msg)?
                 {
-                    replica.current_role = 4;
+                    replica.current_role = NativeReplicaRole::Primary;
                 }
             }
             if matches!(reconfiguration, Reconfiguration::Failover(_)) {
@@ -1304,9 +1311,9 @@ impl State {
                     .map_err(anyhow::Error::msg)?,
                 id: next,
                 instance: next,
-                previous_role: 1,
-                current_role: 2,
-                state: 1,
+                previous_role: NativeReplicaRole::None,
+                current_role: NativeReplicaRole::Idle,
+                state: NativeReplicaState::InBuild,
                 up: true,
                 first_lsn: -1,
                 last_lsn: -1,
@@ -1348,7 +1355,7 @@ impl State {
             id: self.identities[node].0,
             instance: self.identities[node].1,
             up: false,
-            state: 3,
+            state: NativeReplicaState::Dropped,
             ..Replica::default()
         })
     }
@@ -1396,11 +1403,9 @@ impl State {
                 && completed.unit.target == 3
                 && completed.unit.minimum == 2
                 && completed.replicas.0.len() == 3
-                && completed
-                    .replicas
-                    .0
-                    .iter()
-                    .all(|r| r.up && r.state == 2 && matches!(r.current_role, 3 | 4))
+                && completed.replicas.0.iter().all(|r| {
+                    r.up && r.state == NativeReplicaState::Ready && r.current_role.is_active()
+                })
                 && self.losses.iter().all(Option::is_none),
             "switchover requires the exact current healthy completed 3/2 membership"
         );
@@ -1422,7 +1427,11 @@ impl State {
             .map_err(anyhow::Error::msg)?;
         for replica in &mut configuration.replicas.0 {
             replica.previous_role = replica.current_role;
-            replica.current_role = if replica.node == target_node { 4 } else { 3 };
+            replica.current_role = if replica.node == target_node {
+                NativeReplicaRole::Primary
+            } else {
+                NativeReplicaRole::Secondary
+            };
             replica.service_endpoint.clear();
             replica.first_lsn = -1;
             replica.last_lsn = -1;

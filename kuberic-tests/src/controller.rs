@@ -381,7 +381,7 @@ pub fn native_completion(message: &furpc::Message) -> furpc::Message {
                     id: request.replica.id,
                     instance: request.replica.instance,
                     up: false,
-                    state: 3,
+                    state: NativeReplicaState::Dropped,
                     ..Replica::default()
                 },
                 error: 0,
@@ -394,15 +394,17 @@ pub fn native_completion(message: &furpc::Message) -> furpc::Message {
         let mut configuration = decode_do_reconfiguration(message).unwrap().0.configuration;
         configuration.unit.previous = Epoch::default();
         for replica in &mut configuration.replicas.0 {
-            replica.previous_role = 1;
-            if replica.current_role == 4 && replica.service_endpoint.is_empty() {
+            replica.previous_role = NativeReplicaRole::None;
+            if replica.current_role == NativeReplicaRole::Primary
+                && replica.service_endpoint.is_empty()
+            {
                 replica.service_endpoint = format!("client://native-primary-{}", replica.id);
             }
         }
         configuration
             .replicas
             .0
-            .retain(|replica| replica.current_role >= 3);
+            .retain(|replica| replica.current_role.is_active());
         return do_reconfiguration_reply_message(
             &ConfigurationReply {
                 unit: configuration.unit,
@@ -419,7 +421,7 @@ pub fn native_completion(message: &furpc::Message) -> furpc::Message {
         other => panic!("unexpected scripted command {other}"),
     };
     let mut replica = request.replica;
-    replica.state = 2;
+    replica.state = NativeReplicaState::Ready;
     replica.replication_endpoint = format!("native://{}/actor-original", replica.id);
     if action == "AddPrimary" {
         replica.service_endpoint = "client://opaque-original-primary".into();
