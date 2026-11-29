@@ -263,6 +263,31 @@ restart capability is added by Step 1.
 
 ### Step 2: make the Kubernetes reconciler the sole FM authority writer
 
+**First slice implemented: fresh-session handoff CAS.** Reuse the existing
+`status.switchover` receipt for the exact accepted source, target and epochs.
+The operator's scoped `AuthorityView` validates that receipt against its parent
+UID/revision, frozen cohort and completed baseline. Native proposal preparation
+retains exact session-local descriptions without accepting a handoff. The
+reconciler commits the receipt before a separate, revalidated execution plan
+can accept it in the original native session. Conflicts reobserve; ambiguous
+acceptance writes directly read the same parent and require the exact committed
+status before proceeding. Actual final completion updates the receipt and
+completed Primary/epoch by CAS before client routing.
+
+This slice also fences `Blocked` against the original observation rather than
+borrowing newer resource revisions, retains handoff authority during failure,
+and permits deletion to finish a handoff accepted before native execution.
+Focused tests cover conflict, committed and uncommitted ambiguous writes,
+completion-before-routing, competing pure proposals, stale execution/blocking,
+and the deletion window. Existing core/native-wire suites and the full
+real-process suite at `--test-threads=2` pass.
+
+This is not the whole-lifetime versioned `nativeAuthority` schema or the
+complete `AuthorityView` below. Bootstrap, application loss, repair and native
+shutdown still use the autonomous fresh session; native evidence/cleanup
+ownership remain in memory. No restart, takeover or stable discovery is
+enabled, and this is not a persistence callback added to the FM loop.
+
 Implement the versioned authority and `AuthorityView` in the existing operator.
 Replace the autonomous Kubernetes `ProcessFm` path with explicit observation
 and effect interfaces using the same FM policy.
@@ -272,11 +297,12 @@ reservation/session caches as recovery authority. Make finalizer installation
 and release explicit effects, and add the owner/child-projection fences.
 Provision stable FM discovery for new versioned lifetimes.
 
-Fence error handling as well as normal dispatch. The current `block()` path
-rereads resources, invalidates FM control, withdraws routing and clears
-`primary_node_id`; it cannot be reused unchanged with owner terms and canonical
-C. A stale worker must not mutate projections/report retention or invalidate
-another owner's session. Routing withdrawal cannot erase C's Primary.
+Extend error-path fencing beyond this handoff slice. `block()` now checks
+original observation revisions and preserves the Primary when a handoff receipt
+is retained; other fresh-only paths still clear `primary_node_id`. This is not
+the complete owner-term/canonical-C fence. A stale worker must not mutate
+projections/report retention or invalidate another owner's session. Routing
+withdrawal cannot erase C's Primary.
 
 Keep fresh-only admission and explicit restart refusal while upstream
 cross-session recovery is unavailable. Persisting authority is necessary but

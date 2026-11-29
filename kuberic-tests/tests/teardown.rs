@@ -88,6 +88,52 @@ async fn deleting_during_post_handoff_recovery_finishes_repair_without_republish
 }
 
 #[tokio::test]
+async fn deletion_after_handoff_cas_executes_only_the_accepted_handoff_before_shutdown() {
+    let fixture = Fixture::new().await;
+    fixture.serving().await;
+    let mut set = fixture.set().await;
+    let cohort = set.status.as_ref().unwrap().cohort().unwrap();
+    let target = cohort.allocation.nodes[2].node_id.clone();
+    set.status.as_mut().unwrap().target_primary_node_id = Some(target.clone());
+    Api::<KubericSet>::namespaced(fixture.client.clone(), NAMESPACE)
+        .replace_status(NAME, &PostParams::default(), &set)
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        fixture.controller.reconcile(NAME).await.unwrap();
+    }
+    let accepted = fixture.set().await.status.unwrap();
+    assert!(!accepted.switchover.as_ref().unwrap().completed);
+    assert!(fixture
+        .fm
+        .observe()
+        .await
+        .unwrap()
+        .unwrap()
+        .status
+        .switchover
+        .is_none());
+    request_delete(&fixture).await;
+    drive_unrouted(&fixture).await;
+    assert_eq!(
+        fixture.set().await.status.unwrap().switchover,
+        accepted.switchover
+    );
+    assert_eq!(fixture.fm.shutdowns.load(Ordering::SeqCst), 0);
+    let command = fixture.fm.command().await;
+    fixture.fm.complete(&command).await;
+    drive_unrouted(&fixture).await;
+    let stopping = fixture.set().await.status.unwrap();
+    assert_eq!(stopping.switchover.unwrap().target_node_id, target);
+    assert_eq!(
+        stopping.configuration_epoch,
+        Some(accepted.switchover.unwrap().configuration_epoch)
+    );
+    assert_eq!(fixture.fm.shutdowns.load(Ordering::SeqCst), 1);
+    fixture.api.check();
+}
+
+#[tokio::test]
 async fn deleting_during_switchover_waits_for_native_handoff_without_republishing() {
     let fixture = Fixture::new().await;
     fixture.serving().await;

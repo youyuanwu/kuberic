@@ -3,6 +3,7 @@
 //! cannot adopt an old allocation.
 
 mod admission;
+mod authority;
 mod crd;
 pub mod deploy;
 mod fm;
@@ -17,6 +18,7 @@ mod settings;
 mod teardown;
 
 pub use admission::BackendAdmission;
+pub use authority::CommittedSwitchover;
 pub use crd::{
     Allocation, Binding, BootstrapWait, ControllerPhase, FmAuthority, FrozenCohort, KubericSet,
     KubericSetSpec, KubericSetStatus, NodeAllocation, ServiceTemplate, SwitchoverStatus, Teardown,

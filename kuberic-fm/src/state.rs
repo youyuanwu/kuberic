@@ -69,6 +69,12 @@ pub struct SwitchoverProposal {
     switchover: Switchover,
 }
 
+impl SwitchoverProposal {
+    pub fn intent(&self) -> &Switchover {
+        &self.switchover
+    }
+}
+
 /// A validated final handoff reply, not yet accepted as completed membership.
 #[derive(Clone, Debug, PartialEq)]
 #[must_use]

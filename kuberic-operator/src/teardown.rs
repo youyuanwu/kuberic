@@ -254,6 +254,10 @@ pub(crate) fn evaluate(observation: &Observation, settings: &Settings) -> Result
     }
     if status.teardown.is_none()
         && (status.bootstrap_wait.is_some()
+            || status
+                .switchover
+                .as_ref()
+                .is_some_and(|intent| !intent.completed)
             || !observation
                 .fm
                 .as_ref()

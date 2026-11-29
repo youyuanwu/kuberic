@@ -8,12 +8,18 @@ use tokio::{
     time::Instant,
 };
 
-use crate::{Config, Phase, State, Status};
+use crate::{Config, Phase, State, Status, SwitchoverProposal};
 
-pub struct SwitchoverRequest {
-    pub target_node_id: String,
-    pub previous_configuration_epoch: i64,
-    pub accepted: oneshot::Sender<Result<()>>,
+pub enum SwitchoverRequest {
+    Propose {
+        target_node_id: String,
+        previous_configuration_epoch: i64,
+        proposed: oneshot::Sender<Result<SwitchoverProposal>>,
+    },
+    Accept {
+        proposal: Box<SwitchoverProposal>,
+        accepted: oneshot::Sender<Result<()>>,
+    },
 }
 
 fn publish(
@@ -140,19 +146,28 @@ async fn drive(
         }
         tokio::select! {
             Some(request) = requests.recv(), if !stopping => {
-                let now = started.elapsed();
-                let result = state.propose_switchover(
-                    &request.target_node_id,
-                    request.previous_configuration_epoch,
-                ).and_then(|proposal| {
-                    if let Some(proposal) = proposal {
-                        state.accept_switchover(proposal, now)?;
+                match request {
+                    SwitchoverRequest::Propose {
+                        target_node_id,
+                        previous_configuration_epoch,
+                        proposed,
+                    } => {
+                        let result = state.propose_switchover(
+                            &target_node_id,
+                            previous_configuration_epoch,
+                        ).and_then(|proposal| {
+                            proposal.context("handoff is already accepted by the native session")
+                        });
+                        proposed.send(result)
+                            .map_err(|_| anyhow::anyhow!("switchover proposal owner dropped"))?;
                     }
-                    Ok(())
-                });
-                publish(state, previous, observe)?;
-                request.accepted.send(result)
-                    .map_err(|_| anyhow::anyhow!("switchover request owner dropped before acceptance"))?;
+                    SwitchoverRequest::Accept { proposal, accepted } => {
+                        let result = state.accept_switchover(*proposal, started.elapsed());
+                        publish(state, previous, observe)?;
+                        accepted.send(result)
+                            .map_err(|_| anyhow::anyhow!("switchover request owner dropped before acceptance"))?;
+                    }
+                }
             }
             result = &mut shutdown, if !stopping => {
                 result?;

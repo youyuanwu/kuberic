@@ -19,9 +19,9 @@ use kube::{
 };
 use kuberic_fm::{Outbound, State};
 use kuberic_operator::{
-    resources, Allocation, BackendAdmission, CleanupState, ControllerPhase, FmApi, FmAuthority,
-    FmObservation, FrozenCohort, KubericSet, KubericSetSpec, NodeCleanup, ProcessApi,
-    ProcessObservation, Reconciler, ServiceTemplate, Settings,
+    resources, Allocation, BackendAdmission, CleanupState, CommittedSwitchover, ControllerPhase,
+    FmApi, FmAuthority, FmObservation, FrozenCohort, KubericSet, KubericSetSpec, NodeCleanup,
+    ProcessApi, ProcessObservation, Reconciler, ServiceTemplate, Settings, SwitchoverStatus,
 };
 use tokio::sync::Mutex;
 
@@ -69,6 +69,7 @@ struct ScriptedSession {
     joined: bool,
     now: Duration,
     configured: Option<ConfigurationReply>,
+    prepared_switchovers: Vec<kuberic_fm::SwitchoverProposal>,
 }
 
 #[derive(Default)]
@@ -253,6 +254,7 @@ impl FmApi for ScriptedFm {
             joined: false,
             now: Duration::ZERO,
             configured: None,
+            prepared_switchovers: Vec::new(),
         });
         self.starts.fetch_add(1, Ordering::SeqCst);
         Ok(())
@@ -273,18 +275,47 @@ impl FmApi for ScriptedFm {
         }
         Ok(())
     }
-    async fn switchover(
+    async fn propose_switchover(
         &self,
         cohort: &FrozenCohort,
         target_node_id: &str,
         previous_configuration_epoch: i64,
-    ) -> Result<()> {
+    ) -> Result<kuberic_fm::Switchover> {
         let mut session = self.session.lock().await;
         let session = session.as_mut().context("missing scripted FM")?;
         ensure!(session.cohort == *cohort, "different scripted switchover");
-        session
+        let proposal = session
             .state
-            .request_switchover(target_node_id, previous_configuration_epoch, session.now)
+            .propose_switchover(target_node_id, previous_configuration_epoch)?
+            .context("scripted handoff is already accepted")?;
+        if let Some(previous) = session.prepared_switchovers.iter().find(|previous| {
+            previous.intent().target_node_id == target_node_id
+                && previous.intent().previous_configuration_epoch == previous_configuration_epoch
+        }) {
+            ensure!(previous == &proposal, "changed scripted handoff evidence");
+            return Ok(previous.intent().clone());
+        }
+        let intent = proposal.intent().clone();
+        session.prepared_switchovers.retain(|previous| {
+            previous.intent().previous_configuration_epoch == previous_configuration_epoch
+        });
+        session.prepared_switchovers.push(proposal);
+        Ok(intent)
+    }
+    async fn accept_switchover(&self, committed: &CommittedSwitchover) -> Result<()> {
+        let mut session = self.session.lock().await;
+        let session = session.as_mut().context("missing scripted FM")?;
+        ensure!(
+            &session.cohort == committed.cohort(),
+            "different scripted handoff"
+        );
+        let proposal = session
+            .prepared_switchovers
+            .iter()
+            .find(|proposal| SwitchoverStatus::from(proposal.intent()) == *committed.intent())
+            .context("missing exact scripted handoff proposal")?
+            .clone();
+        session.state.accept_switchover(proposal, session.now)
     }
     async fn join(&self, cohort: &FrozenCohort) -> Result<()> {
         let mut session = self.session.lock().await;

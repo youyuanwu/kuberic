@@ -9,7 +9,7 @@ use tokio::{
     task::JoinHandle,
 };
 
-use crate::{Allocation, BackendAdmission, FrozenCohort};
+use crate::{Allocation, BackendAdmission, CommittedSwitchover, FrozenCohort, SwitchoverStatus};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FmObservation {
@@ -40,12 +40,13 @@ pub trait FmApi: Send + Sync {
     async fn allocation(&self) -> Result<Option<Allocation>>;
     async fn observe(&self) -> Result<Option<FmObservation>>;
     async fn start(&self, cohort: &FrozenCohort) -> Result<()>;
-    async fn switchover(
+    async fn propose_switchover(
         &self,
         cohort: &FrozenCohort,
         target_node_id: &str,
         previous_configuration_epoch: i64,
-    ) -> Result<()>;
+    ) -> Result<kuberic_fm::Switchover>;
+    async fn accept_switchover(&self, accepted: &CommittedSwitchover) -> Result<()>;
     async fn shutdown(&self, cohort: &FrozenCohort) -> Result<()>;
     async fn join(&self, cohort: &FrozenCohort) -> Result<()>;
     async fn invalidate(&self, cohort: &FrozenCohort, reason: &str) -> Result<()>;
@@ -58,6 +59,7 @@ struct Session {
     shutdown: Option<oneshot::Sender<()>>,
     invalidation: Option<oneshot::Sender<String>>,
     switchover: mpsc::Sender<kuberic_fm::SwitchoverRequest>,
+    prepared_switchovers: Vec<kuberic_fm::SwitchoverProposal>,
     failure: Option<String>,
 }
 
@@ -184,36 +186,86 @@ impl FmApi for ProcessFm {
         ProcessFm::shutdown(self, cohort).await
     }
 
-    async fn switchover(
+    async fn propose_switchover(
         &self,
         cohort: &FrozenCohort,
         target_node_id: &str,
         previous_configuration_epoch: i64,
-    ) -> Result<()> {
-        let requests = {
+    ) -> Result<kuberic_fm::Switchover> {
+        let mut session = self.session.lock().await;
+        let session = session.as_mut().context("FM has not started")?;
+        ensure!(
+            session.cohort == *cohort
+                && session.failure.is_none()
+                && session.shutdown.is_some()
+                && session
+                    .task
+                    .as_ref()
+                    .is_some_and(|task| !task.is_finished()),
+            "switchover requires the live original FM owner"
+        );
+        let (proposed, result) = oneshot::channel();
+        session
+            .switchover
+            .send(kuberic_fm::SwitchoverRequest::Propose {
+                target_node_id: target_node_id.into(),
+                previous_configuration_epoch,
+                proposed,
+            })
+            .await
+            .context("native switchover proposal receiver closed")?;
+        let proposal = result
+            .await
+            .context("native switchover proposal owner closed")??;
+        if let Some(previous) = session.prepared_switchovers.iter().find(|previous| {
+            previous.intent().target_node_id == target_node_id
+                && previous.intent().previous_configuration_epoch == previous_configuration_epoch
+        }) {
+            ensure!(
+                previous == &proposal,
+                "native handoff evidence changed after proposal preparation"
+            );
+            return Ok(previous.intent().clone());
+        }
+        let intent = proposal.intent().clone();
+        session.prepared_switchovers.retain(|previous| {
+            previous.intent().previous_configuration_epoch == previous_configuration_epoch
+        });
+        session.prepared_switchovers.push(proposal);
+        Ok(intent)
+    }
+
+    async fn accept_switchover(&self, committed: &CommittedSwitchover) -> Result<()> {
+        let (requests, proposal) = {
             let session = self.session.lock().await;
             let session = session.as_ref().context("FM has not started")?;
             ensure!(
-                session.cohort == *cohort
+                &session.cohort == committed.cohort()
                     && session.failure.is_none()
                     && session.shutdown.is_some()
                     && session
                         .task
                         .as_ref()
                         .is_some_and(|task| !task.is_finished()),
-                "switchover requires the live original FM owner"
+                "handoff execution requires the live original FM owner"
             );
-            session.switchover.clone()
+            let proposal = session
+                .prepared_switchovers
+                .iter()
+                .find(|proposal| SwitchoverStatus::from(proposal.intent()) == *committed.intent())
+                .context(
+                    "exact native handoff proposal is unavailable; reconstruction is unsupported",
+                )?;
+            (session.switchover.clone(), proposal.clone())
         };
         let (accepted, result) = oneshot::channel();
         requests
-            .send(kuberic_fm::SwitchoverRequest {
-                target_node_id: target_node_id.into(),
-                previous_configuration_epoch,
+            .send(kuberic_fm::SwitchoverRequest::Accept {
+                proposal: Box::new(proposal),
                 accepted,
             })
             .await
-            .context("native switchover receiver closed")?;
+            .context("native switchover acceptance receiver closed")?;
         result
             .await
             .context("native switchover acceptance owner closed")?
@@ -299,6 +351,7 @@ impl FmApi for ProcessFm {
             shutdown: Some(shutdown),
             invalidation: Some(invalidation),
             switchover,
+            prepared_switchovers: Vec::new(),
             failure: None,
         });
         Ok(())

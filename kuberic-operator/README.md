@@ -217,9 +217,18 @@ receipt before submitting another target. `configurationEpoch` is the latest
 native-completed membership; the receipt's `previousConfigurationEpoch` and
 `configurationEpoch` identify the accepted handoff, not restart authority.
 
-The operator first disables the client Service and clears endpoint publication,
-then asks its original FM to retain the handoff. It reports `switching` with
-the last native-completed `primaryNodeId`. Native phase-0 demotion revokes the
+The operator first disables the client Service and clears endpoint publication.
+Its original FM prepares an immutable native proposal without accepting or
+sending it; the reconciler commits the exact `status.switchover` intent by
+UID/resourceVersion CAS before a separate reconciliation accepts native
+execution. Conflicts reobserve, and ambiguous acceptance writes directly read
+the same parent to confirm the exact committed intent. The original session
+retains the exact proposal across these delays; persisted status cannot
+reconstruct it after owner loss.
+
+The set reports `switching` with the last native-completed `primaryNodeId`.
+Actual final native completion is committed in the handoff receipt and
+completed Primary/epoch before changed client routing. Native phase-0 demotion revokes the
 old writer; routing withdrawal alone is not writer fencing. Fube owns peer
 continuation, actual progress/quorum/history selection, catch-up and every
 Secondary activation. Only the exact successful final native completion from

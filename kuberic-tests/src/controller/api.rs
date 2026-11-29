@@ -42,6 +42,7 @@ struct Store {
     revision: u64,
     unsupported: Option<String>,
     conflict: Option<(Kind, bool)>,
+    fail_response: Option<(Kind, bool)>,
     lose_response: Option<(Kind, bool)>,
     delete_conflict: Option<Kind>,
     lose_delete_response: Option<Kind>,
@@ -83,6 +84,10 @@ impl MockApi {
 
     pub fn lose_next_response(&self, kind: Kind, status: bool) {
         self.store.lock().unwrap().lose_response = Some((kind, status));
+    }
+
+    pub fn fail_next_response(&self, kind: Kind, status: bool) {
+        self.store.lock().unwrap().fail_response = Some((kind, status));
     }
 
     pub fn conflict_next_delete(&self, kind: Kind) {
@@ -401,6 +406,14 @@ fn execute(
         bumped["metadata"]["resourceVersion"] = store.revision();
         store.objects.insert(key, bumped);
         return Err(conflict("injected concurrent update"));
+    }
+    if store.fail_response == Some((route.kind, route.status)) {
+        store.fail_response = None;
+        return Err(Failure(
+            500,
+            "InternalError",
+            "injected failure without committing the write".into(),
+        ));
     }
     if route.kind == Kind::ConfigMap
         && old["immutable"] == true

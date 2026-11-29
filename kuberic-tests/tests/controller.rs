@@ -118,6 +118,181 @@ async fn request_switchover(fixture: &Fixture, target: Option<String>) {
         .unwrap();
 }
 
+async fn prepare_handoff(fixture: &Fixture, target: &str) -> kuberic_operator::Observation {
+    request_switchover(fixture, Some(target.into())).await;
+    fixture.controller.reconcile(NAME).await.unwrap();
+    fixture.controller.reconcile(NAME).await.unwrap();
+    let observation = fixture.controller.observe(NAME).await.unwrap();
+    assert!(matches!(
+        evaluate(&observation, &support::settings()),
+        Plan::Switchover { .. }
+    ));
+    observation
+}
+
+#[tokio::test]
+async fn handoff_cas_conflicts_and_ambiguous_writes_never_execute_uncommitted_intent() {
+    let fixture = Fixture::new().await;
+    fixture.serving().await;
+    let original = fixture.set().await.status.unwrap();
+    let cohort = original.cohort().unwrap();
+    let target = &cohort.allocation.nodes[2].node_id;
+    let observation = prepare_handoff(&fixture, target).await;
+    let proposed = fixture
+        .fm
+        .propose_switchover(&cohort, target, original.configuration_epoch.unwrap())
+        .await
+        .unwrap();
+    fixture.api.conflict_next(Kind::Set, true);
+    let error = fixture
+        .controller
+        .apply(&observation, evaluate(&observation, &support::settings()))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error.downcast_ref::<kube::Error>(), Some(kube::Error::Api(response)) if response.code == 409)
+    );
+    assert!(fixture.set().await.status.unwrap().switchover.is_none());
+    let native = fixture.fm.observe().await.unwrap().unwrap().status;
+    assert_eq!(native.phase, kuberic_fm::Phase::Serving);
+    assert!(native.switchover.is_none());
+    assert_eq!(native.configuration_epoch, original.configuration_epoch);
+
+    fixture.api.fail_next_response(Kind::Set, true);
+    assert!(fixture.controller.reconcile(NAME).await.is_err());
+    assert!(fixture.set().await.status.unwrap().switchover.is_none());
+    assert!(fixture
+        .fm
+        .observe()
+        .await
+        .unwrap()
+        .unwrap()
+        .status
+        .switchover
+        .is_none());
+
+    fixture.api.lose_next_response(Kind::Set, true);
+    assert!(fixture.recreate().reconcile(NAME).await.unwrap().changed);
+    let accepted = fixture.set().await.status.unwrap();
+    assert_eq!(accepted.switchover, Some((&proposed).into()));
+    assert_eq!(accepted.configuration_epoch, original.configuration_epoch);
+    assert_eq!(accepted.primary_node_id, original.primary_node_id);
+    assert!(fixture
+        .fm
+        .observe()
+        .await
+        .unwrap()
+        .unwrap()
+        .status
+        .switchover
+        .is_none());
+    assert_disabled(&fixture).await;
+
+    // A competing pure proposal must not discard the CAS winner's exact description.
+    fixture
+        .fm
+        .propose_switchover(
+            &cohort,
+            &cohort.allocation.nodes[0].node_id,
+            original.configuration_epoch.unwrap(),
+        )
+        .await
+        .unwrap();
+    fixture.recreate().reconcile(NAME).await.unwrap();
+    let command = fixture.fm.command().await;
+    let native = fixture.fm.observe().await.unwrap().unwrap().status;
+    assert_eq!(native.switchover, Some(proposed.clone()));
+    assert_eq!(fixture.fm.retry().await, command);
+    fixture.fm.complete(&command).await;
+
+    fixture.api.conflict_next(Kind::Set, true);
+    assert!(fixture.controller.reconcile(NAME).await.is_err());
+    let pending = fixture.set().await.status.unwrap();
+    assert_eq!(pending.switchover, Some((&proposed).into()));
+    assert_eq!(pending.configuration_epoch, original.configuration_epoch);
+    assert_disabled(&fixture).await;
+    fixture.api.lose_next_response(Kind::Set, true);
+    assert!(fixture.controller.reconcile(NAME).await.is_err());
+    let completed = fixture.set().await.status.unwrap();
+    assert!(completed.switchover.unwrap().completed);
+    assert_eq!(
+        completed.configuration_epoch,
+        Some(proposed.configuration_epoch)
+    );
+    assert_eq!(completed.primary_node_id.as_ref(), Some(target));
+    assert!(completed.service_endpoint.is_none());
+    assert_disabled(&fixture).await;
+    fixture.drive().await;
+    assert_eq!(
+        fixture.set().await.status.unwrap().primary_node_id.as_ref(),
+        Some(target)
+    );
+    fixture.api.check();
+}
+
+#[tokio::test]
+async fn stale_handoff_execution_and_blocking_cannot_invalidate_current_authority() {
+    let fixture = Fixture::new().await;
+    fixture.serving().await;
+    let cohort = fixture.set().await.status.unwrap().cohort().unwrap();
+    prepare_handoff(&fixture, &cohort.allocation.nodes[0].node_id).await;
+    fixture.controller.reconcile(NAME).await.unwrap();
+    let observation = fixture.controller.observe(NAME).await.unwrap();
+    let plan = evaluate(&observation, &support::settings());
+    assert!(matches!(plan, Plan::ExecuteSwitchover(_)));
+    fixture
+        .controller
+        .apply(&observation, plan.clone())
+        .await
+        .unwrap();
+    let command = fixture.fm.command().await;
+    fixture.fm.complete(&command).await;
+    fixture.drive().await;
+    let completed = fixture.set().await.status.unwrap();
+    for stale in [plan, Plan::Blocked("paused old handoff worker".into())] {
+        let error = fixture
+            .controller
+            .apply(&observation, stale)
+            .await
+            .unwrap_err();
+        assert!(error.is::<StaleObservation>());
+        assert_eq!(fixture.set().await.status.as_ref(), Some(&completed));
+        assert_eq!(
+            fixture.fm.observe().await.unwrap().unwrap().status.phase,
+            kuberic_fm::Phase::Serving
+        );
+    }
+    fixture.api.check();
+}
+
+#[tokio::test]
+async fn loss_after_handoff_cas_blocks_without_erasing_or_replanning_accepted_authority() {
+    let fixture = Fixture::new().await;
+    fixture.serving().await;
+    let cohort = fixture.set().await.status.unwrap().cohort().unwrap();
+    prepare_handoff(&fixture, &cohort.allocation.nodes[2].node_id).await;
+    fixture.controller.reconcile(NAME).await.unwrap();
+    let accepted = fixture.set().await.status.unwrap();
+    fixture.fm.lose_application(0).await;
+    let outcome = fixture.controller.reconcile(NAME).await.unwrap();
+    assert!(outcome.blocked.is_some());
+    let blocked = fixture.set().await.status.unwrap();
+    assert_eq!(blocked.switchover, accepted.switchover);
+    assert_eq!(blocked.primary_node_id, accepted.primary_node_id);
+    assert_eq!(blocked.configuration_epoch, accepted.configuration_epoch);
+    assert!(fixture
+        .fm
+        .observe()
+        .await
+        .unwrap()
+        .unwrap()
+        .status
+        .switchover
+        .is_none());
+    assert_disabled(&fixture).await;
+    fixture.api.check();
+}
+
 #[tokio::test]
 async fn status_target_withdraws_routing_before_handoff_and_retries_with_original_backend() {
     let fixture = Fixture::new().await;
@@ -350,7 +525,7 @@ async fn completed_repair_fences_a_previously_planned_handoff_effect_and_backend
     fixture.fm.restore().await;
     assert!(fixture
         .fm
-        .switchover(&cohort, target, *previous_configuration_epoch)
+        .propose_switchover(&cohort, target, *previous_configuration_epoch)
         .await
         .is_err());
     let error = fixture

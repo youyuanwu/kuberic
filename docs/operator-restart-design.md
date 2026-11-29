@@ -693,6 +693,14 @@ is complete for the existing volatile 3/2 profile: shared immutable planning,
 explicit in-memory acceptance and separate native effects preserve current
 refusal behavior. This does not complete durable authority or restart recovery.
 
+The first [Step 2 slice](move-forward-proposal.md#step-2-make-the-kubernetes-reconciler-the-sole-fm-authority-writer)
+now commits fresh-session handoff intent and completion through KubericSet CAS,
+before native handoff execution and dependent routing respectively. Its
+`AuthorityView` validates only the existing handoff fields and original
+parent/cohort; the complete versioned lifetime schema, owner terms and other
+FM effect boundaries below remain proposed. Original-session evidence is still
+required, and operator restart remains unsupported.
+
 1. **Minimal authority and convergence:** add only the missing C/T, owner and
    non-derivable fence/receipt fields to KubericSet. Use the shared pure FM
    decision core through a validated `AuthorityView`; replace the autonomous

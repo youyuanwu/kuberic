@@ -205,6 +205,18 @@ pub struct SwitchoverStatus {
     pub completed: bool,
 }
 
+impl From<&kuberic_fm::Switchover> for SwitchoverStatus {
+    fn from(intent: &kuberic_fm::Switchover) -> Self {
+        Self {
+            source_node_id: intent.source_node_id.clone(),
+            target_node_id: intent.target_node_id.clone(),
+            previous_configuration_epoch: intent.previous_configuration_epoch,
+            configuration_epoch: intent.configuration_epoch,
+            completed: intent.completed,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct KubericSetStatus {

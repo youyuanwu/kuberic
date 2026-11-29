@@ -13,6 +13,7 @@ use kube::{
 };
 
 use crate::{
+    authority::AuthorityView,
     plan::{new_allocation, owned},
     resources::{self, POD_UID},
     BootstrapWait, ControllerPhase, FmApi, KubericSet, KubericSetStatus, Observation, Plan,
@@ -175,6 +176,28 @@ impl Reconciler {
             .replace_status(&set.name_any(), &PostParams::default(), &next)
             .await?;
         Ok(())
+    }
+
+    async fn accept_handoff(&self, set: &KubericSet, status: KubericSetStatus) -> Result<()> {
+        match self.status(set, status.clone()).await {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                if matches!(error.downcast_ref::<kube::Error>(), Some(kube::Error::Api(response)) if response.code == 409)
+                {
+                    return Err(error);
+                }
+                let current = self.sets.get(&set.name_any()).await.with_context(|| {
+                    format!("resolving ambiguous handoff acceptance: {error:#}")
+                })?;
+                ensure!(
+                    current.uid() == set.uid() && current.status.as_ref() == Some(&status),
+                    error.context(
+                        "ambiguous handoff write did not confirm the exact accepted authority"
+                    )
+                );
+                Ok(())
+            }
+        }
     }
 
     pub async fn reconcile(&self, name: &str) -> Result<ReconcileOutcome> {
@@ -347,7 +370,13 @@ impl Reconciler {
                 let mut next = accepted;
                 next.phase = ControllerPhase::Stopping;
                 next.service_endpoint = None;
-                next.primary_node_id = None;
+                if next
+                    .switchover
+                    .as_ref()
+                    .is_none_or(|intent| intent.completed)
+                {
+                    next.primary_node_id = None;
+                }
                 next.reason = None;
                 next.bootstrap_wait = Some(BootstrapWait {
                     started_unix_ms: current.now_unix_ms,
@@ -399,13 +428,28 @@ impl Reconciler {
                 target_node_id,
                 previous_configuration_epoch,
             } => {
-                if let Err(error) = self
+                let intent = match self
                     .fm
-                    .switchover(&cohort, &target_node_id, previous_configuration_epoch)
+                    .propose_switchover(&cohort, &target_node_id, previous_configuration_epoch)
                     .await
                 {
+                    Ok(intent) => intent,
+                    Err(error) => {
+                        return self
+                            .block(&current, format!("native switchover refused: {error:#}"))
+                            .await
+                    }
+                };
+                let next = AuthorityView::new(set, &cohort)?.accept(&intent)?;
+                self.accept_handoff(set, next).await?;
+            }
+            Plan::ExecuteSwitchover(committed) => {
+                if let Err(error) = self.fm.accept_switchover(&committed).await {
                     return self
-                        .block(&current, format!("native switchover refused: {error:#}"))
+                        .block(
+                            &current,
+                            format!("committed native switchover refused: {error:#}"),
+                        )
                         .await;
                 }
             }
@@ -452,11 +496,7 @@ impl Reconciler {
     }
 
     async fn block(&self, observation: &Observation, reason: String) -> Result<ReconcileOutcome> {
-        let current = self.observe(&observation.set.name_any()).await?;
-        ensure!(
-            current.set.uid() == observation.set.uid(),
-            "KubericSet UID changed before withdrawal"
-        );
+        let current = self.current(observation).await?;
         let mut errors = Vec::new();
         if let Some(report) = &current.fm {
             if report.cohort.allocation.resource_uid
@@ -498,7 +538,9 @@ impl Reconciler {
         let mut next = current.set.status.clone().unwrap_or_default();
         next.phase = ControllerPhase::Blocked;
         next.service_endpoint = None;
-        next.primary_node_id = None;
+        if next.switchover.is_none() {
+            next.primary_node_id = None;
+        }
         next.reason = Some(reason.clone());
         if current.set.status.as_ref() != Some(&next) {
             match self.status(&current.set, next).await {

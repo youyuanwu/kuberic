@@ -6,9 +6,10 @@ use kube::{api::ObjectMeta, ResourceExt};
 use kuberic_fm::Phase;
 
 use crate::{
+    authority::AuthorityView,
     resources::{self, DEPLOYMENT, NODE_ID, POD_UID, SET_UID, SPEC},
-    Allocation, Binding, ControllerPhase, FmObservation, FrozenCohort, KubericSet,
-    KubericSetStatus, NodeAllocation, ProcessObservation, Settings, TeardownStage,
+    Allocation, Binding, CommittedSwitchover, ControllerPhase, FmObservation, FrozenCohort,
+    KubericSet, KubericSetStatus, NodeAllocation, ProcessObservation, Settings, TeardownStage,
 };
 
 #[derive(Clone, Debug)]
@@ -50,6 +51,7 @@ pub enum Plan {
         target_node_id: String,
         previous_configuration_epoch: i64,
     },
+    ExecuteSwitchover(CommittedSwitchover),
     JoinFm(FrozenCohort),
     DeletePod(usize),
     DeleteConfigMap(usize),
@@ -559,6 +561,62 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
         );
         return Ok(Plan::ConfigureNode(index));
     }
+    if let Some(intent) = status
+        .switchover
+        .as_ref()
+        .filter(|intent| !intent.completed)
+    {
+        let authority = AuthorityView::new(set, &cohort)?;
+        let observed = report
+            .status
+            .switchover
+            .as_ref()
+            .map(crate::SwitchoverStatus::from);
+        if let Some(observed) = observed
+            .as_ref()
+            .filter(|observed| observed.configuration_epoch == intent.configuration_epoch)
+        {
+            let mut pending = observed.clone();
+            pending.completed = false;
+            ensure!(
+                &pending == intent,
+                "native handoff differs from accepted parent authority"
+            );
+            if observed.completed {
+                ensure!(
+                    report.status.configuration_epoch == Some(intent.configuration_epoch)
+                        && report.status.primary_node_id == intent.target_node_id
+                        && report.status.phase == Phase::Serving,
+                    "native handoff completion contradicts its final configuration"
+                );
+                let mut next = status.clone();
+                next.switchover = Some(observed.clone());
+                next.configuration_epoch = Some(intent.configuration_epoch);
+                next.primary_node_id = Some(intent.target_node_id.clone());
+                next.service_endpoint = None;
+                next.phase = if deleting {
+                    ControllerPhase::Stopping
+                } else {
+                    ControllerPhase::Switching
+                };
+                return Ok(Plan::Status(Box::new(next)));
+            }
+        } else {
+            ensure!(
+                report.status.phase == Phase::Serving
+                    && report.status.configuration_epoch
+                        == Some(intent.previous_configuration_epoch)
+                    && report.status.primary_node_id == intent.source_node_id
+                    && observed.as_ref().is_none_or(|previous| {
+                        previous.completed
+                            && previous.configuration_epoch < intent.configuration_epoch
+                    })
+                    && !report.joined,
+                "accepted handoff has no matching original native baseline"
+            );
+            return Ok(Plan::ExecuteSwitchover(authority.effect()?));
+        }
+    }
     if let Some(swap) = &report.status.switchover {
         if let Some(accepted) = &status.switchover {
             if accepted.configuration_epoch == swap.configuration_epoch {
@@ -696,13 +754,7 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
         .status
         .switchover
         .as_ref()
-        .map(|swap| crate::crd::SwitchoverStatus {
-            source_node_id: swap.source_node_id.clone(),
-            target_node_id: swap.target_node_id.clone(),
-            previous_configuration_epoch: swap.previous_configuration_epoch,
-            configuration_epoch: swap.configuration_epoch,
-            completed: swap.completed,
-        });
+        .map(crate::SwitchoverStatus::from);
     if report.status.phase != Phase::Switching {
         next.target_primary_node_id = publish.then(|| report.status.primary_node_id.clone());
     }
