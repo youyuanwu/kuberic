@@ -90,11 +90,11 @@ fn candidate_redirection_retains_pc_and_requires_new_candidate_completion_before
                 .find(|r| r.node == replica.node)
                 .unwrap();
             let mut expected = before.clone();
-            if expected.current_role == 4 {
-                expected.current_role = 3;
+            if expected.current_role == NativeReplicaRole::Primary {
+                expected.current_role = NativeReplicaRole::Secondary;
             }
             if expected.node == config.nodes[selected].identity.native().unwrap() {
-                expected.current_role = 4;
+                expected.current_role = NativeReplicaRole::Primary;
             }
             assert_eq!(replica, &expected);
             assert_eq!((replica.first_lsn, replica.last_lsn), (-1, -1));
@@ -112,7 +112,7 @@ fn candidate_redirection_retains_pc_and_requires_new_candidate_completion_before
                 .replicas
                 .0
                 .iter()
-                .find(|r| r.current_role == 4)
+                .find(|r| r.current_role == NativeReplicaRole::Primary)
                 .unwrap()
                 .clone(),
         };
@@ -214,9 +214,9 @@ fn candidate_change_rejects_changed_authority_and_ambiguous_or_ineligible_progre
                 .replication_endpoint
                 .push_str("/changed"),
             9 => report.replicas.0[selected].service_endpoint = "unconfirmed-writer".into(),
-            10 => report.replicas.0[selected].current_role = 4,
+            10 => report.replicas.0[selected].current_role = NativeReplicaRole::Primary,
             11 => report.replicas.0[selected].up = false,
-            12 => report.replicas.0[selected].state = 1,
+            12 => report.replicas.0[selected].state = NativeReplicaState::InBuild,
             13 => report.replicas.0[selected].first_lsn = -1,
             14 => {
                 for r in &mut report.replicas.0 {
@@ -451,9 +451,14 @@ fn planned_switchover_retries_old_primary_and_only_accepts_final_candidate_compl
         assert_eq!(request.configuration.replicas.0.len(), 3);
         let candidate_node = config.nodes[candidate].identity.native().unwrap();
         assert!(request.configuration.replicas.0.iter().all(|replica| {
-            replica.current_role == if replica.node == candidate_node { 4 } else { 3 }
+            replica.current_role
+                == if replica.node == candidate_node {
+                    NativeReplicaRole::Primary
+                } else {
+                    NativeReplicaRole::Secondary
+                }
                 && replica.up
-                && replica.state == 2
+                && replica.state == NativeReplicaState::Ready
         }));
         state
             .request_switchover(target, epoch, Duration::ZERO)
@@ -587,7 +592,7 @@ fn switchover_rejects_unqualified_starts_and_invalid_or_missing_native_completio
                 .replicas
                 .0
                 .iter_mut()
-                .find(|r| r.current_role == 4)
+                .find(|r| r.current_role == NativeReplicaRole::Primary)
                 .unwrap()
                 .service_endpoint
                 .clear(),
@@ -596,7 +601,7 @@ fn switchover_rejects_unqualified_starts_and_invalid_or_missing_native_completio
                     .replicas
                     .0
                     .iter_mut()
-                    .find(|r| r.current_role == 3)
+                    .find(|r| r.current_role == NativeReplicaRole::Secondary)
                     .unwrap()
                     .service_endpoint = "stale-writer".into()
             }
@@ -708,7 +713,7 @@ fn completed_handoff_recovers_each_lost_role_then_transfers_to_the_fresh_replica
                 replica.node == fresh.node
                     && replica.id == fresh.id
                     && replica.instance == fresh.instance
-                    && replica.current_role == 4
+                    && replica.current_role == NativeReplicaRole::Primary
             }));
             for (source, old) in [
                 (candidate, &reply),
@@ -882,7 +887,7 @@ fn invalid_or_failed_completion_is_sticky_and_never_grants_serving() {
             1 => reply.replica.instance += 1,
             2 => reply.unit.current.configuration += 1,
             3 => reply.error = -1,
-            4 => reply.replica.state = 1,
+            4 => reply.replica.state = NativeReplicaState::InBuild,
             _ => unreachable!(),
         }
         assert!(state
@@ -1311,9 +1316,9 @@ fn secondary_loss_removes_exact_predecessor_and_repairs_without_changing_primary
             .unwrap();
         assert_eq!(replica.previous_role, previous.current_role);
         if replica.node == config.nodes[0].identity.native().unwrap() {
-            assert_eq!(replica.current_role, 1);
+            assert_eq!(replica.current_role, NativeReplicaRole::None);
             assert!(!replica.up);
-            assert_eq!(replica.state, 3);
+            assert_eq!(replica.state, NativeReplicaState::Dropped);
         } else {
             assert_eq!(replica.current_role, previous.current_role);
             assert_eq!(replica.service_endpoint, previous.service_endpoint);

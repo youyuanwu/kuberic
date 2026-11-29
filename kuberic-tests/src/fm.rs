@@ -83,9 +83,9 @@ pub fn bootstrap(state: &mut State, config: &Config) {
 
 pub fn ready_reply(request: &AddInstance) -> AddInstanceReply {
     let mut replica = request.replica.clone();
-    replica.state = 2;
+    replica.state = NativeReplicaState::Ready;
     replica.replication_endpoint = format!("opaque/replica={}/incarnation=original", replica.id);
-    if replica.current_role == 4 {
+    if replica.current_role == NativeReplicaRole::Primary {
         replica.service_endpoint = format!("client://node-{}/opaque", replica.id);
     }
     AddInstanceReply {
@@ -100,12 +100,13 @@ pub fn completed_configuration(request: &DoReconfiguration) -> ConfigurationRepl
     unit.previous = Epoch::default();
     let mut replicas = request.configuration.replicas.0.clone();
     for replica in &mut replicas {
-        replica.previous_role = 1;
-        if replica.current_role == 4 && replica.service_endpoint.is_empty() {
+        replica.previous_role = NativeReplicaRole::None;
+        if replica.current_role == NativeReplicaRole::Primary && replica.service_endpoint.is_empty()
+        {
             replica.service_endpoint = format!("client://node-{}/opaque", replica.id);
         }
     }
-    replicas.retain(|replica| replica.current_role >= 3);
+    replicas.retain(|replica| replica.current_role.is_active());
     ConfigurationReply {
         unit,
         replicas: ObjectArray(replicas),
@@ -137,10 +138,10 @@ pub fn app_host_loss(config: &Config, unit: &FailoverUnit, node: usize) -> Repli
                     id: placement.replica_id,
                     instance: placement.replica_instance,
                     up: false,
-                    state: 3,
+                    state: NativeReplicaState::Dropped,
                     ..Replica::default()
                 },
-                intermediate_role: 1,
+                intermediate_role: NativeReplicaRole::None,
             }]),
             ..FailoverUnitInfo::default()
         }]),
@@ -192,7 +193,7 @@ pub fn completion(message: &Message) -> Message {
                         id: request.replica.id,
                         instance: request.replica.instance,
                         up: false,
-                        state: 3,
+                        state: NativeReplicaState::Dropped,
                         ..Replica::default()
                     },
                     error: 0,
