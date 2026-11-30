@@ -3,7 +3,7 @@ use std::{
     net::SocketAddrV4,
 };
 
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use kube::CustomResource;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -61,18 +61,48 @@ pub struct KubericSetSpec {
 pub struct FmAuthority {
     pub id: String,
     pub instance: u64,
-    pub address: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_uid: Option<String>,
     pub generation: i64,
 }
 
 impl FmAuthority {
+    pub(crate) fn discovery(&self) -> Result<Option<SocketAddrV4>> {
+        match (&self.address, &self.service_uid) {
+            (None, None) => Ok(None),
+            (Some(address), Some(uid)) => {
+                let address: SocketAddrV4 = address.parse()?;
+                ensure!(
+                    crate::plan::component(uid)
+                        && address.port() != 0
+                        && !address.ip().is_unspecified()
+                        && !address.ip().is_multicast()
+                        && !address.ip().is_broadcast(),
+                    "invalid bound FM discovery identity or address"
+                );
+                Ok(Some(address))
+            }
+            _ => anyhow::bail!("partially bound FM discovery authority"),
+        }
+    }
+
+    pub(crate) fn same_seed(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.instance == other.instance
+            && self.generation == other.generation
+    }
+
     pub fn native(&self) -> Result<kuberic_fm::Fm> {
         Ok(kuberic_fm::Fm {
             identity: kuberic_fm::Identity {
                 id: self.id.clone(),
                 instance: self.instance,
             },
-            address: self.address.parse::<SocketAddrV4>()?,
+            address: self
+                .discovery()?
+                .context("FM discovery has not been bound")?,
             generation: self.generation,
         })
     }
@@ -99,6 +129,20 @@ pub struct Allocation {
     pub fm: FmAuthority,
     pub spec: KubericSetSpec,
     pub nodes: Vec<NodeAllocation>,
+}
+
+impl Allocation {
+    /// Only the original unbound reservation may acquire its committed discovery binding.
+    pub fn matches_reservation(&self, reserved: &Self) -> bool {
+        if reserved.fm.address.is_none() && reserved.fm.service_uid.is_none() {
+            let mut bound = reserved.clone();
+            bound.fm.address.clone_from(&self.fm.address);
+            bound.fm.service_uid.clone_from(&self.fm.service_uid);
+            bound == *self
+        } else {
+            reserved == self
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

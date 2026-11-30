@@ -8,7 +8,9 @@ use tokio::{
     time::Instant,
 };
 
-use crate::{Config, NativeProposal, NativeWork, Phase, State, Status, SwitchoverProposal};
+use crate::{
+    Config, ListenerBinding, NativeProposal, NativeWork, Phase, State, Status, SwitchoverProposal,
+};
 use std::sync::Arc;
 
 pub struct NativeControl {
@@ -106,7 +108,7 @@ fn publish(
 /// subsequent node disconnects. The caller, not the FM, owns the node processes.
 pub async fn run(
     config: Config,
-    listener: TcpListener,
+    listener: impl Into<ListenerBinding>,
     shutdown: impl Future<Output = Result<()>>,
     observe: impl FnMut(&Status) -> Result<()>,
 ) -> Result<()> {
@@ -126,7 +128,7 @@ pub async fn run(
 /// certify that a remote application writer has stopped.
 pub async fn run_guarded(
     config: Config,
-    listener: TcpListener,
+    listener: impl Into<ListenerBinding>,
     shutdown: impl Future<Output = Result<()>>,
     invalidated: impl Future<Output = String>,
     requests: mpsc::Receiver<SwitchoverRequest>,
@@ -134,7 +136,7 @@ pub async fn run_guarded(
 ) -> Result<()> {
     run_inner(
         config,
-        listener,
+        listener.into(),
         shutdown,
         invalidated,
         requests,
@@ -146,7 +148,7 @@ pub async fn run_guarded(
 
 pub async fn run_controlled(
     config: Config,
-    listener: TcpListener,
+    listener: impl Into<ListenerBinding>,
     shutdown: impl Future<Output = Result<()>>,
     invalidated: impl Future<Output = String>,
     requests: mpsc::Receiver<SwitchoverRequest>,
@@ -155,7 +157,7 @@ pub async fn run_controlled(
 ) -> Result<()> {
     run_inner(
         config,
-        listener,
+        listener.into(),
         shutdown,
         invalidated,
         requests,
@@ -167,7 +169,7 @@ pub async fn run_controlled(
 
 async fn run_inner(
     config: Config,
-    listener: TcpListener,
+    listener: ListenerBinding,
     shutdown: impl Future<Output = Result<()>>,
     invalidated: impl Future<Output = String>,
     requests: mpsc::Receiver<SwitchoverRequest>,
@@ -175,10 +177,7 @@ async fn run_inner(
     mut observe: impl FnMut(&Status) -> Result<()>,
 ) -> Result<()> {
     config.validate()?;
-    ensure!(
-        listener.local_addr()? == config.fm.address.into(),
-        "FM listener does not match the configured concrete address"
-    );
+    let listener = listener.into_listener(config.fm.address)?;
     let mut state = State::new(config.clone())?;
     let mut links = vec![None; 3];
     let mut previous = None;

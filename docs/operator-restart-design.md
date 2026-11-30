@@ -2,8 +2,9 @@
 
 **Status: restart recovery remains proposed.** Fresh lifetimes now persist
 versioned C/T/repair authority and use reconciler-controlled native acceptance.
-Stable discovery, complete child owner-term projections and cross-session
-native recovery remain unimplemented. This addresses GAP-01 in the
+Stable FM discovery and explicit advertised/bound listener separation are
+implemented for fresh lifetimes. Complete child owner-term projections and
+cross-session native recovery remain unimplemented. This addresses GAP-01 in the
 [feature-parity tracker](feature-parity.md). Current deployments remain subject
 to the [existing restart contract](../kuberic-operator/README.md#restart-and-shutdown-contract).
 This document adds no recovery capability and requests no immediate runtime
@@ -717,12 +718,17 @@ routing, while withdrawal/failure/teardown preserve canonical C.
 Original-session descriptions, ownership and full cleanup evidence remain
 required. No native State is serialized or reconstructed. The generated
 structural schema and intent CEL conditions were checked against an owned
-Kubernetes API; that is not deployed workload qualification of this integration.
+Kubernetes API. All seven owned KinD journeys now qualify fresh execution
+through stable FM Service/EndpointSlice routing, with positive original-owner
+cleanup; they do not qualify cross-session recovery.
 Operator restart and native takeover remain unsupported.
 
 1. **Finish minimal authority and convergence:** retain the implemented
-   single-object CAS/proposal boundary; add stable discovery, distinct
-   advertised/bound listeners and complete child owner-term projection barriers.
+   single-object CAS/proposal boundary and stable discovery; complete child
+   owner-term projection barriers beyond discovery. The owned FM Service UID
+   and assigned address are committed together before its owner-fenced
+   EndpointSlice and original native configurations. Native `ListenerBinding`
+   separates that advertisement from the original reserved Pod-IP socket.
    Do not turn local session caches into recovery authority or add a separate
    FM-state CRD/general journal. Keep current restart refusal until native
    recovery exists.

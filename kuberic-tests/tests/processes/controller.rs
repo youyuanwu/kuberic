@@ -67,11 +67,12 @@ enum Fault {
 async fn lifecycle(delete_during_bootstrap: bool, fault: Fault) {
     let api = support::api::MockApi::default();
     let client = api.client(NAMESPACE);
-    let fm = Arc::new(ProcessFm::new());
     let evidence = Arc::new(support::ProcessEvidence::new());
     let mut supervisor = Supervisor::new(client.clone(), api.clone(), evidence.clone());
     let mut settings = support::settings();
-    settings.fm.address = reserve(Ipv4Addr::LOCALHOST).to_string();
+    let (listener, advertised, proxy) = kuberic_tests::fm::discovery_listener().await;
+    api.set_fm_service_ip(advertised.ip().to_string());
+    let fm = Arc::new(ProcessFm::with_listener(listener));
     settings.node_port = reserve(Ipv4Addr::new(127, 0, 0, 12)).port();
     let operation_budget = Duration::from_millis(settings.teardown_timeout_ms);
     let client_port = reserve(Ipv4Addr::new(127, 0, 0, 12)).port();
@@ -320,6 +321,10 @@ async fn lifecycle(delete_during_bootstrap: bool, fault: Fault) {
     assert!(fm.observe().await.unwrap().unwrap().joined);
     assert_eq!(fm.observe().await.unwrap().unwrap().status.deleted_nodes, 3);
     for config in supervisor.configs.values() {
+        assert_eq!(
+            Some(config.fm.address.to_string()),
+            cohort.allocation.fm.address
+        );
         let status: Value =
             serde_json::from_slice(&fs::read(config.run_directory.join("status.json")).unwrap())
                 .unwrap();
@@ -327,6 +332,10 @@ async fn lifecycle(delete_during_bootstrap: bool, fault: Fault) {
         let pid = status["application_pid"].as_u64().unwrap();
         assert!(!Path::new("/proc").join(pid.to_string()).exists());
     }
+    tokio::time::timeout(Duration::from_secs(3), proxy)
+        .await
+        .unwrap()
+        .unwrap();
     api.check();
 }
 

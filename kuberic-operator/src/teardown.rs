@@ -14,7 +14,10 @@ pub(crate) fn process_nodes<'a>(
     cohort: &FrozenCohort,
 ) -> Result<Option<&'a [NodeCleanup]>> {
     ensure!(
-        observation.process_allocation.as_ref() == Some(&cohort.allocation),
+        observation
+            .process_allocation
+            .as_ref()
+            .is_some_and(|reserved| cohort.allocation.matches_reservation(reserved)),
         "original process allocation is unavailable"
     );
     let Some(processes) = &observation.processes else {
@@ -229,7 +232,16 @@ pub(crate) fn evaluate(observation: &Observation, settings: &Settings) -> Result
             || observation
                 .service
                 .as_ref()
-                .is_some_and(|service| owned(&service.metadata, set));
+                .is_some_and(|service| owned(&service.metadata, set))
+            || observation
+                .fm_service
+                .as_ref()
+                .is_some_and(|service| owned(&service.metadata, set))
+            || observation
+                .fm_endpoints
+                .as_ref()
+                .is_some_and(|endpoints| owned(&endpoints.metadata, set))
+            || observation.fm_foreign_endpoints;
         let native_owner = observation.fm.as_ref().is_some_and(|report| {
             Some(&report.cohort.allocation.resource_uid) == set.metadata.uid.as_ref()
         });
@@ -308,6 +320,18 @@ pub(crate) fn evaluate(observation: &Observation, settings: &Settings) -> Result
         status.teardown.is_none() && status.bootstrap_wait.is_none(),
     )?;
     admitted(observation, &cohort.allocation)?;
+    let cleanup = status.teardown.as_ref().is_some_and(|teardown| {
+        matches!(
+            teardown.stage,
+            TeardownStage::Resources | TeardownStage::Complete
+        )
+    });
+    crate::discovery::validate(observation, cleanup)?;
+    if !cleanup {
+        if let Some(plan) = crate::discovery::plan(observation)? {
+            return Ok(plan);
+        }
+    }
     let report = native(observation, &cohort)?;
     if let Some(plan) = crate::plan::native_work_plan(observation)? {
         return Ok(plan);
@@ -510,6 +534,28 @@ pub(crate) fn evaluate(observation: &Observation, settings: &Settings) -> Result
                 );
                 return Ok(if service.metadata.deletion_timestamp.is_none() {
                     Plan::DeleteService
+                } else {
+                    Plan::Wait
+                });
+            }
+            if let Some(endpoints) = &observation.fm_endpoints {
+                ensure!(
+                    teardown.stage != TeardownStage::Complete,
+                    "FM EndpointSlice reappeared after teardown"
+                );
+                return Ok(if endpoints.metadata.deletion_timestamp.is_none() {
+                    Plan::DeleteFmEndpointSlice
+                } else {
+                    Plan::Wait
+                });
+            }
+            if let Some(service) = &observation.fm_service {
+                ensure!(
+                    teardown.stage != TeardownStage::Complete,
+                    "FM Service reappeared after teardown"
+                );
+                return Ok(if service.metadata.deletion_timestamp.is_none() {
+                    Plan::DeleteFmService
                 } else {
                     Plan::Wait
                 });

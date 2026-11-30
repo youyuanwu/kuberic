@@ -81,7 +81,7 @@ fn shutdown_ms() -> u64 {
     30_000
 }
 
-fn address(value: SocketAddrV4) -> Result<()> {
+pub(crate) fn address(value: SocketAddrV4) -> Result<()> {
     ensure!(
         value.port() != 0
             && !value.ip().is_unspecified()

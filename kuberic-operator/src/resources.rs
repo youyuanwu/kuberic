@@ -43,7 +43,11 @@ pub fn owner(set: &KubericSet) -> Result<OwnerReference> {
     })
 }
 
-fn metadata(set: &KubericSet, allocation: &Allocation, name: &str) -> Result<ObjectMeta> {
+pub(crate) fn metadata(
+    set: &KubericSet,
+    allocation: &Allocation,
+    name: &str,
+) -> Result<ObjectMeta> {
     Ok(ObjectMeta {
         name: Some(name.into()),
         namespace: set.namespace(),

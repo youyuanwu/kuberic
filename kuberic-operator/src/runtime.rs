@@ -13,6 +13,7 @@ use std::{
 use anyhow::{ensure, Context, Result};
 use futures_util::StreamExt;
 use k8s_openapi::api::core::v1::{ConfigMap, Pod, Service};
+use k8s_openapi::api::discovery::v1::EndpointSlice;
 use kube::{api::ListParams, Api, Client, ResourceExt};
 use kube_runtime::{controller::Action, reflector::ObjectRef, watcher, Controller};
 use tokio::{
@@ -101,10 +102,9 @@ impl Operator {
         // Keep the socket reserved until native startup; closing a probe listener
         // would permit another allocation to acquire the accepted address.
         let listener = TcpListener::bind(SocketAddrV4::new(self.config.advertise_ip, 0)).await?;
-        let address = listener.local_addr()?.to_string();
         let events = self.native_events.clone();
         let object = ObjectRef::<KubericSet>::new(&set.name_any()).within(&self.config.namespace);
-        let fm = Arc::new(ProcessFm::with_listener_owner(
+        let fm = Arc::new(ProcessFm::with_discovery_listener_owner(
             listener,
             self.holder_id,
             move || {
@@ -124,7 +124,8 @@ impl Operator {
                 fm: FmAuthority {
                     id: uuid::Uuid::new_v4().simple().to_string(),
                     instance: 1,
-                    address,
+                    address: None,
+                    service_uid: None,
                     generation: 1,
                 },
                 node_port: self.config.node_port,
@@ -245,6 +246,11 @@ impl Operator {
                 .await?
                 .items
                 .is_empty()
+            || !Api::<EndpointSlice>::namespaced(self.client.clone(), &self.config.namespace)
+                .list(&selector)
+                .await?
+                .items
+                .is_empty()
         {
             return Ok(());
         }
@@ -324,6 +330,7 @@ impl Operator {
             .owns(Api::<Pod>::namespaced(self.client.clone(), &self.config.namespace), watcher::Config::default())
             .owns(Api::<ConfigMap>::namespaced(self.client.clone(), &self.config.namespace), watcher::Config::default())
             .owns(Api::<Service>::namespaced(self.client.clone(), &self.config.namespace), watcher::Config::default())
+            .owns(Api::<EndpointSlice>::namespaced(self.client.clone(), &self.config.namespace), watcher::Config::default())
             .graceful_shutdown_on(stop)
             .run(
                 |set, operator: Arc<Self>| async move {

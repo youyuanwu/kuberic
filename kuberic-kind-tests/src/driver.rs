@@ -163,7 +163,9 @@ async fn run_staggered() -> Result<()> {
     let ip = std::env::var("POD_IP").context("POD_IP is required")?;
     let image = std::env::var("KUBERIC_TEST_IMAGE").context("KUBERIC_TEST_IMAGE is required")?;
     let client = Client::try_default().await?;
-    let fm = Arc::new(ProcessFm::new());
+    let fm = Arc::new(ProcessFm::with_discovery_listener(
+        tokio::net::TcpListener::bind(format!("{ip}:19000")).await?,
+    ));
     let processes = Arc::new(PodProcesses::new(client.clone(), &namespace));
     let controller = Reconciler::new(
         client.clone(),
@@ -172,7 +174,8 @@ async fn run_staggered() -> Result<()> {
             fm: FmAuthority {
                 id: uuid::Uuid::new_v4().simple().to_string(),
                 instance: 1,
-                address: format!("{ip}:19000"),
+                address: None,
+                service_uid: None,
                 generation: 1,
             },
             node_port: 19001,

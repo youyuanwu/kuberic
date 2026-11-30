@@ -6,6 +6,7 @@ use std::{
 };
 
 use k8s_openapi::api::core::v1::{ConfigMap, ContainerStatus, Pod, Service, ServiceSpec};
+use k8s_openapi::api::discovery::v1::EndpointSlice;
 use kube::{
     api::{DeleteParams, ObjectMeta, PostParams, Preconditions},
     Api, ResourceExt,
@@ -19,18 +20,214 @@ use kuberic_operator::{
 use support::{api::Kind, Fixture, NAME, NAMESPACE};
 
 #[tokio::test]
+async fn discovery_binding_cas_precedes_projection_and_native_configuration() {
+    let fixture = Fixture::new().await;
+    for _ in 0..3 {
+        fixture.controller.reconcile(NAME).await.unwrap();
+    }
+    let observation = fixture.controller.observe(NAME).await.unwrap();
+    let unbound = observation
+        .set
+        .status
+        .as_ref()
+        .unwrap()
+        .allocation
+        .as_ref()
+        .unwrap();
+    assert!(unbound.fm.address.is_none());
+    assert!(unbound.fm.service_uid.is_none());
+    let service = observation.fm_service.as_ref().unwrap();
+    let uid = service.uid().unwrap();
+    let plan = evaluate(&observation, &support::settings());
+    assert!(matches!(plan, Plan::Status(_)));
+    fixture.api.conflict_next(Kind::Set, true);
+    assert!(fixture.controller.apply(&observation, plan).await.is_err());
+    let current = fixture.controller.observe(NAME).await.unwrap();
+    assert_eq!(
+        current.fm_service.as_ref().unwrap().uid(),
+        Some(uid.clone())
+    );
+    assert!(current.fm_endpoints.is_none());
+    assert!(current.pods.iter().all(Option::is_none));
+    assert_eq!(fixture.fm.starts.load(Ordering::SeqCst), 0);
+    fixture.api.lose_next_response(Kind::Set, true);
+    assert!(fixture.controller.reconcile(NAME).await.unwrap().changed);
+    let bound = fixture.set().await.status.unwrap().allocation.unwrap();
+    assert!(bound.matches_reservation(unbound));
+    assert_eq!(bound.fm.service_uid.as_ref(), Some(&uid));
+    assert!(fixture
+        .controller
+        .observe(NAME)
+        .await
+        .unwrap()
+        .fm_endpoints
+        .is_none());
+    fixture.provision().await;
+    let observed = fixture.controller.observe(NAME).await.unwrap();
+    let endpoints = observed.fm_endpoints.as_ref().unwrap();
+    assert_eq!(
+        endpoints
+            .annotations()
+            .get(kuberic_operator::discovery::SERVICE_UID),
+        Some(&uid)
+    );
+    for map in observed.config_maps.iter().flatten() {
+        let config: fube_node_runner::Config =
+            serde_json::from_str(&map.data.as_ref().unwrap()["node.json"]).unwrap();
+        assert_eq!(Some(config.fm.address.to_string()), bound.fm.address);
+    }
+    fixture.api.check();
+}
+
+#[tokio::test]
+async fn changed_discovery_cannot_rebind_or_ack_native_loss() {
+    for corruption in [
+        "missing Service",
+        "replacement Service",
+        "foreign owner",
+        "changed listener",
+        "extra endpoint",
+    ] {
+        let fixture = Fixture::new().await;
+        fixture.serving().await;
+        let baseline = fixture.set().await.status.unwrap();
+        let name = kuberic_operator::discovery::name(NAME);
+        let services: Api<Service> = Api::namespaced(fixture.client.clone(), NAMESPACE);
+        let slices: Api<EndpointSlice> = Api::namespaced(fixture.client.clone(), NAMESPACE);
+        if corruption.ends_with("Service") {
+            let mut original = services.get(&name).await.unwrap();
+            fixture
+                .api
+                .lose_object(NAMESPACE, Kind::Service, &name, &original.uid().unwrap());
+            if corruption == "replacement Service" {
+                original.metadata.uid = None;
+                original.metadata.resource_version = None;
+                services
+                    .create(&PostParams::default(), &original)
+                    .await
+                    .unwrap();
+            }
+        } else {
+            let mut endpoints = slices.get(&name).await.unwrap();
+            if corruption == "extra endpoint" {
+                endpoints.metadata.name = Some("unowned-fm-endpoint".into());
+                endpoints.metadata.uid = None;
+                endpoints.metadata.resource_version = None;
+                endpoints.metadata.owner_references = None;
+                slices
+                    .create(&PostParams::default(), &endpoints)
+                    .await
+                    .unwrap();
+            } else {
+                if corruption == "foreign owner" {
+                    endpoints.metadata.annotations.as_mut().unwrap().insert(
+                        kuberic_operator::discovery::HOLDER.into(),
+                        uuid::Uuid::new_v4().to_string(),
+                    );
+                } else {
+                    endpoints.endpoints[0].addresses = vec!["127.0.0.9".into()];
+                }
+                slices
+                    .replace(&name, &PostParams::default(), &endpoints)
+                    .await
+                    .unwrap();
+            }
+        }
+        let before_service = services.get_opt(&name).await.unwrap();
+        let before_slice = slices.get_opt(&name).await.unwrap();
+        fixture.fm.lose_application(0).await;
+        let observation = fixture.controller.observe(NAME).await.unwrap();
+        let plan = evaluate(&observation, &support::settings());
+        assert!(matches!(plan, Plan::Blocked(_)), "{corruption}: {plan:?}");
+        fixture.controller.apply(&observation, plan).await.unwrap();
+        assert_eq!(
+            fixture.set().await.status.unwrap().allocation,
+            baseline.allocation
+        );
+        assert!(fixture.fm.response().await.is_none());
+        assert_eq!(fixture.fm.queued_commands().await, 0);
+        assert_eq!(services.get_opt(&name).await.unwrap(), before_service);
+        assert_eq!(slices.get_opt(&name).await.unwrap(), before_slice);
+        fixture.api.check();
+    }
+}
+
+#[tokio::test]
+async fn stale_owner_cannot_publish_or_withdraw_a_successor_discovery_projection() {
+    let fixture = Fixture::new().await;
+    for _ in 0..4 {
+        fixture.controller.reconcile(NAME).await.unwrap();
+    }
+    let observation = fixture.controller.observe(NAME).await.unwrap();
+    let plan = evaluate(&observation, &support::settings());
+    assert_eq!(plan, Plan::CreateFmEndpointSlice);
+    let mut successor = fixture.set().await;
+    let native = successor
+        .status
+        .as_mut()
+        .unwrap()
+        .native_authority
+        .as_mut()
+        .unwrap();
+    native.owner.holder_id = uuid::Uuid::new_v4().to_string();
+    native.owner.instance += 1;
+    native.owner.generation += 1;
+    let successor = Api::<KubericSet>::namespaced(fixture.client.clone(), NAMESPACE)
+        .replace_status(NAME, &PostParams::default(), &successor)
+        .await
+        .unwrap();
+    let projection = kuberic_operator::discovery::endpoint_slice(
+        &successor,
+        successor
+            .status
+            .as_ref()
+            .unwrap()
+            .allocation
+            .as_ref()
+            .unwrap(),
+        observation.fm_listener.unwrap(),
+    )
+    .unwrap();
+    let slices: Api<EndpointSlice> = Api::namespaced(fixture.client.clone(), NAMESPACE);
+    let projection = slices
+        .create(&PostParams::default(), &projection)
+        .await
+        .unwrap();
+    for stale in [plan, Plan::Blocked("paused old discovery publisher".into())] {
+        assert!(fixture
+            .controller
+            .apply(&observation, stale)
+            .await
+            .unwrap_err()
+            .is::<StaleObservation>());
+        assert_eq!(fixture.set().await, successor);
+        assert_eq!(
+            slices.get(&projection.name_any()).await.unwrap(),
+            projection
+        );
+    }
+    fixture.api.check();
+}
+
+#[tokio::test]
 async fn malformed_canonical_authority_cannot_authorize_native_or_publication_work() {
     let fixture = Fixture::new().await;
     fixture.serving().await;
     let observation = fixture.controller.observe(NAME).await.unwrap();
     let before = fixture.fm.accepted_authority().await;
-    for corruption in ["missing marker", "unknown version", "partial configuration"] {
+    for corruption in [
+        "missing marker",
+        "unknown version",
+        "partial configuration",
+        "partial discovery",
+    ] {
         let mut invalid = observation.clone();
         let status = invalid.set.status.as_mut().unwrap();
         match corruption {
             "missing marker" => status.native_authority = None,
             "unknown version" => status.native_authority.as_mut().unwrap().schema_version += 1,
             "partial configuration" => status.primary_node_id = None,
+            "partial discovery" => status.allocation.as_mut().unwrap().fm.service_uid = None,
             _ => unreachable!(),
         }
         assert!(
@@ -1487,7 +1684,7 @@ async fn guarded_process_fm_invalidates_and_joins_without_admitting_a_successor(
     let mut cohort = fixture.set().await.status.unwrap().cohort().unwrap();
     let fm = ProcessFm::new();
     let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    cohort.allocation.fm.address = reserved.local_addr().unwrap().to_string();
+    cohort.allocation.fm.address = Some(reserved.local_addr().unwrap().to_string());
     drop(reserved);
     fm.reserve(&cohort.allocation).await.unwrap();
     fm.start(&cohort).await.unwrap();
@@ -1500,6 +1697,35 @@ async fn guarded_process_fm_invalidates_and_joins_without_admitting_a_successor(
     );
     assert!(fm.start(&cohort).await.is_err());
     assert!(fm.join().await.is_err());
-    let listener = std::net::TcpListener::bind(&cohort.allocation.fm.address).unwrap();
+    let listener =
+        std::net::TcpListener::bind(cohort.allocation.fm.address.as_ref().unwrap()).unwrap();
+    drop(listener);
+}
+
+#[tokio::test]
+async fn process_fm_retains_forwarded_socket_without_binding_the_discovery_address() {
+    let fixture = Fixture::new().await;
+    fixture.provision().await;
+    let mut cohort = fixture.set().await.status.unwrap().cohort().unwrap();
+    let discovery = tokio::net::TcpListener::bind("127.0.0.10:0").await.unwrap();
+    let std::net::SocketAddr::V4(advertised) = discovery.local_addr().unwrap() else {
+        unreachable!()
+    };
+    cohort.allocation.fm.address = Some(advertised.to_string());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bound = listener.local_addr().unwrap();
+    let fm = ProcessFm::with_listener(kuberic_fm::ListenerBinding::Forwarded {
+        listener,
+        advertised_address: advertised,
+    });
+    fm.reserve(&cohort.allocation).await.unwrap();
+    fm.start(&cohort).await.unwrap();
+    assert!(tokio::net::TcpListener::bind(bound).await.is_err());
+    assert_eq!(fm.observe().await.unwrap().unwrap().cohort, cohort);
+    fm.invalidate(&cohort, "forwarded listener validation complete")
+        .await
+        .unwrap();
+    assert!(fm.join().await.is_err());
+    let listener = tokio::net::TcpListener::bind(bound).await.unwrap();
     drop(listener);
 }

@@ -55,7 +55,8 @@ pub fn settings() -> Settings {
         fm: FmAuthority {
             id: "f".into(),
             instance: 1,
-            address: "127.0.0.1:19001".into(),
+            address: None,
+            service_uid: None,
             generation: 1,
         },
         node_port: 19002,
@@ -265,6 +266,9 @@ impl ScriptedFm {
 impl FmApi for ScriptedFm {
     fn holder_id(&self) -> String {
         self.holder_id.to_string()
+    }
+    async fn listener_address(&self) -> Result<Option<std::net::SocketAddrV4>> {
+        Ok(Some("127.0.0.1:19001".parse()?))
     }
     async fn reserve(&self, allocation: &Allocation) -> Result<()> {
         self.admission.reserve(allocation).await
@@ -482,7 +486,13 @@ impl ProcessApi for ProcessEvidence {
         Ok(self.admission.allocation().await)
     }
     async fn observe(&self, cohort: &FrozenCohort) -> Result<Option<ProcessObservation>> {
-        if self.admission.allocation().await.as_ref() != Some(&cohort.allocation) {
+        if !self
+            .admission
+            .allocation()
+            .await
+            .as_ref()
+            .is_some_and(|reserved| cohort.allocation.matches_reservation(reserved))
+        {
             return Ok(None);
         }
         let mut observation = self.observation.lock().await;

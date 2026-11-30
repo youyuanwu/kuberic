@@ -1,8 +1,8 @@
-use std::time::Duration;
+use std::{net::SocketAddrV4, time::Duration};
 
 use anyhow::{bail, ensure, Context, Result};
 use async_trait::async_trait;
-use kuberic_fm::{Phase, State, Status};
+use kuberic_fm::{ListenerBinding, Phase, State, Status};
 use tokio::{
     net::TcpListener,
     sync::{mpsc, oneshot, watch, Mutex},
@@ -64,6 +64,7 @@ impl FmObservation {
 #[async_trait]
 pub trait FmApi: Send + Sync {
     fn holder_id(&self) -> String;
+    async fn listener_address(&self) -> Result<Option<SocketAddrV4>>;
     /// Reserve only before first allocation persistence and resource creation.
     async fn reserve(&self, allocation: &Allocation) -> Result<()>;
     async fn allocation(&self) -> Result<Option<Allocation>>;
@@ -83,6 +84,7 @@ pub trait FmApi: Send + Sync {
 }
 
 struct Session {
+    listener_address: SocketAddrV4,
     cohort: FrozenCohort,
     status: watch::Receiver<Status>,
     task: Option<JoinHandle<Result<()>>>,
@@ -96,13 +98,30 @@ struct Session {
     pending_switchover_result: Option<oneshot::Receiver<Result<()>>>,
 }
 
+enum ReservedListener {
+    Native(ListenerBinding),
+    Discovery(TcpListener),
+}
+
+impl ReservedListener {
+    fn local_addr(&self) -> Result<SocketAddrV4> {
+        match self {
+            Self::Native(listener) => listener.local_addr(),
+            Self::Discovery(listener) => match listener.local_addr()? {
+                std::net::SocketAddr::V4(address) => Ok(address),
+                _ => bail!("FM discovery requires an IPv4 listener"),
+            },
+        }
+    }
+}
+
 /// One original FM session. The caller must shut down its nodes and explicitly
 /// join this owner; dropping an observer is not a physical cleanup receipt.
 #[must_use]
 pub struct ProcessFm {
     admission: BackendAdmission,
     session: Mutex<Option<Session>>,
-    listener: Mutex<Option<TcpListener>>,
+    listener: Mutex<Option<ReservedListener>>,
     holder_id: uuid::Uuid,
     notify: std::sync::Arc<dyn Fn() -> Result<()> + Send + Sync>,
 }
@@ -124,15 +143,34 @@ impl ProcessFm {
         }
     }
 
-    pub fn with_listener(listener: TcpListener) -> Self {
+    pub fn with_listener(listener: impl Into<ListenerBinding>) -> Self {
         Self {
-            listener: Mutex::new(Some(listener)),
+            listener: Mutex::new(Some(ReservedListener::Native(listener.into()))),
             ..Self::new()
         }
     }
 
-    pub fn with_listener_owner(
+    pub fn with_discovery_listener(listener: TcpListener) -> Self {
+        Self {
+            listener: Mutex::new(Some(ReservedListener::Discovery(listener))),
+            ..Self::new()
+        }
+    }
+
+    pub fn with_discovery_listener_owner(
         listener: TcpListener,
+        holder_id: uuid::Uuid,
+        notify: impl Fn() -> Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            holder_id,
+            notify: std::sync::Arc::new(notify),
+            ..Self::with_discovery_listener(listener)
+        }
+    }
+
+    pub fn with_listener_owner(
+        listener: impl Into<ListenerBinding>,
         holder_id: uuid::Uuid,
         notify: impl Fn() -> Result<()> + Send + Sync + 'static,
     ) -> Self {
@@ -195,6 +233,18 @@ impl ProcessFm {
 impl FmApi for ProcessFm {
     fn holder_id(&self) -> String {
         self.holder_id.to_string()
+    }
+
+    async fn listener_address(&self) -> Result<Option<SocketAddrV4>> {
+        if let Some(session) = self.session.lock().await.as_ref() {
+            return Ok(Some(session.listener_address));
+        }
+        self.listener
+            .lock()
+            .await
+            .as_ref()
+            .map(ReservedListener::local_addr)
+            .transpose()
     }
 
     async fn reserve(&self, allocation: &Allocation) -> Result<()> {
@@ -452,18 +502,29 @@ impl FmApi for ProcessFm {
         let config = cohort.fm_config()?;
         let mut reserved = self.listener.lock().await;
         let listener = match reserved.as_ref() {
-            Some(listener) => {
-                ensure!(
-                    listener.local_addr()? == config.fm.address.into(),
-                    "reserved listener differs from accepted FM address"
-                );
-                reserved.take().context("missing reserved FM listener")?
+            Some(ReservedListener::Native(listener)) => {
+                listener.validate(config.fm.address)?;
+                match reserved.take().context("missing reserved FM listener")? {
+                    ReservedListener::Native(listener) => listener,
+                    ReservedListener::Discovery(_) => unreachable!(),
+                }
+            }
+            Some(ReservedListener::Discovery(_)) => {
+                match reserved.take().context("missing discovery listener")? {
+                    ReservedListener::Discovery(listener) => ListenerBinding::Forwarded {
+                        listener,
+                        advertised_address: config.fm.address,
+                    },
+                    ReservedListener::Native(_) => unreachable!(),
+                }
             }
             None => TcpListener::bind(config.fm.address)
                 .await
-                .context("binding accepted FM listener")?,
+                .context("binding accepted FM listener")?
+                .into(),
         };
         drop(reserved);
+        let listener_address = listener.local_addr()?;
         let (status, observed) = watch::channel(State::new(config.clone())?.status());
         let (shutdown, stopped) = oneshot::channel();
         let (invalidation, invalidated) = oneshot::channel();
@@ -494,6 +555,7 @@ impl FmApi for ProcessFm {
             },
         ));
         *session = Some(Session {
+            listener_address,
             cohort: cohort.clone(),
             status: observed,
             task: Some(task),

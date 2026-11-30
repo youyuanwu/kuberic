@@ -47,6 +47,16 @@ impl<'a> AuthorityView<'a> {
             .native_authority
             .as_ref()
             .context("unversioned native authority cannot be adopted or restored")?;
+        if allocation.fm.discovery()?.is_none() {
+            ensure!(
+                status.bindings.is_none()
+                    && status.configuration_epoch.is_none()
+                    && status.primary_node_id.is_none()
+                    && status.teardown.is_none()
+                    && matches!(authority.accepted, Some(AcceptedNativeIntent::Bootstrap)),
+                "unbound FM discovery cannot authorize native configuration or cleanup"
+            );
+        }
         ensure!(
             set.uid().as_deref() == Some(allocation.resource_uid.as_str())
                 && set.name_any() == allocation.resource_name

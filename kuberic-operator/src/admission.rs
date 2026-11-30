@@ -30,7 +30,11 @@ impl BackendAdmission {
 
     pub async fn require(&self, allocation: &Allocation) -> Result<()> {
         ensure!(
-            self.allocation.lock().await.as_ref() == Some(allocation),
+            self.allocation
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(|reserved| allocation.matches_reservation(reserved)),
             "backend has no original allocation admission; status cannot reconstruct it"
         );
         Ok(())

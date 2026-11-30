@@ -5,9 +5,9 @@ The CRD now carries versioned C/T/repair and owner authority, initialized by
 allocation CAS and checked before reconciler-controlled native acceptance.
 This specifies the storage contract for the
 [operator restart design](operator-restart-design.md); it does not enable
-restart recovery. Stable discovery, owner handover and native observation/replay
-dependencies below remain requirements, not capabilities claimed for the
-current fube pin.
+restart recovery. Stable discovery is implemented for fresh lifetimes; owner
+handover and native observation/replay dependencies below remain requirements,
+not capabilities claimed for the current fube pin.
 
 The contract covers the existing fixed 3/2 volatile, original-Node profile.
 New lifetimes use this schema from bootstrap. Existing deployments are not
@@ -47,7 +47,7 @@ keep FM decisions pure, parent CAS in the reconciler and observation read-only.
 ## 2. Concrete status layout
 
 The names and types below describe the version-1 authority now represented by
-the CRD, plus explicitly marked future discovery/recovery requirements.
+the CRD, plus explicitly marked future recovery requirements.
 Optional means absent, not a permissive default for malformed or partially
 written authority. Closed records reject unknown fields.
 
@@ -71,16 +71,16 @@ and are committed with exact completed membership before dependent effects.
 `primaryNodeId` is retained when routing is disabled, during failure and through
 teardown. This intentional new-lifetime semantics does not enable recovery.
 
-Add `status.allocation.fm.serviceUid` when binding the stable FM-discovery
-Service. Existing `allocation.fm.address` becomes that Service's lifetime
+`status.allocation.fm.serviceUid` is committed when binding the stable FM-discovery
+Service. `allocation.fm.address` is that Service's lifetime
 address. In version 1, the UID/address pair is absent while the initial
 Service is unbound; this is a permitted incomplete provisioning state, not an
 empty string, placeholder address or partially valid native endpoint. After
 observing the exact owned Service, commit its UID and assigned address
 together before publishing any original native configuration. Once bound,
 both are immutable; a missing/replaced bound Service blocks rather than
-authorizing a new binding. This deliberately changes the current required
-address field for new versioned lifetimes; it is not implemented.
+authorizing a new binding. This deliberate optional-pair change is implemented
+for fresh versioned lifetimes; it does not import older allocations.
 The allocated logical FM ID remains unchanged.
 `allocation.fm.instance`/`generation` describe initial bootstrap seeds; current
 owner values below must not rewrite immutable original runner configurations.
@@ -89,6 +89,12 @@ Accepting a later authorized FM incarnation is an upstream requirement.
 Other support-resource names and the EndpointSlice/listener backend are
 reconciled from parent ownership and current owner observations. Do not copy
 their mutable addresses, ports or resourceVersions into another durable cache.
+The fresh operator labels its selectorless Service's EndpointSlice with the
+Service name and attaches the exact Service UID and committed holder,
+instance and generation. Its one address/port must match the original reserved
+listener. Conflicting projections and additional unowned slices block. The
+projection can be recreated while the same original owner is admitted, but
+cannot authorize a new FM session or Node takeover.
 
 ### 2.2 New authority section
 

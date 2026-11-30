@@ -6,6 +6,7 @@ mod admission;
 mod authority;
 mod crd;
 pub mod deploy;
+pub mod discovery;
 mod fm;
 pub mod node;
 mod plan;

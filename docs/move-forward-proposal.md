@@ -2,7 +2,8 @@
 
 **Status: Step 1 complete; Step 2's versioned authority/native CAS boundary
 implemented for the current fresh volatile 3/2 profile.** Remaining Step 2
-discovery/owner-projection work and Steps 3-5 remain proposed. This is the
+child owner-projection work and Steps 3-5 remain proposed. Stable FM discovery
+is implemented for new lifetimes. This is the
 implementation direction for the
 [operator restart design](operator-restart-design.md) and
 [minimal state contract](operator-restart-state.md), not another authority
@@ -127,16 +128,21 @@ Commit proven completion before effects depending on the new C. Resolve an
 ambiguous API write by directly reading the same parent, not by assuming failure
 and allocating again. Diagnostic writers must preserve canonical authority.
 
-Recovery-enabled lifetimes use a stable FM discovery Service, bound by exact
+New lifetimes use a stable FM discovery Service, bound by exact
 UID/address, with a fenced EndpointSlice for the current operator listener.
 Service routing is discovery, not native admission or writer fencing. Original
 Node addresses and peer topology remain unchanged.
 
 Separate the immutable advertised discovery address from disposable concrete
-listener binding. Current startup binds `config.fm.address` and requires the
-listener to match it; that cannot remain the rule when it becomes a ClusterIP.
-Update binding/validation deliberately while preserving exact native identity
-checks. Listener IP/port is not another persisted authority field.
+listener binding. The native runtime now accepts an explicit session-local
+`ListenerBinding::Forwarded` pairing of a reserved socket and the exact advertised
+address. Ordinary sockets remain direct bindings and must match
+`config.fm.address`; address inequality does not implicitly opt into forwarding.
+Forwarding must preserve original Node source IPs and native bytes. Concrete
+binding validation does not alter identity/incarnation/generation checks or
+original peer topology. Listener IP/port is not another persisted authority
+field. The production operator reserves a concrete Pod-IP listener separately
+and binds its advertised address from the owned discovery Service's ClusterIP.
 
 Derive provisioning, native-control and cleanup-only modes:
 
@@ -349,11 +355,42 @@ reports remain in memory and are not recovery authority.
 
 Generated structural CRD/CEL rules were accepted by an owned Kubernetes API.
 Server-side status dry runs accepted valid intent shapes and rejected
-incompatible epoch/candidate fields. This is schema validation, not deployed
-workload KinD qualification of this integration.
+incompatible epoch/candidate fields. This schema check is distinct from the
+deployed stable-discovery qualification below.
 
-**Still required for Step 2:** stable FM discovery, distinct advertised/bound
-listener addresses and comprehensive child owner-term projection barriers.
+**Listener separation implemented.** Direct and explicit forwarded bindings
+share the same native driver and acceptance barriers. Native-wire tests cover
+bootstrap, retries, scripted redirection/repair and owned deletion through
+distinct advertised/bound addresses. A real-process controller journey uses a
+source-preserving TCP forwarder for bootstrap, handoff, Primary application-loss
+repair, further handoffs and positive original-owner cleanup. This qualifies
+listener separation independently of Kubernetes and does not qualify native restart.
+
+**Stable discovery implemented for fresh lifetimes.** Allocation begins with
+no advertised FM endpoint; the reconciler creates a selectorless IPv4 ClusterIP
+Service and atomically commits its UID/address before creating the FM
+EndpointSlice or publishing original Node configuration. There is no placeholder
+native endpoint or second allocation when that write conflicts or loses its
+response. Local original reservations permit this binding, not status adoption.
+The EndpointSlice is projected from the reserved listener and committed
+holder/instance/generation, with its Service UID attached. Missing/replaced bound
+Services, changed owner/listener projections and additional unowned slices
+block rather than rebind or silently overwrite authority. UID/resourceVersion
+revalidation fences stale projection effects. Discovery resources remain through
+native deletion, original physical cleanup and FM joining, then are deleted
+before parent finalization.
+
+Conflict/lost-response and changed-discovery regressions pass, together with the
+real-process controller journeys at `--test-threads=2`. All seven owned KinD
+journeys pass through actual Service/EndpointSlice routing: bootstrap, early
+deletion, staggered shutdown, Primary loss, Secondary repair, copy-held repair
+and repeated handoff/crash composition. Deployed drivers check committed
+Service identity, distinct listener projection and absence of discovery
+resources after parent finalization. This qualifies fresh original-owner
+execution, not reconnect or restart.
+
+**Still required for Step 2:** comprehensive child owner-term projection
+barriers beyond the discovery slice.
 The current original-owner fence does not negotiate native takeover or fence an
 old TCP session at the Node. Backend-local caches cannot become recovery
 authority.

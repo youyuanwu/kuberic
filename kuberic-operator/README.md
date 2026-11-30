@@ -1,7 +1,7 @@
 # Experimental namespace operator
 
 `kuberic-operator` deploys the current fube-backed reconciler. It watches
-KubericSets and their Pods, ConfigMaps and Services in one namespace, and
+KubericSets and their Pods, ConfigMaps, Services and EndpointSlices in one namespace, and
 uses targeted native callbacks to wake the existing reconciliation queue and
 periodic requeues for deadlines. The callback path enables `kube-runtime`'s
 experimental `unstable-runtime-reconcile-on` feature. Each KubericSet UID has its own original in-memory
@@ -28,6 +28,28 @@ deletion. Unchanged exact retries do not cause redundant CAS writes. Owner
 changes fence old-backend native/failure effects; they do not negotiate takeover.
 Standalone FM execution uses local acceptance of the same shared policy.
 
+Each fresh allocation provisions an owned selectorless `<name>-fm` IPv4
+ClusterIP Service on TCP port 19000. Its UID/address pair is initially absent
+and is committed together before the FM EndpointSlice or any original Node
+configuration is published. Bound Service loss/replacement blocks; it does not
+allocate a replacement endpoint. The original FM identity and peer topology
+remain unchanged.
+
+The EndpointSlice points at the reserved concrete operator listener and carries
+the committed Service UID and holder/instance/generation. Reconciliation checks
+that exact projection and rejects additional unowned slices. Stale parent/child
+revisions cannot publish or withdraw another owner's projection. Discovery
+remains until native deletion, positive physical cleanup and FM joining complete,
+and is explicitly deleted before the parent finalizer is released.
+
+The native library and `ProcessFm::with_listener` accept an explicit
+`ListenerBinding::Forwarded` with a reserved local socket and the exact immutable
+advertised address. Direct bindings still require address equality; forwarding
+must preserve original Node source IPs/native bytes and does not relax native
+identity checks. Production uses `ProcessFm::with_discovery_listener_owner`
+to pair the separately reserved Pod-IP socket with the committed Service
+advertisement. Stable discovery does not enable native restart or takeover.
+
 The crate's reusable library exports `KubericSet`, `evaluate`, `Reconciler`,
 native FM ownership and cleanup contracts. Planning, reconciliation, runtime
 and supervision remain separate modules. Its binaries are `kuberic-operator`
@@ -38,8 +60,8 @@ This is not a production-ready or highly available operator. Install only one
 instance per namespace. The generated Deployment has one replica and uses
 `Recreate`, not rolling replacement or leader failover. Control traffic remains
 unauthenticated and unencrypted; use a trusted isolated network that permits
-direct traffic between workload and operator Pod IPs, including dynamically
-allocated FM TCP ports.
+FM discovery Service traffic and traffic between workload and operator Pod IPs,
+including dynamically allocated backend FM TCP ports.
 
 ## Build and install
 

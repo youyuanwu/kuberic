@@ -14,6 +14,7 @@ pub enum Kind {
     Pod,
     ConfigMap,
     Service,
+    EndpointSlice,
 }
 
 impl Kind {
@@ -23,13 +24,14 @@ impl Kind {
             Self::Pod => "Pod",
             Self::ConfigMap => "ConfigMap",
             Self::Service => "Service",
+            Self::EndpointSlice => "EndpointSlice",
         }
     }
     fn version(self) -> &'static str {
-        if self == Self::Set {
-            "operator.kuberic.io/v1alpha2"
-        } else {
-            "v1"
+        match self {
+            Self::Set => "operator.kuberic.io/v1alpha2",
+            Self::EndpointSlice => "discovery.k8s.io/v1",
+            _ => "v1",
         }
     }
 }
@@ -47,6 +49,7 @@ struct Store {
     delete_conflict: Option<Kind>,
     lose_delete_response: Option<Kind>,
     deletes: Vec<(Kind, String, String, Option<i64>)>,
+    fm_service_ip: Option<String>,
 }
 
 impl Store {
@@ -67,6 +70,9 @@ pub struct MockApi {
 }
 
 impl MockApi {
+    pub fn set_fm_service_ip(&self, ip: String) {
+        self.store.lock().unwrap().fm_service_ip = Some(ip);
+    }
     pub fn client(&self, namespace: &str) -> Client {
         let server = self.clone();
         Client::new(
@@ -189,6 +195,9 @@ fn route(store: &mut Store, path: &str) -> Result<Route, Failure> {
         ["", "apis", "operator.kuberic.io", "v1alpha2", "namespaces", namespace, resource, rest @ ..] => {
             (*namespace, *resource, rest, true)
         }
+        ["", "apis", "discovery.k8s.io", "v1", "namespaces", namespace, "endpointslices", rest @ ..] => {
+            (*namespace, "endpointslices", rest, false)
+        }
         _ => return Err(store.unsupported(format!("route {path}"))),
     };
     let kind = match (custom, resource) {
@@ -196,6 +205,7 @@ fn route(store: &mut Store, path: &str) -> Result<Route, Failure> {
         (false, "pods") => Kind::Pod,
         (false, "configmaps") => Kind::ConfigMap,
         (false, "services") => Kind::Service,
+        (false, "endpointslices") => Kind::EndpointSlice,
         _ => return Err(store.unsupported(format!("resource {resource}"))),
     };
     let (name, status) = match rest {
@@ -287,6 +297,23 @@ fn execute(
         object["metadata"]["resourceVersion"] = store.revision();
         if route.kind == Kind::Set {
             object["metadata"]["generation"] = json!(1);
+        }
+        if route.kind == Kind::Service {
+            let assigned = format!(
+                "10.96.{}.{}",
+                store.revision / 250 % 250,
+                store.revision % 250 + 1
+            );
+            let ip = if object["metadata"]["name"]
+                .as_str()
+                .is_some_and(|name| name.ends_with("-fm"))
+            {
+                store.fm_service_ip.clone().unwrap_or(assigned)
+            } else {
+                assigned
+            };
+            object["spec"]["clusterIP"] = json!(ip);
+            object["spec"]["clusterIPs"] = json!([ip]);
         }
         if route.kind == Kind::Pod {
             for container in object["spec"]["containers"]

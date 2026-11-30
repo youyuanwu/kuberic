@@ -984,7 +984,11 @@ async fn deletion_after_allocation_finishes_provisioning_before_normal_teardown(
     }
     drive_unrouted(&fixture).await;
     let status = fixture.set().await.status.unwrap();
-    assert_eq!(status.allocation.as_ref(), Some(&allocation));
+    assert!(status
+        .allocation
+        .as_ref()
+        .unwrap()
+        .matches_reservation(&allocation));
     let cohort = status.cohort().unwrap();
     assert_eq!(status.phase, ControllerPhase::Stopping);
     assert!(status.bootstrap_wait.is_some());

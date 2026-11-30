@@ -62,9 +62,22 @@ async fn runtime_retains_independent_uid_owners_and_reserved_native_listeners() 
     assert_ne!(first.fm, second.fm);
     assert_ne!(first.deployment, second.deployment);
     for allocation in [&first, &second] {
-        assert!(tokio::net::TcpListener::bind(&allocation.fm.address)
-            .await
-            .is_err());
+        let endpoint = Api::<k8s_openapi::api::discovery::v1::EndpointSlice>::namespaced(
+            fixture.client.clone(),
+            NAMESPACE,
+        )
+        .get(&kuberic_operator::discovery::name(
+            &allocation.resource_name,
+        ))
+        .await
+        .unwrap();
+        let listener = format!(
+            "{}:{}",
+            endpoint.endpoints[0].addresses[0],
+            endpoint.ports.as_ref().unwrap()[0].port.unwrap()
+        );
+        assert_ne!(allocation.fm.address.as_deref(), Some(listener.as_str()));
+        assert!(tokio::net::TcpListener::bind(listener).await.is_err());
         operator
             .reconcile(&sets.get(&allocation.resource_name).await.unwrap())
             .await

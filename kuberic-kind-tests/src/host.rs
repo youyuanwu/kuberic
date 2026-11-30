@@ -28,6 +28,12 @@ fn root() -> &'static Path {
         .expect("workspace root")
 }
 
+fn target() -> PathBuf {
+    std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root().join("target"))
+}
+
 fn checked(command: &mut Command) -> Result<Output> {
     let output = command
         .output()
@@ -984,13 +990,17 @@ fn scenario_resources(
             {"apiGroups": ["operator.kuberic.io"], "resources": ["kubericsets", "kubericsets/status", "kubericsets/finalizers"],
              "verbs": ["get", "list", "create", "update", "patch", "delete"]},
             {"apiGroups": [""], "resources": ["pods", "pods/finalizers", "configmaps", "services"],
-             "verbs": ["get", "list", "create", "update", "patch", "delete"]}
+             "verbs": ["get", "list", "create", "update", "patch", "delete"]},
+            {"apiGroups": ["discovery.k8s.io"], "resources": ["endpointslices"],
+             "verbs": ["get", "list", "create", "update", "delete"]}
         ])
     } else {
         json!([
             {"apiGroups": ["operator.kuberic.io"], "resources": ["kubericsets"],
              "verbs": ["get", "list", "create", "delete"]},
             {"apiGroups": [""], "resources": ["pods", "configmaps", "services"],
+             "verbs": ["get", "list"]},
+            {"apiGroups": ["discovery.k8s.io"], "resources": ["endpointslices"],
              "verbs": ["get", "list"]}
         ])
     };
@@ -1105,7 +1115,7 @@ pub fn prepare_image(cluster: &Cluster) -> Result<String> {
     )?);
     let context = tempfile::Builder::new()
         .prefix("kind-image-")
-        .tempdir_in(root().join("target"))?;
+        .tempdir_in(target())?;
     for (binary, target) in [
         ("kuberic-kind", "kuberic-kind"),
         ("kuberic-operator", "kuberic-operator"),
@@ -1195,7 +1205,7 @@ fn build(manifest: &str, targets: &[(&str, &str)]) -> Result<BTreeMap<String, Pa
             "--message-format=json-render-diagnostics",
             "--target-dir",
         ])
-        .arg(root().join("target/kind-fixtures"))
+        .arg(target().join("kind-fixtures"))
         .env("CARGO_PROFILE_DEV_DEBUG", "0")
         .env("CARGO_INCREMENTAL", "0")
         .stderr(Stdio::inherit());

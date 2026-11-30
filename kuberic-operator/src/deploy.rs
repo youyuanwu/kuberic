@@ -15,7 +15,9 @@ pub fn installation(namespace: &str, image: &str) -> Result<Value> {
             {"apiGroups": ["operator.kuberic.io"], "resources": ["kubericsets", "kubericsets/status", "kubericsets/finalizers"],
              "verbs": ["get", "list", "watch", "update", "patch"]},
             {"apiGroups": [""], "resources": ["pods", "pods/finalizers", "configmaps", "services"],
-             "verbs": ["get", "list", "watch", "create", "update", "patch", "delete"]}
+             "verbs": ["get", "list", "watch", "create", "update", "patch", "delete"]},
+            {"apiGroups": ["discovery.k8s.io"], "resources": ["endpointslices"],
+             "verbs": ["get", "list", "watch", "create", "update", "delete"]}
          ]},
         {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBinding",
          "metadata": {"name": "kuberic-operator", "namespace": namespace},

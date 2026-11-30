@@ -7,8 +7,9 @@ use std::{
 
 use anyhow::{ensure, Context, Result};
 use k8s_openapi::api::core::v1::{ConfigMap, Pod, Service};
+use k8s_openapi::api::discovery::v1::EndpointSlice;
 use kube::{
-    api::{DeleteParams, ObjectMeta, PostParams, Preconditions},
+    api::{DeleteParams, ListParams, ObjectMeta, PostParams, Preconditions},
     Api, Client, ResourceExt,
 };
 
@@ -58,6 +59,7 @@ pub struct Reconciler {
     pods: Api<Pod>,
     maps: Api<ConfigMap>,
     services: Api<Service>,
+    endpoints: Api<EndpointSlice>,
     fm: Arc<dyn FmApi>,
     processes: Arc<dyn ProcessApi>,
     clock: Arc<dyn Fn() -> Result<u64> + Send + Sync>,
@@ -78,7 +80,8 @@ impl Reconciler {
             sets: Api::namespaced(client.clone(), &settings.namespace),
             pods: Api::namespaced(client.clone(), &settings.namespace),
             maps: Api::namespaced(client.clone(), &settings.namespace),
-            services: Api::namespaced(client, &settings.namespace),
+            services: Api::namespaced(client.clone(), &settings.namespace),
+            endpoints: Api::namespaced(client, &settings.namespace),
             settings,
             fm,
             processes,
@@ -102,6 +105,26 @@ impl Reconciler {
 
     async fn observe_set(&self, set: KubericSet) -> Result<Observation> {
         let name = set.name_any();
+        let discovery_name = crate::discovery::name(&name);
+        let mut slices = self
+            .endpoints
+            .list(
+                &ListParams::default()
+                    .labels(&format!("kubernetes.io/service-name={discovery_name}")),
+            )
+            .await?
+            .items;
+        let fm_foreign_endpoints = slices
+            .iter()
+            .any(|slice| slice.name_any() != discovery_name);
+        let fm_endpoints = if let Some(index) = slices
+            .iter()
+            .position(|slice| slice.name_any() == discovery_name)
+        {
+            Some(slices.swap_remove(index))
+        } else {
+            self.endpoints.get_opt(&discovery_name).await?
+        };
         let mut pods = Vec::new();
         let mut config_maps = Vec::new();
         for index in 1..=3 {
@@ -123,6 +146,14 @@ impl Reconciler {
                 .services
                 .get_opt(&resources::write_service_name(&name))
                 .await?,
+            fm_service: self
+                .services
+                .get_opt(&crate::discovery::name(&name))
+                .await?
+                .map(Box::new),
+            fm_endpoints: fm_endpoints.map(Box::new),
+            fm_foreign_endpoints,
+            fm_listener: self.fm.listener_address().await?,
             fm: self.fm.observe().await?,
             processes,
             fm_allocation: self.fm.allocation().await?,
@@ -168,7 +199,25 @@ impl Reconciler {
                     == observation
                         .service
                         .as_ref()
-                        .map(|object| (object.uid(), object.resource_version())),
+                        .map(|object| (object.uid(), object.resource_version()))
+                && current
+                    .fm_service
+                    .as_ref()
+                    .map(|object| (object.uid(), object.resource_version()))
+                    == observation
+                        .fm_service
+                        .as_ref()
+                        .map(|object| (object.uid(), object.resource_version()))
+                && current
+                    .fm_endpoints
+                    .as_ref()
+                    .map(|object| (object.uid(), object.resource_version()))
+                    == observation
+                        .fm_endpoints
+                        .as_ref()
+                        .map(|object| (object.uid(), object.resource_version()))
+                && current.fm_listener == observation.fm_listener
+                && current.fm_foreign_endpoints == observation.fm_foreign_endpoints,
             StaleObservation::Resources
         );
         Ok(current)
@@ -338,6 +387,28 @@ impl Reconciler {
                     )
                     .await?;
             }
+            Plan::CreateFmService => {
+                self.services
+                    .create(
+                        &PostParams::default(),
+                        &crate::discovery::service(set, allocation.context("missing allocation")?)?,
+                    )
+                    .await?;
+            }
+            Plan::CreateFmEndpointSlice => {
+                self.endpoints
+                    .create(
+                        &PostParams::default(),
+                        &crate::discovery::endpoint_slice(
+                            set,
+                            allocation.context("missing allocation")?,
+                            current
+                                .fm_listener
+                                .context("original FM listener is unavailable")?,
+                        )?,
+                    )
+                    .await?;
+            }
             Plan::CreatePod(index) => {
                 self.pods
                     .create(
@@ -421,7 +492,8 @@ impl Reconciler {
                     .await?;
             }
             Plan::Status(status) => {
-                if status.native_authority != accepted.native_authority
+                if status.allocation != accepted.allocation
+                    || status.native_authority != accepted.native_authority
                     || status.primary_node_id != accepted.primary_node_id
                     || status.configuration_epoch != accepted.configuration_epoch
                     || status
@@ -592,6 +664,30 @@ impl Reconciler {
                     )
                     .await?;
             }
+            Plan::DeleteFmService => {
+                let service = current
+                    .fm_service
+                    .as_ref()
+                    .context("missing bound FM Service")?;
+                self.services
+                    .delete(
+                        &service.name_any(),
+                        &delete_params(&service.metadata, false)?,
+                    )
+                    .await?;
+            }
+            Plan::DeleteFmEndpointSlice => {
+                let endpoints = current
+                    .fm_endpoints
+                    .as_ref()
+                    .context("missing FM EndpointSlice")?;
+                self.endpoints
+                    .delete(
+                        &endpoints.name_any(),
+                        &delete_params(&endpoints.metadata, false)?,
+                    )
+                    .await?;
+            }
             Plan::Wait | Plan::Blocked(_) => unreachable!("handled before effects"),
         }
         Ok(ReconcileOutcome {
@@ -608,7 +704,10 @@ impl Reconciler {
         if let Some(report) = &current.fm {
             if report.cohort.allocation.resource_uid
                 == current.set.uid().context("KubericSet has no UID")?
-                && current.fm_allocation.as_ref() == Some(&report.cohort.allocation)
+                && current
+                    .fm_allocation
+                    .as_ref()
+                    .is_some_and(|reserved| report.cohort.allocation.matches_reservation(reserved))
                 && !report.joined
             {
                 if let Err(error) = self.fm.invalidate(&report.cohort, &reason).await {

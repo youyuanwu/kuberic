@@ -71,7 +71,13 @@ impl ProcessApi for PodProcesses {
     }
 
     async fn observe(&self, cohort: &FrozenCohort) -> Result<Option<ProcessObservation>> {
-        if self.admission.allocation().await.as_ref() != Some(&cohort.allocation) {
+        if !self
+            .admission
+            .allocation()
+            .await
+            .as_ref()
+            .is_some_and(|reserved| cohort.allocation.matches_reservation(reserved))
+        {
             return Ok(None);
         }
         let mut original = self.cohort.lock().await;
@@ -255,7 +261,8 @@ mod tests {
                 fm: crate::FmAuthority {
                     id: "fm".into(),
                     instance: 1,
-                    address: "10.0.0.1:19000".into(),
+                    address: Some("10.0.0.1:19000".into()),
+                    service_uid: Some("fm-service".into()),
                     generation: 1,
                 },
                 spec: set.spec,

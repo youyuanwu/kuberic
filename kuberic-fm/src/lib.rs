@@ -2,6 +2,7 @@
 
 mod authority;
 mod config;
+mod listener;
 mod native;
 mod runtime;
 mod state;
@@ -12,6 +13,7 @@ pub use authority::{
 };
 pub use config::{Config, ServiceConfig};
 pub use fube_node_runner::{Fm, Identity, Placement};
+pub use listener::ListenerBinding;
 pub use native::{NativeProposal, NativeWork};
 pub use runtime::{run, run_controlled, run_guarded, NativeControl, SwitchoverRequest};
 pub use state::{

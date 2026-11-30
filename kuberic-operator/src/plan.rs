@@ -2,6 +2,7 @@ use std::{collections::BTreeMap, path::Path};
 
 use anyhow::{ensure, Context, Result};
 use k8s_openapi::api::core::v1::{ConfigMap, Pod, PodSpec, Service};
+use k8s_openapi::api::discovery::v1::EndpointSlice;
 use kube::{api::ObjectMeta, ResourceExt};
 use kuberic_fm::Phase;
 
@@ -18,6 +19,10 @@ pub struct Observation {
     pub pods: Vec<Option<Pod>>,
     pub config_maps: Vec<Option<ConfigMap>>,
     pub service: Option<Service>,
+    pub fm_service: Option<Box<Service>>,
+    pub fm_endpoints: Option<Box<EndpointSlice>>,
+    pub fm_foreign_endpoints: bool,
+    pub fm_listener: Option<std::net::SocketAddrV4>,
     pub fm: Option<FmObservation>,
     pub processes: Option<ProcessObservation>,
     pub fm_allocation: Option<Allocation>,
@@ -33,6 +38,8 @@ pub enum Plan {
     Allocate,
     CreateConfigMap(usize),
     CreateService,
+    CreateFmService,
+    CreateFmEndpointSlice,
     CreatePod(usize),
     LabelPod(usize),
     Freeze(Vec<Binding>),
@@ -60,6 +67,8 @@ pub enum Plan {
     DeletePod(usize),
     DeleteConfigMap(usize),
     DeleteService,
+    DeleteFmService,
+    DeleteFmEndpointSlice,
     Wait,
     Blocked(String),
 }
@@ -80,8 +89,15 @@ fn allocation_template(set: &KubericSet, settings: &Settings) -> Result<Allocati
         "KubericSet name must have at most 40 characters"
     );
     ensure!(component(&name), "invalid KubericSet name");
-    let fm = settings.fm.native()?;
-    let mut node_id = u128::from_le_bytes(fm.identity.native().map_err(anyhow::Error::msg)?.id);
+    ensure!(
+        settings.fm.discovery()?.is_none(),
+        "bootstrap seeds cannot prebind an FM discovery Service"
+    );
+    let fm = kuberic_fm::Identity {
+        id: settings.fm.id.clone(),
+        instance: settings.fm.instance,
+    };
+    let mut node_id = u128::from_le_bytes(fm.native().map_err(anyhow::Error::msg)?.id);
     let allocation = Allocation {
         resource_uid: set.uid().context("KubericSet has no UID")?,
         resource_name: name.clone(),
@@ -152,7 +168,7 @@ pub(crate) fn validate_allocation(
                         .generation
                         .context("KubericSet has no generation")?)
                 && allocation.spec == set.spec
-                && allocation.fm == settings.fm,
+                && allocation.fm.same_seed(&settings.fm),
             "resource spec/generation or native FM authority changed; replacement and rolling upgrade are unsupported"
         );
     }
@@ -190,8 +206,15 @@ pub(crate) fn validate_allocation(
             "allocation changed original node slots"
         );
     }
+    allocation.fm.discovery()?;
+    let mut validation = allocation.clone();
+    if validation.fm.address.is_none() {
+        // The preflight cohort already uses synthetic Pod bindings; no endpoint is persisted.
+        validation.fm.address = Some("127.0.0.1:19000".into());
+        validation.fm.service_uid = Some("validation".into());
+    }
     let cohort = FrozenCohort {
-        allocation: allocation.clone(),
+        allocation: validation,
         bindings: (0..3)
             .map(|index| Binding {
                 pod_uid: format!("validation-{index}"),
@@ -210,11 +233,17 @@ pub(crate) fn validate_allocation(
 
 pub(crate) fn admitted(observation: &Observation, allocation: &Allocation) -> Result<()> {
     ensure!(
-        observation.fm_allocation.as_ref() == Some(allocation),
+        observation
+            .fm_allocation
+            .as_ref()
+            .is_some_and(|reserved| allocation.matches_reservation(reserved)),
         "native FM backend has no original allocation admission; status cannot restore it"
     );
     ensure!(
-        observation.process_allocation.as_ref() == Some(allocation),
+        observation
+            .process_allocation
+            .as_ref()
+            .is_some_and(|reserved| allocation.matches_reservation(reserved)),
         "process backend has no original allocation admission; cleanup ownership is unknown"
     );
     Ok(())
@@ -376,6 +405,9 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
             observation.pods.iter().all(Option::is_none)
                 && observation.config_maps.iter().all(Option::is_none)
                 && observation.service.is_none()
+                && observation.fm_service.is_none()
+                && observation.fm_endpoints.is_none()
+                && !observation.fm_foreign_endpoints
                 && observation.fm.is_none(),
             "existing resources or FM session have no accepted allocation; adoption is unsupported"
         );
@@ -515,6 +547,9 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
                 "node configuration was published before exact Pod binding"
             );
         }
+    }
+    if let Some(plan) = crate::discovery::plan(observation)? {
+        return Ok(plan);
     }
     if let Some(index) = observation.config_maps.iter().position(Option::is_none) {
         return Ok(Plan::CreateConfigMap(index));
