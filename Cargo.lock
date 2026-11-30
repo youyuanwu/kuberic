@@ -1244,6 +1244,7 @@ dependencies = [
  "futures-util",
  "k8s-openapi",
  "kube",
+ "kube-runtime",
  "kuberic-fm",
  "rustls",
  "schemars",

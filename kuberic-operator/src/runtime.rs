@@ -13,12 +13,12 @@ use std::{
 use anyhow::{ensure, Context, Result};
 use futures_util::StreamExt;
 use k8s_openapi::api::core::v1::{ConfigMap, Pod, Service};
-use kube::{
-    api::ListParams,
-    runtime::{controller::Action, watcher, Controller},
-    Api, Client, ResourceExt,
+use kube::{api::ListParams, Api, Client, ResourceExt};
+use kube_runtime::{controller::Action, reflector::ObjectRef, watcher, Controller};
+use tokio::{
+    net::TcpListener,
+    sync::{mpsc, Mutex},
 };
-use tokio::{net::TcpListener, sync::Mutex};
 
 use crate::{
     processes::PodProcesses, resources, FmApi, FmAuthority, KubericSet, Plan, ProcessApi,
@@ -47,6 +47,9 @@ pub struct Operator {
     client: Client,
     config: Config,
     owners: Mutex<BTreeMap<String, Arc<Owner>>>,
+    holder_id: uuid::Uuid,
+    native_events: mpsc::UnboundedSender<ObjectRef<KubericSet>>,
+    native_receiver: Mutex<Option<mpsc::UnboundedReceiver<ObjectRef<KubericSet>>>>,
 }
 
 impl Operator {
@@ -70,10 +73,14 @@ impl Operator {
                 && (Duration::from_millis(20)..=Duration::from_secs(30)).contains(&config.requeue),
             "invalid operator address, ports, deadline or requeue interval"
         );
+        let (native_events, native_receiver) = mpsc::unbounded_channel();
         Ok(Self {
             client,
             config,
             owners: Mutex::new(BTreeMap::new()),
+            holder_id: uuid::Uuid::new_v4(),
+            native_events,
+            native_receiver: Mutex::new(Some(native_receiver)),
         })
     }
 
@@ -95,7 +102,17 @@ impl Operator {
         // would permit another allocation to acquire the accepted address.
         let listener = TcpListener::bind(SocketAddrV4::new(self.config.advertise_ip, 0)).await?;
         let address = listener.local_addr()?.to_string();
-        let fm = Arc::new(ProcessFm::with_listener(listener));
+        let events = self.native_events.clone();
+        let object = ObjectRef::<KubericSet>::new(&set.name_any()).within(&self.config.namespace);
+        let fm = Arc::new(ProcessFm::with_listener_owner(
+            listener,
+            self.holder_id,
+            move || {
+                events
+                    .send(object.clone())
+                    .context("operator native event queue closed")
+            },
+        ));
         let processes = Arc::new(PodProcesses::new(
             self.client.clone(),
             &self.config.namespace,
@@ -293,7 +310,17 @@ impl Operator {
                 "restart_recovery": false
             })
         );
+        let receiver = self
+            .native_receiver
+            .lock()
+            .await
+            .take()
+            .context("operator native event stream already started")?;
+        let native_events = futures_util::stream::unfold(receiver, |mut receiver| async {
+            receiver.recv().await.map(|event| (event, receiver))
+        });
         Controller::new(sets, watcher::Config::default())
+            .reconcile_on(native_events)
             .owns(Api::<Pod>::namespaced(self.client.clone(), &self.config.namespace), watcher::Config::default())
             .owns(Api::<ConfigMap>::namespaced(self.client.clone(), &self.config.namespace), watcher::Config::default())
             .owns(Api::<Service>::namespaced(self.client.clone(), &self.config.namespace), watcher::Config::default())

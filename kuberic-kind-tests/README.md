@@ -61,7 +61,7 @@ listeners. The host independently matches its final native-join/cleanup events
 to the exact cohort observed by the driver.
 
 The deterministic staggered-shutdown journey instead runs the library
-`Reconciler` and original in-memory `ProcessFm` inside its Job, so it can pause
+`Reconciler` and original reconciler-controlled `ProcessFm` inside its Job, so it can pause
 effects at a precise teardown boundary without production scheduling hooks.
 Workload Pods run
 the actual fube runner and `hosting-local-app` stateful/data-replicator package.
@@ -144,7 +144,8 @@ forwards kubelet SIGTERM, checks successful exit, reaping, no surviving original
 application PID, final runner cleanup and resource joins, and rejects forced
 cleanup. It writes that exact deployment/node/Pod-UID report to the container
 termination message. The operator's `operator.kuberic.io/cleanup-report` Pod finalizer retains the message until the
-backend validates and caches it; only then is that finalizer released.
+backend validates and caches it and the reconciler commits its compact receipt;
+only a subsequent UID/resourceVersion-fenced effect releases that finalizer.
 Missing reports, replacement UIDs, killed containers or incomplete cleanup
 fail explicitly. Pod absence and native deletion replies never fabricate receipts.
 Each wrapper forwards kubelet SIGTERM immediately to its own original runner;
@@ -155,7 +156,9 @@ The lifecycle owner separately requires native deletion and FM joining; the
 driver and host independently check that owned resources disappeared.
 
 This is qualification of the experimental operator, not production readiness.
-Original backend authority lasts only for the lifecycle owner's process. It
+Versioned C/T/repair authority and compact receipts are persisted, but original
+native descriptions, full evidence and execution ownership still require the
+lifecycle owner's process. The retained authority
 does not add Node/Pod-loss failover, persistence, reconnect, restart adoption or upgrades.
 Control traffic remains unauthenticated and unencrypted; use only the isolated,
 trusted test cluster.

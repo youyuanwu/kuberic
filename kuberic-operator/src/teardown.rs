@@ -309,6 +309,9 @@ pub(crate) fn evaluate(observation: &Observation, settings: &Settings) -> Result
     )?;
     admitted(observation, &cohort.allocation)?;
     let report = native(observation, &cohort)?;
+    if let Some(plan) = crate::plan::native_work_plan(observation)? {
+        return Ok(plan);
+    }
     let nodes = process_nodes(observation, &cohort)?;
     let Some(teardown) = &status.teardown else {
         ensure!(finalizer, "owned teardown finalizer disappeared");

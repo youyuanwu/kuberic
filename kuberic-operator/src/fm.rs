@@ -16,6 +16,7 @@ pub struct FmObservation {
     pub cohort: FrozenCohort,
     pub status: Status,
     pub joined: bool,
+    pub native_work: Option<kuberic_fm::NativeProposal>,
 }
 
 impl FmObservation {
@@ -24,6 +25,33 @@ impl FmObservation {
             self.status.deployment == self.cohort.allocation.deployment,
             "native status changed the original deployment"
         );
+        if let Some(completed) = &self.status.completed_configuration {
+            let mut identities = std::collections::BTreeSet::new();
+            ensure!(
+                self.status.configuration_epoch == Some(completed.configuration_epoch)
+                    && self.status.primary_node_id == completed.primary_node_id
+                    && completed.configuration_epoch > 0
+                    && (2..=3).contains(&completed.members.len())
+                    && (self.status.phase != Phase::Serving || completed.members.len() == 3)
+                    && completed.members.contains_key(&completed.primary_node_id)
+                    && completed.members.iter().all(|(node, replica)| {
+                        self.cohort.allocation.nodes.iter().any(|original| &original.node_id == node)
+                            && replica.replica_id >= 0
+                            && replica.replica_instance > 0
+                            && identities.insert(replica.replica_id)
+                    }),
+                "native completed membership contradicts its epoch, Primary or original replica identities"
+            );
+        } else {
+            ensure!(
+                self.status.configuration_epoch.is_none()
+                    && !matches!(
+                        self.status.phase,
+                        Phase::Serving | Phase::Restoring | Phase::Switching
+                    ),
+                "native publication has no exact completed membership"
+            );
+        }
         self.cohort
             .allocation
             .nodes
@@ -35,6 +63,7 @@ impl FmObservation {
 
 #[async_trait]
 pub trait FmApi: Send + Sync {
+    fn holder_id(&self) -> String;
     /// Reserve only before first allocation persistence and resource creation.
     async fn reserve(&self, allocation: &Allocation) -> Result<()>;
     async fn allocation(&self) -> Result<Option<Allocation>>;
@@ -50,6 +79,7 @@ pub trait FmApi: Send + Sync {
     async fn shutdown(&self, cohort: &FrozenCohort) -> Result<()>;
     async fn join(&self, cohort: &FrozenCohort) -> Result<()>;
     async fn invalidate(&self, cohort: &FrozenCohort, reason: &str) -> Result<()>;
+    async fn accept_native(&self, proposal: &kuberic_fm::NativeProposal) -> Result<()>;
 }
 
 struct Session {
@@ -61,6 +91,9 @@ struct Session {
     switchover: mpsc::Sender<kuberic_fm::SwitchoverRequest>,
     prepared_switchovers: Vec<kuberic_fm::SwitchoverProposal>,
     failure: Option<String>,
+    native_work: mpsc::Receiver<kuberic_fm::NativeWork>,
+    pending_native: Option<kuberic_fm::NativeWork>,
+    pending_switchover_result: Option<oneshot::Receiver<Result<()>>>,
 }
 
 /// One original FM session. The caller must shut down its nodes and explicitly
@@ -70,6 +103,8 @@ pub struct ProcessFm {
     admission: BackendAdmission,
     session: Mutex<Option<Session>>,
     listener: Mutex<Option<TcpListener>>,
+    holder_id: uuid::Uuid,
+    notify: std::sync::Arc<dyn Fn() -> Result<()> + Send + Sync>,
 }
 
 impl Default for ProcessFm {
@@ -84,6 +119,8 @@ impl ProcessFm {
             admission: BackendAdmission::default(),
             session: Mutex::new(None),
             listener: Mutex::new(None),
+            holder_id: uuid::Uuid::new_v4(),
+            notify: std::sync::Arc::new(|| Ok(())),
         }
     }
 
@@ -91,6 +128,18 @@ impl ProcessFm {
         Self {
             listener: Mutex::new(Some(listener)),
             ..Self::new()
+        }
+    }
+
+    pub fn with_listener_owner(
+        listener: TcpListener,
+        holder_id: uuid::Uuid,
+        notify: impl Fn() -> Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            holder_id,
+            notify: std::sync::Arc::new(notify),
+            ..Self::with_listener(listener)
         }
     }
 
@@ -144,6 +193,10 @@ impl ProcessFm {
 
 #[async_trait]
 impl FmApi for ProcessFm {
+    fn holder_id(&self) -> String {
+        self.holder_id.to_string()
+    }
+
     async fn reserve(&self, allocation: &Allocation) -> Result<()> {
         self.admission.reserve(allocation).await
     }
@@ -157,6 +210,38 @@ impl FmApi for ProcessFm {
         let Some(session) = session.as_mut() else {
             return Ok(None);
         };
+        if session.pending_native.is_none() {
+            match session.native_work.try_recv() {
+                Ok(work) => session.pending_native = Some(work),
+                Err(mpsc::error::TryRecvError::Empty) => {}
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    if !matches!(
+                        session.status.borrow().phase,
+                        Phase::Stopped | Phase::ControlUnknown
+                    ) {
+                        session.failure = Some(
+                            "native authority event owner closed before certified shutdown".into(),
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(result) = &mut session.pending_switchover_result {
+            match result.try_recv() {
+                Ok(result) => {
+                    session.pending_switchover_result = None;
+                    if let Err(error) = result {
+                        session.failure =
+                            Some(format!("native handoff acceptance failed: {error:#}"));
+                    }
+                }
+                Err(oneshot::error::TryRecvError::Empty) => {}
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    session.pending_switchover_result = None;
+                    session.failure = Some("native handoff acceptance owner closed".into());
+                }
+            }
+        }
         if session.task.as_ref().is_some_and(JoinHandle::is_finished) {
             let task = session.task.take().context("missing finished FM task")?;
             match task.await {
@@ -168,7 +253,11 @@ impl FmApi for ProcessFm {
                 Err(error) => session.failure = Some(format!("FM task failed: {error}")),
             }
         }
-        let mut status = session.status.borrow().clone();
+        let mut status = session
+            .pending_native
+            .as_ref()
+            .map(|work| work.proposal.status().clone())
+            .unwrap_or_else(|| session.status.borrow().clone());
         if let Some(error) = &session.failure {
             status.phase = Phase::ControlUnknown;
             status.service_endpoint = None;
@@ -179,7 +268,38 @@ impl FmApi for ProcessFm {
             cohort: session.cohort.clone(),
             status,
             joined: session.task.is_none(),
+            native_work: session
+                .pending_native
+                .as_ref()
+                .map(|work| work.proposal.clone()),
         }))
+    }
+
+    async fn accept_native(&self, proposal: &kuberic_fm::NativeProposal) -> Result<()> {
+        let mut session = self.session.lock().await;
+        let session = session
+            .as_mut()
+            .context("original native session is unavailable")?;
+        ensure!(
+            session.failure.is_none(),
+            "native work owner is already invalidated"
+        );
+        ensure!(
+            session
+                .pending_native
+                .as_ref()
+                .is_some_and(|work| &work.proposal == proposal),
+            crate::StaleObservation::Premise
+        );
+        let work = session
+            .pending_native
+            .take()
+            .context("missing retained native work")?;
+        if let Err(error) = work.accept().await {
+            session.failure = Some(format!("native acceptance failed: {error:#}"));
+            return Err(error);
+        }
+        Ok(())
     }
 
     async fn shutdown(&self, cohort: &FrozenCohort) -> Result<()> {
@@ -205,6 +325,10 @@ impl FmApi for ProcessFm {
             "switchover requires the live original FM owner"
         );
         let (proposed, result) = oneshot::channel();
+        ensure!(
+            session.pending_native.is_none(),
+            crate::StaleObservation::Premise
+        );
         session
             .switchover
             .send(kuberic_fm::SwitchoverRequest::Propose {
@@ -214,9 +338,15 @@ impl FmApi for ProcessFm {
             })
             .await
             .context("native switchover proposal receiver closed")?;
-        let proposal = result
-            .await
-            .context("native switchover proposal owner closed")??;
+        tokio::pin!(result);
+        let proposal = tokio::select! {
+            biased;
+            result = &mut result => result.context("native switchover proposal owner closed")??,
+            work = session.native_work.recv() => {
+                session.pending_native = Some(work.context("native authority event owner closed")?);
+                return Err(crate::StaleObservation::Premise.into());
+            }
+        };
         if let Some(previous) = session.prepared_switchovers.iter().find(|previous| {
             previous.intent().target_node_id == target_node_id
                 && previous.intent().previous_configuration_epoch == previous_configuration_epoch
@@ -236,39 +366,52 @@ impl FmApi for ProcessFm {
     }
 
     async fn accept_switchover(&self, committed: &CommittedSwitchover) -> Result<()> {
-        let (requests, proposal) = {
-            let session = self.session.lock().await;
-            let session = session.as_ref().context("FM has not started")?;
-            ensure!(
-                &session.cohort == committed.cohort()
-                    && session.failure.is_none()
-                    && session.shutdown.is_some()
-                    && session
-                        .task
-                        .as_ref()
-                        .is_some_and(|task| !task.is_finished()),
-                "handoff execution requires the live original FM owner"
-            );
-            let proposal = session
-                .prepared_switchovers
-                .iter()
-                .find(|proposal| SwitchoverStatus::from(proposal.intent()) == *committed.intent())
-                .context(
-                    "exact native handoff proposal is unavailable; reconstruction is unsupported",
-                )?;
-            (session.switchover.clone(), proposal.clone())
+        let mut session = self.session.lock().await;
+        let session = session.as_mut().context("FM has not started")?;
+        ensure!(
+            &session.cohort == committed.cohort()
+                && session.failure.is_none()
+                && session.shutdown.is_some()
+                && session
+                    .task
+                    .as_ref()
+                    .is_some_and(|task| !task.is_finished()),
+            "handoff execution requires the live original FM owner"
+        );
+        let proposal = session
+            .prepared_switchovers
+            .iter()
+            .find(|proposal| SwitchoverStatus::from(proposal.intent()) == *committed.intent())
+            .context(
+                "exact native handoff proposal is unavailable; reconstruction is unsupported",
+            )?;
+        ensure!(
+            session.pending_native.is_none(),
+            crate::StaleObservation::Premise
+        );
+        let mut result = if let Some(result) = session.pending_switchover_result.take() {
+            result
+        } else {
+            let (accepted, result) = oneshot::channel();
+            session
+                .switchover
+                .send(kuberic_fm::SwitchoverRequest::Accept {
+                    proposal: Box::new(proposal.clone()),
+                    accepted,
+                })
+                .await
+                .context("native switchover acceptance receiver closed")?;
+            result
         };
-        let (accepted, result) = oneshot::channel();
-        requests
-            .send(kuberic_fm::SwitchoverRequest::Accept {
-                proposal: Box::new(proposal),
-                accepted,
-            })
-            .await
-            .context("native switchover acceptance receiver closed")?;
-        result
-            .await
-            .context("native switchover acceptance owner closed")?
+        tokio::select! {
+            biased;
+            accepted = &mut result => accepted.context("native switchover acceptance owner closed")?,
+            work = session.native_work.recv() => {
+                session.pending_native = Some(work.context("native authority event owner closed")?);
+                session.pending_switchover_result = Some(result);
+                Err(crate::StaleObservation::Premise.into())
+            }
+        }
     }
 
     async fn join(&self, cohort: &FrozenCohort) -> Result<()> {
@@ -325,7 +468,9 @@ impl FmApi for ProcessFm {
         let (shutdown, stopped) = oneshot::channel();
         let (invalidation, invalidated) = oneshot::channel();
         let (switchover, requests) = mpsc::channel(1);
-        let task = tokio::spawn(kuberic_fm::run_guarded(
+        let (work, native_work) = mpsc::channel(1);
+        let notify = self.notify.clone();
+        let task = tokio::spawn(kuberic_fm::run_controlled(
             config,
             listener,
             async {
@@ -339,9 +484,13 @@ impl FmApi for ProcessFm {
                 }
             },
             requests,
+            kuberic_fm::NativeControl {
+                work,
+                notify: notify.clone(),
+            },
             move |value| {
                 status.send_replace(value.clone());
-                Ok(())
+                (notify)()
             },
         ));
         *session = Some(Session {
@@ -353,6 +502,9 @@ impl FmApi for ProcessFm {
             switchover,
             prepared_switchovers: Vec::new(),
             failure: None,
+            native_work,
+            pending_native: None,
+            pending_switchover_result: None,
         });
         Ok(())
     }

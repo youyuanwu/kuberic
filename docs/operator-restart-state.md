@@ -1,9 +1,13 @@
 # Minimal persisted FM state contract
 
-**Status: proposed, not implemented.** This specifies the storage contract for
-the [operator restart design](operator-restart-design.md). It does not update
-the CRD or enable restart recovery. Native observation/replay dependencies
-below are requirements, not capabilities claimed for the current fube pin.
+**Status: fresh-lifetime authority implemented; recovery remains proposed.**
+The CRD now carries versioned C/T/repair and owner authority, initialized by
+allocation CAS and checked before reconciler-controlled native acceptance.
+This specifies the storage contract for the
+[operator restart design](operator-restart-design.md); it does not enable
+restart recovery. Stable discovery, owner handover and native observation/replay
+dependencies below remain requirements, not capabilities claimed for the
+current fube pin.
 
 The contract covers the existing fixed 3/2 volatile, original-Node profile.
 New lifetimes use this schema from bootstrap. Existing deployments are not
@@ -42,9 +46,10 @@ keep FM decisions pure, parent CAS in the reconciler and observation read-only.
 
 ## 2. Concrete status layout
 
-The names and types below define the proposed version-1 contract, not executable
-Rust definitions. Optional means absent, not a permissive default for malformed
-or partially written authority. Closed records reject unknown fields.
+The names and types below describe the version-1 authority now represented by
+the CRD, plus explicitly marked future discovery/recovery requirements.
+Optional means absent, not a permissive default for malformed or partially
+written authority. Closed records reject unknown fields.
 
 ### 2.1 Reuse existing fields
 
@@ -61,11 +66,10 @@ or partially written authority. Closed records reject unknown fields.
 | `status.teardown` | Retain accepted deletion scope/client Service UID and compact receipts; existing timing is diagnostic, not completion authority |
 | `status.phase`, `reason`, `serviceEndpoint` | Derived presentation, not substitutes for C or native completion |
 
-The epoch/Primary fields currently project in-memory FM status. For
-recovery-enabled version 1 they become part of C and must be committed with
-its membership. In particular, do not clear `primaryNodeId` merely because
-routing is disabled. This is a deliberate schema/semantics change for new
-lifetimes, not current implemented behavior.
+The epoch/Primary fields are now canonical C for fresh version-1 lifetimes
+and are committed with exact completed membership before dependent effects.
+`primaryNodeId` is retained when routing is disabled, during failure and through
+teardown. This intentional new-lifetime semantics does not enable recovery.
 
 Add `status.allocation.fm.serviceUid` when binding the stable FM-discovery
 Service. Existing `allocation.fm.address` becomes that Service's lifetime
@@ -130,11 +134,18 @@ The section is stored at `status.nativeAuthority`. An authority-bearing
 partial record is invalid; initial allocation/binding may be incomplete only
 as explicitly permitted by section 2.1 and the initial resource-binding gate.
 
-Create the complete initial authority section in the first accepted-allocation
+The fresh operator creates the complete initial authority section in the first accepted-allocation
 CAS: C absent, `members` empty, bootstrap intent present and the initial owner
 bound. Complete exact resource binding before opening the native effect gate.
 An older allocation without this version marker is not a recoverable new
 lifetime.
+
+The native adapter retains exact proposals and original correlated channels;
+the reconciler commits changed authority or essential deletion receipts before
+granting their commands/ACKs. Owner changes fence the old admitted backend's
+effects, including `Blocked`; they do not perform native takeover. Local
+reservation/session caches and full evidence remain necessary for the original
+lifetime, not sufficient for reconstructing it in a replacement process.
 
 Derive provisioning, native-control and cleanup-only execution modes using the
 [recovery ordering](operator-restart-design.md#6-recovery-is-normal-reconciliation-after-ownership-handover);

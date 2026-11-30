@@ -16,8 +16,8 @@ use crate::{
     authority::AuthorityView,
     plan::{new_allocation, owned},
     resources::{self, POD_UID},
-    BootstrapWait, ControllerPhase, FmApi, KubericSet, KubericSetStatus, Observation, Plan,
-    ProcessApi, Settings, Teardown, TeardownStage,
+    BootstrapWait, ControllerPhase, FmApi, KubericSet, KubericSetStatus, NativeAuthorityV1,
+    Observation, Plan, ProcessApi, Settings, Teardown, TeardownStage,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,6 +33,7 @@ pub struct ReconcileOutcome {
 pub enum StaleObservation {
     Resources,
     Premise,
+    Owner,
 }
 
 impl fmt::Display for StaleObservation {
@@ -42,6 +43,9 @@ impl fmt::Display for StaleObservation {
                 "observation changed before effect; reobserve instead of applying stale authority"
             }
             Self::Premise => "reconciliation premise changed before effect",
+            Self::Owner => {
+                "native authority belongs to another owner; stale workers have no effect rights"
+            }
         })
     }
 }
@@ -124,6 +128,7 @@ impl Reconciler {
             fm_allocation: self.fm.allocation().await?,
             process_allocation: self.processes.allocation().await?,
             now_unix_ms: (self.clock)()?,
+            fm_holder_id: self.fm.holder_id(),
         })
     }
 
@@ -169,16 +174,44 @@ impl Reconciler {
         Ok(current)
     }
 
+    async fn require_owner(&self, set: &KubericSet) -> Result<()> {
+        if self.fm.allocation().await?.is_some() {
+            if let Some(native) = set
+                .status
+                .as_ref()
+                .and_then(|status| status.native_authority.as_ref())
+            {
+                let allocation = set
+                    .status
+                    .as_ref()
+                    .and_then(|status| status.allocation.as_ref())
+                    .context("owner fence has no allocation")?;
+                ensure!(
+                    native.owner.holder_id == self.fm.holder_id()
+                        && native.owner.instance == allocation.fm.instance
+                        && native.owner.generation == allocation.fm.generation,
+                    StaleObservation::Owner
+                );
+            }
+        }
+        Ok(())
+    }
+
     async fn status(&self, set: &KubericSet, status: KubericSetStatus) -> Result<()> {
         let mut next = set.clone();
         next.status = Some(status);
+        if next.status.as_ref().is_some_and(|status| {
+            status.native_authority.is_some() && status.phase != ControllerPhase::Blocked
+        }) {
+            AuthorityView::new(&next)?;
+        }
         self.sets
             .replace_status(&set.name_any(), &PostParams::default(), &next)
             .await?;
         Ok(())
     }
 
-    async fn accept_handoff(&self, set: &KubericSet, status: KubericSetStatus) -> Result<()> {
+    async fn commit_authority(&self, set: &KubericSet, status: KubericSetStatus) -> Result<()> {
         match self.status(set, status.clone()).await {
             Ok(()) => Ok(()),
             Err(error) => {
@@ -187,12 +220,12 @@ impl Reconciler {
                     return Err(error);
                 }
                 let current = self.sets.get(&set.name_any()).await.with_context(|| {
-                    format!("resolving ambiguous handoff acceptance: {error:#}")
+                    format!("resolving ambiguous native authority acceptance: {error:#}")
                 })?;
                 ensure!(
                     current.uid() == set.uid() && current.status.as_ref() == Some(&status),
                     error.context(
-                        "ambiguous handoff write did not confirm the exact accepted authority"
+                        "ambiguous native write did not confirm the exact accepted authority"
                     )
                 );
                 Ok(())
@@ -227,6 +260,7 @@ impl Reconciler {
     }
 
     pub async fn apply(&self, observation: &Observation, plan: Plan) -> Result<ReconcileOutcome> {
+        self.require_owner(&observation.set).await?;
         if let Plan::Blocked(reason) = plan {
             return self.block(observation, reason).await;
         }
@@ -238,6 +272,7 @@ impl Reconciler {
             });
         }
         let current = self.current(observation).await?;
+        self.require_owner(&current.set).await?;
         ensure!(
             crate::evaluate(&current, &self.settings) == plan,
             StaleObservation::Premise
@@ -273,6 +308,10 @@ impl Reconciler {
                 self.status(
                     set,
                     KubericSetStatus {
+                        native_authority: Some(NativeAuthorityV1::initial(
+                            self.fm.holder_id(),
+                            &draft,
+                        )),
                         allocation: Some(draft),
                         ..KubericSetStatus::default()
                     },
@@ -382,19 +421,27 @@ impl Reconciler {
                     .await?;
             }
             Plan::Status(status) => {
-                self.status(set, *status).await?;
+                if status.native_authority != accepted.native_authority
+                    || status.primary_node_id != accepted.primary_node_id
+                    || status.configuration_epoch != accepted.configuration_epoch
+                    || status
+                        .teardown
+                        .as_ref()
+                        .map(|teardown| &teardown.native_deleted)
+                        != accepted
+                            .teardown
+                            .as_ref()
+                            .map(|teardown| &teardown.native_deleted)
+                {
+                    self.commit_authority(set, *status).await?;
+                } else {
+                    self.status(set, *status).await?;
+                }
             }
             Plan::AwaitBootstrap => {
                 let mut next = accepted;
                 next.phase = ControllerPhase::Stopping;
                 next.service_endpoint = None;
-                if next
-                    .switchover
-                    .as_ref()
-                    .is_none_or(|intent| intent.completed)
-                {
-                    next.primary_node_id = None;
-                }
                 next.reason = None;
                 next.bootstrap_wait = Some(BootstrapWait {
                     started_unix_ms: current.now_unix_ms,
@@ -412,7 +459,6 @@ impl Reconciler {
                 let mut next = accepted;
                 next.phase = ControllerPhase::Stopping;
                 next.service_endpoint = None;
-                next.primary_node_id = None;
                 next.reason = None;
                 next.teardown = Some(Teardown {
                     cohort,
@@ -464,20 +510,51 @@ impl Reconciler {
                 {
                     Ok(intent) => intent,
                     Err(error) => {
+                        if error.is::<StaleObservation>() {
+                            return Err(error);
+                        }
                         return self
                             .block(&current, format!("native switchover refused: {error:#}"))
-                            .await
+                            .await;
                     }
                 };
-                let next = AuthorityView::new(set, &cohort)?.accept(&intent)?;
-                self.accept_handoff(set, next).await?;
+                let revalidated = self.current(&current).await?;
+                ensure!(
+                    matches!(
+                        crate::evaluate(&revalidated, &self.settings),
+                        Plan::Switchover { .. }
+                    ),
+                    StaleObservation::Premise
+                );
+                let report = revalidated
+                    .fm
+                    .as_ref()
+                    .context("missing original native handoff evidence")?;
+                let next = AuthorityView::handoff(&revalidated.set, report)?.accept(&intent)?;
+                self.commit_authority(&revalidated.set, next).await?;
             }
             Plan::ExecuteSwitchover(committed) => {
                 if let Err(error) = self.fm.accept_switchover(&committed).await {
+                    if error.is::<StaleObservation>() {
+                        return Err(error);
+                    }
                     return self
                         .block(
                             &current,
                             format!("committed native switchover refused: {error:#}"),
+                        )
+                        .await;
+                }
+            }
+            Plan::Native(proposal) => {
+                if let Err(error) = self.fm.accept_native(&proposal).await {
+                    if error.is::<StaleObservation>() {
+                        return Err(error);
+                    }
+                    return self
+                        .block(
+                            &current,
+                            format!("committed native execution failed: {error:#}"),
                         )
                         .await;
                 }
@@ -526,6 +603,7 @@ impl Reconciler {
 
     async fn block(&self, observation: &Observation, reason: String) -> Result<ReconcileOutcome> {
         let current = self.current(observation).await?;
+        self.require_owner(&current.set).await?;
         let mut errors = Vec::new();
         if let Some(report) = &current.fm {
             if report.cohort.allocation.resource_uid
@@ -567,9 +645,6 @@ impl Reconciler {
         let mut next = current.set.status.clone().unwrap_or_default();
         next.phase = ControllerPhase::Blocked;
         next.service_endpoint = None;
-        if next.switchover.is_none() {
-            next.primary_node_id = None;
-        }
         next.reason = Some(reason.clone());
         if current.set.status.as_ref() != Some(&next) {
             match self.status(&current.set, next).await {

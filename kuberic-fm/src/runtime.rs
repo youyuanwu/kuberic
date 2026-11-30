@@ -8,7 +8,74 @@ use tokio::{
     time::Instant,
 };
 
-use crate::{Config, Phase, State, Status, SwitchoverProposal};
+use crate::{Config, NativeProposal, NativeWork, Phase, State, Status, SwitchoverProposal};
+use std::sync::Arc;
+
+pub struct NativeControl {
+    pub work: mpsc::Sender<NativeWork>,
+    pub notify: Arc<dyn Fn() -> Result<()> + Send + Sync>,
+}
+
+struct Acceptance {
+    control: Option<NativeControl>,
+    serial: u64,
+}
+
+impl Acceptance {
+    fn next(&mut self) -> Result<u64> {
+        self.serial = self
+            .serial
+            .checked_add(1)
+            .context("native work sequence exhausted")?;
+        Ok(self.serial)
+    }
+
+    async fn permit(&self, proposal: NativeProposal) -> Result<oneshot::Sender<Result<()>>> {
+        let control = self
+            .control
+            .as_ref()
+            .context("missing external native authority writer")?;
+        let (accepted, permission) = oneshot::channel();
+        let (completed, result) = oneshot::channel();
+        control
+            .work
+            .send(NativeWork {
+                proposal,
+                accepted,
+                completed: result,
+            })
+            .await
+            .context("native authority observer closed")?;
+        (control.notify)()?;
+        permission
+            .await
+            .context("native work owner dropped before acceptance")?;
+        Ok(completed)
+    }
+}
+
+fn finish_native(completed: oneshot::Sender<Result<()>>, result: Result<()>) -> Result<()> {
+    match result {
+        Ok(()) => completed
+            .send(Ok(()))
+            .map_err(|_| anyhow::anyhow!("native result owner dropped after execution")),
+        Err(error) => {
+            if completed.send(Err(anyhow::anyhow!("{error:#}"))).is_err() {
+                bail!("{error:#}; native result owner dropped");
+            }
+            Err(error)
+        }
+    }
+}
+
+async fn send_outbound(links: &[Option<Link>], outbound: crate::Outbound) -> Result<()> {
+    links[outbound.node]
+        .as_ref()
+        .context("native command has no original node channel")?
+        .send(outbound.message)
+        .await
+        .map_err(anyhow::Error::msg)
+}
 
 pub enum SwitchoverRequest {
     Propose {
@@ -63,6 +130,48 @@ pub async fn run_guarded(
     shutdown: impl Future<Output = Result<()>>,
     invalidated: impl Future<Output = String>,
     requests: mpsc::Receiver<SwitchoverRequest>,
+    observe: impl FnMut(&Status) -> Result<()>,
+) -> Result<()> {
+    run_inner(
+        config,
+        listener,
+        shutdown,
+        invalidated,
+        requests,
+        None,
+        observe,
+    )
+    .await
+}
+
+pub async fn run_controlled(
+    config: Config,
+    listener: TcpListener,
+    shutdown: impl Future<Output = Result<()>>,
+    invalidated: impl Future<Output = String>,
+    requests: mpsc::Receiver<SwitchoverRequest>,
+    control: NativeControl,
+    observe: impl FnMut(&Status) -> Result<()>,
+) -> Result<()> {
+    run_inner(
+        config,
+        listener,
+        shutdown,
+        invalidated,
+        requests,
+        Some(control),
+        observe,
+    )
+    .await
+}
+
+async fn run_inner(
+    config: Config,
+    listener: TcpListener,
+    shutdown: impl Future<Output = Result<()>>,
+    invalidated: impl Future<Output = String>,
+    requests: mpsc::Receiver<SwitchoverRequest>,
+    control: Option<NativeControl>,
     mut observe: impl FnMut(&Status) -> Result<()>,
 ) -> Result<()> {
     config.validate()?;
@@ -81,7 +190,7 @@ pub async fn run_guarded(
             result = drive(
                 &config,
                 listener,
-                (shutdown, requests),
+                (shutdown, requests, control),
                 &mut state,
                 &mut links,
                 &mut previous,
@@ -116,6 +225,7 @@ async fn drive(
     control: (
         impl Future<Output = Result<()>>,
         mpsc::Receiver<SwitchoverRequest>,
+        Option<NativeControl>,
     ),
     state: &mut State,
     links: &mut [Option<Link>],
@@ -123,22 +233,58 @@ async fn drive(
     observe: &mut impl FnMut(&Status) -> Result<()>,
 ) -> Result<()> {
     let started = Instant::now();
-    let (shutdown, mut requests) = control;
+    let (shutdown, mut requests, control) = control;
+    let mut acceptance = Acceptance { control, serial: 0 };
     let mut stopping = false;
     let mut admitted = [false; 3];
     tokio::pin!(shutdown);
     loop {
         let now = started.elapsed();
-        if let Some(proposal) = state.propose_operation()? {
+        if acceptance.control.is_some() {
+            let serial = acceptance.next()?;
+            if let Some(proposal) = state.propose_native_operation(serial, now)? {
+                let completed = acceptance.permit(proposal.clone()).await?;
+                let result = async {
+                    let (outbound, response) =
+                        state.accept_native_proposal(proposal, started.elapsed())?;
+                    ensure!(
+                        response.is_none(),
+                        "native operation unexpectedly produced a reply"
+                    );
+                    for outbound in outbound {
+                        send_outbound(links, outbound).await?;
+                    }
+                    publish(state, previous, observe)?;
+                    Ok(())
+                }
+                .await;
+                finish_native(completed, result)?;
+            }
+        } else if let Some(proposal) = state.propose_operation()? {
             state.accept_operation(proposal, now)?;
         }
-        for outbound in state.poll_operation(now)? {
-            links[outbound.node]
-                .as_ref()
-                .context("native command has no original node channel")?
-                .send(outbound.message)
-                .await
-                .map_err(anyhow::Error::msg)?;
+        for outbound in state.poll_operation(started.elapsed())? {
+            if acceptance.control.is_some() {
+                let serial = acceptance.next()?;
+                let proposal = state.propose_native_retry(serial, outbound, started.elapsed())?;
+                let completed = acceptance.permit(proposal.clone()).await?;
+                let result = async {
+                    let (outbound, response) =
+                        state.accept_native_proposal(proposal, started.elapsed())?;
+                    ensure!(
+                        response.is_none(),
+                        "native retry unexpectedly produced a reply"
+                    );
+                    for outbound in outbound {
+                        send_outbound(links, outbound).await?;
+                    }
+                    Ok(())
+                }
+                .await;
+                finish_native(completed, result)?;
+            } else {
+                send_outbound(links, outbound).await?;
+            }
         }
         publish(state, previous, observe)?;
         if state.phase() == Phase::Stopped {
@@ -152,14 +298,25 @@ async fn drive(
                         previous_configuration_epoch,
                         proposed,
                     } => {
+                        if proposed.is_closed() {
+                            eprintln!("{}", serde_json::json!({
+                                "event": "handoff_proposal_cancelled",
+                                "reason": "request owner requeued before native proposal evaluation"
+                            }));
+                            continue;
+                        }
                         let result = state.propose_switchover(
                             &target_node_id,
                             previous_configuration_epoch,
                         ).and_then(|proposal| {
                             proposal.context("handoff is already accepted by the native session")
                         });
-                        proposed.send(result)
-                            .map_err(|_| anyhow::anyhow!("switchover proposal owner dropped"))?;
+                        if proposed.send(result).is_err() {
+                            eprintln!("{}", serde_json::json!({
+                                "event": "handoff_proposal_cancelled",
+                                "reason": "request owner requeued during native proposal evaluation"
+                            }));
+                        }
                     }
                     SwitchoverRequest::Accept { proposal, accepted } => {
                         let result = state.accept_switchover(*proposal, started.elapsed());
@@ -220,28 +377,61 @@ async fn drive(
                     continue;
                 }
             };
-            let proposal = state.propose_observation(node, &incoming.message)?;
-            let response = state.accept_observation(proposal)?;
-            if let Some(response) = response {
-                if let Some(reply) = incoming.reply.take() {
-                    reply
-                        .reply(
-                            link.seal(response).map_err(anyhow::Error::msg)?,
-                            wire::deadline(),
-                        )
-                        .await?;
+            let controlled = if acceptance.control.is_some() {
+                let serial = acceptance.next()?;
+                let proposal = state.propose_native_observation(
+                    serial,
+                    node,
+                    &incoming.message,
+                    started.elapsed(),
+                )?;
+                let completed = acceptance.permit(proposal.clone()).await?;
+                Some((proposal, completed))
+            } else {
+                None
+            };
+            let result = async {
+                let response = if let Some((proposal, _)) = &controlled {
+                    let (outbound, response) =
+                        state.accept_native_proposal(proposal.clone(), started.elapsed())?;
+                    ensure!(
+                        outbound.is_empty(),
+                        "native observation unexpectedly dispatched a command"
+                    );
+                    response
+                } else {
+                    let proposal = state.propose_observation(node, &incoming.message)?;
+                    state.accept_observation(proposal)?
+                };
+                if let Some(response) = response {
+                    if let Some(reply) = incoming.reply.take() {
+                        reply
+                            .reply(
+                                link.seal(response).map_err(anyhow::Error::msg)?,
+                                wire::deadline(),
+                            )
+                            .await?;
+                    } else {
+                        ensure!(
+                            wire::action(&response).map_err(anyhow::Error::msg)? != "NodeUpAck",
+                            "NodeUp is missing its original correlated reply context"
+                        );
+                        link.send(response).await.map_err(anyhow::Error::msg)?;
+                    }
                 } else {
                     ensure!(
-                        wire::action(&response).map_err(anyhow::Error::msg)? != "NodeUpAck",
-                        "NodeUp is missing its original correlated reply context"
+                        incoming.reply.is_none(),
+                        "unexpected correlated native request"
                     );
-                    link.send(response).await.map_err(anyhow::Error::msg)?;
                 }
+                publish(state, previous, observe)?;
+                Ok(())
+            }
+            .await;
+            if let Some((_, completed)) = controlled {
+                finish_native(completed, result)?;
             } else {
-                ensure!(
-                    incoming.reply.is_none(),
-                    "unexpected correlated native request"
-                );
+                result?;
             }
         }
         publish(state, previous, observe)?;

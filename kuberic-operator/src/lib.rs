@@ -1,6 +1,6 @@
 //! Reusable reconciliation and an experimental single-instance namespace operator.
-//! Native ownership and full cleanup reports are retained in memory. Compact
-//! teardown receipts are persisted, but a new runtime cannot adopt an old allocation.
+//! Versioned C/T/repair authority and cleanup receipts gate native effects by CAS.
+//! Native ownership and full reports remain in memory; restart adoption is unsupported.
 
 mod admission;
 mod authority;
@@ -20,9 +20,10 @@ mod teardown;
 pub use admission::BackendAdmission;
 pub use authority::CommittedSwitchover;
 pub use crd::{
-    Allocation, Binding, BootstrapWait, ControllerPhase, FmAuthority, FrozenCohort, KubericSet,
-    KubericSetSpec, KubericSetStatus, NodeAllocation, ServiceTemplate, SwitchoverStatus, Teardown,
-    TeardownStage,
+    AcceptedNativeIntent, Allocation, Binding, BootstrapWait, ControllerPhase, FmAuthority,
+    FrozenCohort, KubericSet, KubericSetSpec, KubericSetStatus, NativeAuthorityV1, NativeOwner,
+    NativePredecessor, NativeRepairIntent, NativeReplicaIdentity, NodeAllocation, ServiceTemplate,
+    SwitchoverStatus, Teardown, TeardownStage,
 };
 pub use fm::{FmApi, FmObservation, ProcessFm};
 pub use plan::{evaluate, Observation, Plan};

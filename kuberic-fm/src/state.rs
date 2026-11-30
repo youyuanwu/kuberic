@@ -7,7 +7,11 @@ use fubst::serde::ObjectArray;
 use furpc::{Body, Message};
 use serde::Serialize;
 
-use crate::Config;
+use crate::native::{NativeDecision, NativeOutcome, NativeProposal};
+use crate::{
+    AcceptedIntent, AuthorityProjection, CompletedConfiguration, Config, PredecessorReplica,
+    RepairIntent, ReplicaIdentity,
+};
 
 const REPLAY_HISTORY: usize = 32;
 
@@ -41,6 +45,7 @@ pub struct Status {
     pub error: Option<String>,
     pub restoring_node_id: Option<String>,
     pub switchover: Option<Switchover>,
+    pub completed_configuration: Option<CompletedConfiguration>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -254,6 +259,7 @@ enum Reconfiguration {
     RemoveSecondary(usize),
 }
 
+#[derive(Clone)]
 struct Pending {
     operation: Operation,
     outbound: Outbound,
@@ -261,12 +267,14 @@ struct Pending {
     sent: Option<Duration>,
 }
 
+#[derive(Clone)]
 struct Completion {
     node: usize,
     action: String,
     body: Body,
 }
 
+#[derive(Clone)]
 struct CandidateChange {
     node: usize,
     report: Configuration,
@@ -282,6 +290,7 @@ struct Repair {
     built: Option<AddReplicaReply>,
 }
 
+#[derive(Clone)]
 pub struct State {
     config: Config,
     primary: usize,
@@ -416,16 +425,16 @@ impl State {
             })
         });
         let serving = matches!(self.phase(), Phase::Serving | Phase::Restoring);
+        let completed_configuration = self.completed_configuration();
         Status {
             deployment: self.config.deployment.clone(),
             phase: self.phase(),
             bootstrapped_nodes: self.bootstrapped.iter().filter(|ready| **ready).count(),
             deleted_nodes: self.deleted.iter().filter(|deleted| **deleted).count(),
             primary_node_id: self.config.nodes[self.primary].identity.id.clone(),
-            configuration_epoch: self
-                .configured
+            configuration_epoch: completed_configuration
                 .as_ref()
-                .map(|reply| reply.unit.current.configuration),
+                .map(|configuration| configuration.configuration_epoch),
             service_endpoint: primary
                 .filter(|_| serving)
                 .map(|replica| replica.service_endpoint.clone()),
@@ -443,6 +452,225 @@ impl State {
                 })
                 .map(|node| self.config.nodes[node].identity.id.clone()),
             switchover: self.switchover.clone(),
+            completed_configuration,
+        }
+    }
+
+    fn completed_configuration(&self) -> Option<CompletedConfiguration> {
+        self.configured.as_ref().map(|completed| {
+            let members = completed
+                .replicas
+                .0
+                .iter()
+                .map(|replica| {
+                    let placement = self
+                        .config
+                        .nodes
+                        .iter()
+                        .find(|placement| {
+                            placement
+                                .identity
+                                .native()
+                                .expect("validated node identity")
+                                == replica.node
+                        })
+                        .expect("accepted membership contains only original node incarnations");
+                    (
+                        placement.identity.id.clone(),
+                        ReplicaIdentity {
+                            replica_id: replica.id,
+                            replica_instance: replica.instance,
+                        },
+                    )
+                })
+                .collect();
+            CompletedConfiguration {
+                configuration_epoch: completed.unit.current.configuration,
+                primary_node_id: self.config.nodes[self.primary].identity.id.clone(),
+                members,
+            }
+        })
+    }
+
+    pub fn authority_projection(&self) -> AuthorityProjection {
+        let completed = self.completed_configuration();
+        let accepted = if completed.is_none() {
+            Some(AcceptedIntent::Bootstrap)
+        } else if let Some(swap) = self.switchover.as_ref().filter(|swap| !swap.completed) {
+            Some(AcceptedIntent::Switchover {
+                source_node_id: swap.source_node_id.clone(),
+                target_node_id: swap.target_node_id.clone(),
+                previous_configuration_epoch: swap.previous_configuration_epoch,
+                configuration_epoch: swap.configuration_epoch,
+            })
+        } else if let Some(reconfiguration) = self.reconfiguration {
+            let request = self
+                .configuration
+                .as_ref()
+                .expect("accepted loss retains its request");
+            Some(AcceptedIntent::Loss {
+                configuration_epoch: request.configuration.unit.current.configuration,
+                candidate_node_id: match reconfiguration {
+                    Reconfiguration::Failover(candidate) => {
+                        Some(self.config.nodes[candidate].identity.id.clone())
+                    }
+                    Reconfiguration::RemoveSecondary(_) => None,
+                },
+            })
+        } else if self.repair.is_some() {
+            self.configuration
+                .as_ref()
+                .filter(|request| {
+                    request.configuration.unit.current.configuration
+                        > completed
+                            .as_ref()
+                            .expect("repair retains completed membership")
+                            .configuration_epoch
+                })
+                .map(|request| AcceptedIntent::AdmitRepair {
+                    configuration_epoch: request.configuration.unit.current.configuration,
+                })
+        } else {
+            None
+        };
+        let repair = self.losses.iter().enumerate().find_map(|(node, report)| {
+            let report = report.as_ref()?;
+            let predecessor = &report.dropped.0[0].replicas.0[0].description;
+            let allocated = self.repair.as_ref().filter(|repair| repair.node == node);
+            Some(RepairIntent {
+                node_id: self.config.nodes[node].identity.id.clone(),
+                predecessor: PredecessorReplica {
+                    identity: ReplicaIdentity {
+                        replica_id: predecessor.id,
+                        replica_instance: predecessor.instance,
+                    },
+                    configuration_epoch: report.dropped.0[0].unit.current.configuration,
+                },
+                successor: allocated.map(|repair| ReplicaIdentity {
+                    replica_id: repair.target.id,
+                    replica_instance: repair.target.instance,
+                }),
+                predecessor_deleted: allocated.is_some_and(|repair| repair.deleted),
+            })
+        });
+        AuthorityProjection {
+            completed,
+            accepted,
+            repair,
+        }
+    }
+
+    fn native_proposal(
+        &self,
+        serial: u64,
+        decision: NativeDecision,
+        now: Duration,
+    ) -> Result<NativeProposal> {
+        let mut prospective = self.clone();
+        let outcome = prospective.accept_native_decision(decision.clone(), now)?;
+        drop(outcome);
+        let deletion_receipt = self
+            .deleted
+            .iter()
+            .zip(&prospective.deleted)
+            .position(|(before, after)| !before && *after)
+            .map(|node| self.config.nodes[node].identity.id.clone());
+        Ok(NativeProposal::new(
+            serial,
+            &self.config,
+            self.authority_projection(),
+            prospective.authority_projection(),
+            prospective.status(),
+            deletion_receipt,
+            decision,
+        ))
+    }
+
+    pub fn propose_native_operation(
+        &self,
+        serial: u64,
+        now: Duration,
+    ) -> Result<Option<NativeProposal>> {
+        self.propose_operation()?
+            .map(|proposal| {
+                self.native_proposal(serial, NativeDecision::Operation(Box::new(proposal)), now)
+            })
+            .transpose()
+    }
+
+    pub fn propose_native_observation(
+        &self,
+        serial: u64,
+        node: usize,
+        message: &Message,
+        now: Duration,
+    ) -> Result<NativeProposal> {
+        self.native_proposal(
+            serial,
+            NativeDecision::Observation(self.propose_observation(node, message)?),
+            now,
+        )
+    }
+
+    pub(crate) fn propose_native_retry(
+        &self,
+        serial: u64,
+        outbound: Outbound,
+        now: Duration,
+    ) -> Result<NativeProposal> {
+        self.native_proposal(serial, NativeDecision::Retry(outbound), now)
+    }
+
+    pub fn accept_native_proposal(
+        &mut self,
+        proposal: NativeProposal,
+        now: Duration,
+    ) -> Result<(Vec<Outbound>, Option<Message>)> {
+        self.healthy()?;
+        ensure!(
+            proposal.matches_config(&self.config)
+                && proposal.before() == &self.authority_projection(),
+            "native work differs from the original session or accepted authority"
+        );
+        let outcome = self.accept_native_decision(proposal.decision, now)?;
+        Ok((outcome.outbound, outcome.response))
+    }
+
+    fn accept_native_decision(
+        &mut self,
+        decision: NativeDecision,
+        now: Duration,
+    ) -> Result<NativeOutcome> {
+        match decision {
+            NativeDecision::Operation(proposal) => {
+                self.accept_operation(*proposal, now)?;
+                Ok(NativeOutcome {
+                    outbound: self.poll_operation(now)?,
+                    response: None,
+                })
+            }
+            NativeDecision::Observation(proposal) => Ok(NativeOutcome {
+                outbound: Vec::new(),
+                response: self.accept_observation(proposal)?,
+            }),
+            NativeDecision::Retry(outbound) => {
+                self.validate_time(now)?;
+                self.clock(now)?;
+                let pending = self
+                    .pending
+                    .as_mut()
+                    .context("native retry has no accepted request")?;
+                ensure!(
+                    pending.outbound == outbound
+                        && now - pending.started < Duration::from_millis(self.config.operation_timeout_ms),
+                    "native retry changed its exact request or exceeded its semantic reply deadline"
+                );
+                pending.sent = Some(now);
+                Ok(NativeOutcome {
+                    outbound: vec![outbound],
+                    response: None,
+                })
+            }
         }
     }
 
@@ -2132,14 +2360,7 @@ impl State {
     }
 
     fn fresh_repair(&self, node: usize) -> Result<Repair> {
-        let next = self
-            .identities
-            .iter()
-            .flat_map(|(id, instance)| [*id, *instance])
-            .max()
-            .context("missing replica identities")?
-            .checked_add(1)
-            .context("repair identity overflow")?;
+        let next = crate::next_replica_identity(self.identities.iter().copied())?;
         Ok(Repair {
             node,
             target: Replica {
@@ -2147,8 +2368,8 @@ impl State {
                     .identity
                     .native()
                     .map_err(anyhow::Error::msg)?,
-                id: next,
-                instance: next,
+                id: next.replica_id,
+                instance: next.replica_instance,
                 previous_role: NativeReplicaRole::None,
                 current_role: NativeReplicaRole::Idle,
                 state: NativeReplicaState::InBuild,

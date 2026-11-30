@@ -120,7 +120,7 @@ async fn deletion_after_handoff_cas_executes_only_the_accepted_handoff_before_sh
         accepted.switchover
     );
     assert_eq!(fixture.fm.shutdowns.load(Ordering::SeqCst), 0);
-    let command = fixture.fm.command().await;
+    let command = fixture.command().await;
     fixture.fm.complete(&command).await;
     drive_unrouted(&fixture).await;
     let stopping = fixture.set().await.status.unwrap();
@@ -146,7 +146,7 @@ async fn deleting_during_switchover_waits_for_native_handoff_without_republishin
         .await
         .unwrap();
     fixture.drive().await;
-    let first = fixture.fm.command().await;
+    let first = fixture.command().await;
     fixture.fm.complete(&first).await;
     fixture.drive().await;
     let mut set = fixture.set().await;
@@ -157,7 +157,7 @@ async fn deleting_during_switchover_waits_for_native_handoff_without_republishin
         .await
         .unwrap();
     fixture.drive().await;
-    let command = fixture.fm.command().await;
+    let command = fixture.command().await;
     request_delete(&fixture).await;
     drive_unrouted(&fixture).await;
     assert!(fixture.set().await.status.unwrap().teardown.is_none());
@@ -191,7 +191,7 @@ async fn deleting_during_repair(secondary: bool, handoff: bool) {
             .await
             .unwrap();
         fixture.drive().await;
-        let command = fixture.fm.command().await;
+        let command = fixture.command().await;
         fixture.fm.complete(&command).await;
         fixture.drive().await;
     }
@@ -206,11 +206,11 @@ async fn deleting_during_repair(secondary: bool, handoff: bool) {
     let status = fixture.set().await.status.unwrap();
     assert!(status.bootstrap_wait.is_some());
     assert!(status.teardown.is_none());
-    let command = fixture.fm.command().await;
+    let command = fixture.command().await;
     fixture.fm.complete(&command).await;
     drive_unrouted(&fixture).await;
     assert!(fixture.set().await.status.unwrap().teardown.is_none());
-    fixture.fm.restore().await;
+    fixture.restore().await;
     drive_unrouted(&fixture).await;
     let status = fixture.set().await.status.unwrap();
     assert_eq!(status.cohort().as_ref(), Some(&cohort));
@@ -257,7 +257,7 @@ async fn begin(fixture: &Fixture) -> FrozenCohort {
 
 async fn native_deletes(fixture: &Fixture) {
     for _ in 0..3 {
-        let command = fixture.fm.command().await;
+        let command = fixture.command().await;
         assert_eq!(
             fube_node::control::wire::action(&command.message).unwrap(),
             "DeleteReplica"
@@ -556,7 +556,7 @@ async fn teardown_requires_native_deletion_then_owned_joins_before_resource_rele
     let fixture = Fixture::new().await;
     let cohort = begin(&fixture).await;
     let original = fixture.set().await.status.unwrap().teardown.unwrap();
-    let lost = fixture.fm.command().await;
+    let lost = fixture.command().await;
     fixture.drive().await;
     assert!(fixture
         .api
@@ -568,7 +568,7 @@ async fn teardown_requires_native_deletion_then_owned_joins_before_resource_rele
     fixture.fm.complete(&retry).await;
     fixture.fm.complete(&lost).await;
     for _ in 0..2 {
-        let command = fixture.fm.command().await;
+        let command = fixture.command().await;
         fixture.fm.complete(&command).await;
     }
     fixture.drive().await;
@@ -630,7 +630,10 @@ async fn conflicts_and_lost_replies_resume_the_same_teardown_after_facade_recrea
     assert_eq!(fixture.fm.shutdowns.load(Ordering::SeqCst), 0);
     fixture.drive().await;
     native_deletes(&fixture).await;
-    fixture.controller.reconcile(NAME).await.unwrap();
+    drive_to(&fixture.controller, |plan| {
+        matches!(plan, Plan::DeletePod(_))
+    })
+    .await;
     fixture.api.lose_next_delete_response(Kind::Pod);
     assert!(fixture.controller.reconcile(NAME).await.is_err());
     let retained = fixture.set().await.status.unwrap().teardown.unwrap();
@@ -986,7 +989,7 @@ async fn deletion_after_allocation_finishes_provisioning_before_normal_teardown(
     assert_eq!(status.phase, ControllerPhase::Stopping);
     assert!(status.bootstrap_wait.is_some());
     assert!(status.teardown.is_none());
-    fixture.fm.create().await;
+    fixture.create_native().await;
     drive_unrouted(&fixture).await;
     assert_eq!(fixture.fm.shutdowns.load(Ordering::SeqCst), 1);
     pod_deletions(&fixture).await;
@@ -1003,10 +1006,10 @@ async fn deletion_during_each_native_create_step_finishes_the_original_request_w
         let cohort = fixture.set().await.status.unwrap().cohort().unwrap();
         fixture.fm.bootstrap().await;
         for _ in 0..completed {
-            let command = fixture.fm.command().await;
+            let command = fixture.command().await;
             fixture.fm.complete(&command).await;
         }
-        let pending = fixture.fm.command().await;
+        let pending = fixture.command().await;
         request_delete(&fixture).await;
         drive_unrouted(&fixture).await;
         assert_eq!(fixture.fm.shutdowns.load(Ordering::SeqCst), 0);
@@ -1021,7 +1024,7 @@ async fn deletion_during_each_native_create_step_finishes_the_original_request_w
         for _ in completed + 1..4 {
             drive_unrouted(&fixture).await;
             assert_eq!(fixture.fm.shutdowns.load(Ordering::SeqCst), 0);
-            let command = fixture.fm.command().await;
+            let command = fixture.command().await;
             fixture.fm.complete(&command).await;
         }
         drive_unrouted(&fixture).await;
@@ -1074,7 +1077,7 @@ async fn bootstrap_wait_survives_conflicts_lost_replies_and_facade_or_policy_cha
         fixture.set().await.status.unwrap().bootstrap_wait.as_ref(),
         Some(&wait)
     );
-    fixture.fm.create().await;
+    fixture.create_native().await;
     drive_unrouted(&fixture).await;
     assert_eq!(
         fixture.set().await.status.unwrap().bootstrap_wait.as_ref(),
@@ -1100,7 +1103,7 @@ async fn bootstrap_completion_deadline_blocks_before_or_after_native_start() {
         let wait = fixture.set().await.status.unwrap().bootstrap_wait.unwrap();
         fixture.clock.store(wait.deadline_unix_ms, Ordering::SeqCst);
         if native_started {
-            fixture.fm.create().await;
+            fixture.fm.bootstrap().await;
         }
         let recreated = fixture.recreate();
         let outcome = recreated.reconcile(NAME).await.unwrap();

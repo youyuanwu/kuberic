@@ -2,8 +2,9 @@
 
 `kuberic-operator` deploys the current fube-backed reconciler. It watches
 KubericSets and their Pods, ConfigMaps and Services in one namespace, and
-requeues even without Kubernetes events so native FM progress and deadlines
-continue to be observed. Each KubericSet UID has its own original in-memory
+uses targeted native callbacks to wake the existing reconciliation queue and
+periodic requeues for deadlines. The callback path enables `kube-runtime`'s
+experimental `unstable-runtime-reconcile-on` feature. Each KubericSet UID has its own original in-memory
 FM/process admission and a reserved concrete Pod-IP listener. Name reuse cannot
 reuse another UID's authority.
 
@@ -13,7 +14,19 @@ bootstrap, handoff, application-loss reconfiguration and final repair
 admission. Conflicts and lost replies reobserve; a stale routing plan cannot
 skip a newer configuration's commit even when its selector is unchanged.
 Same-Primary Secondary repair retains its already-valid route and endpoint.
-These projections are not complete restart-recoverable membership/intent.
+The first allocation CAS initializes versioned `status.nativeAuthority` with
+the original owner, empty membership and accepted bootstrap intent. Canonical
+C includes exact completed replica IDs/instances; accepted T and repair lineage
+retain the outstanding successor and predecessor-deletion evidence. The checked
+`AuthorityView` rejects inconsistent combined records. Canonical Primary,
+epoch and membership are not erased during reconfiguration, failure or teardown.
+
+The native adapter retains immutable proposals and original correlated RPC
+ownership. The reconciler commits changed authority and essential receipts
+before granting native commands/ACKs, including loss, repair and individual Node
+deletion. Unchanged exact retries do not cause redundant CAS writes. Owner
+changes fence old-backend native/failure effects; they do not negotiate takeover.
+Standalone FM execution uses local acceptance of the same shared policy.
 
 The crate's reusable library exports `KubericSet`, `evaluate`, `Reconciler`,
 native FM ownership and cleanup contracts. Planning, reconciliation, runtime
@@ -103,8 +116,10 @@ They are diagnostic output, not restart-recoverable authority.
 
 ## Restart and shutdown contract
 
-Native ownership and full cleanup reports remain in memory; compact teardown
-receipt sets alone cannot reconstruct native closure or process ownership. A new
+Versioned C/T/repair authority and compact teardown receipts are persisted.
+Exact native descriptions, transport/process ownership and full cleanup reports
+remain in memory; persisted authority alone cannot reconstruct native progress
+or closure. A new
 operator process **never adopts an existing allocation**, even if its status
 and termination messages look complete. It marks that KubericSet blocked,
 removes client publication and retains cleanup finalizers. A new process may

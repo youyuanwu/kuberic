@@ -23,6 +23,7 @@ pub struct Observation {
     pub fm_allocation: Option<Allocation>,
     pub process_allocation: Option<Allocation>,
     pub now_unix_ms: u64,
+    pub fm_holder_id: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,6 +55,7 @@ pub enum Plan {
         previous_configuration_epoch: i64,
     },
     ExecuteSwitchover(CommittedSwitchover),
+    Native(Box<kuberic_fm::NativeProposal>),
     JoinFm(FrozenCohort),
     DeletePod(usize),
     DeleteConfigMap(usize),
@@ -314,53 +316,19 @@ pub fn evaluate(observation: &Observation, settings: &Settings) -> Plan {
     }
 }
 
-fn completed_configuration_status(
-    status: &KubericSetStatus,
-    report: &FmObservation,
-    deleting: bool,
-) -> Result<Option<KubericSetStatus>> {
-    if !matches!(report.status.phase, Phase::Serving | Phase::Restoring) {
-        return Ok(None);
-    }
-    let epoch = report
-        .status
-        .configuration_epoch
-        .context("native publication has no completed configuration")?;
-    ensure!(
-        epoch > 0
-            && status
-                .configuration_epoch
-                .is_none_or(|completed| completed <= epoch),
-        "native completed configuration regressed"
-    );
-    report.primary_index()?;
-    let primary = &report.status.primary_node_id;
-    if status.configuration_epoch == Some(epoch) && status.primary_node_id.as_ref() == Some(primary)
-    {
-        return Ok(None);
-    }
-    let mut next = status.clone();
-    next.configuration_epoch = Some(epoch);
-    next.primary_node_id = Some(primary.clone());
-    next.target_primary_node_id = Some(primary.clone());
-    if deleting || status.primary_node_id.as_ref() != Some(primary) {
-        next.service_endpoint = None;
-    }
-    if deleting {
-        next.phase = ControllerPhase::Stopping;
-    } else if report.status.phase == Phase::Restoring {
-        next.phase = ControllerPhase::Restoring;
-    }
-    next.reason = None;
-    Ok(Some(next))
-}
-
 fn evaluate_inner(observation: &Observation, settings: &Settings) -> Result<Plan> {
     let set = &observation.set;
     ensure!(
         observation.pods.len() == 3 && observation.config_maps.len() == 3,
         "incomplete resource observation"
     );
+    if set
+        .status
+        .as_ref()
+        .is_some_and(|status| status.allocation.is_some() || status.native_authority.is_some())
+    {
+        AuthorityView::new(set)?;
+    }
     if set.metadata.deletion_timestamp.is_some() {
         return crate::teardown::evaluate(observation, settings);
     }
@@ -431,6 +399,14 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
     };
     validate_allocation(set, allocation, settings, !deleting)?;
     admitted(observation, allocation)?;
+    let authority = AuthorityView::new(set)?;
+    ensure!(
+        set.status
+            .as_ref()
+            .and_then(|status| status.native_authority.as_ref())
+            .is_some_and(|native| native.owner.holder_id == observation.fm_holder_id),
+        "original native owner fence is unavailable; takeover is unsupported"
+    );
     let status = set.status.as_ref().context("missing accepted status")?;
     let cohort = status.cohort();
     if let Some(cohort) = &cohort {
@@ -606,6 +582,14 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
         }
     }
     let Some(report) = &observation.fm else {
+        ensure!(
+            authority.projection().completed.is_none()
+                && matches!(
+                    authority.projection().accepted,
+                    Some(kuberic_fm::AcceptedIntent::Bootstrap)
+                ),
+            "completed authority cannot initialize a fresh native session"
+        );
         return Ok(Plan::StartFm(cohort));
     };
     for (index, map) in observation.config_maps.iter().enumerate() {
@@ -623,12 +607,15 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
         );
         return Ok(Plan::ConfigureNode(index));
     }
+    if let Some(plan) = native_work_plan(observation)? {
+        return Ok(plan);
+    }
     if let Some(intent) = status
         .switchover
         .as_ref()
         .filter(|intent| !intent.completed)
     {
-        let authority = AuthorityView::new(set, &cohort)?;
+        let authority = AuthorityView::handoff(set, report)?;
         let observed = report
             .status
             .switchover
@@ -651,16 +638,7 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
                         && report.status.phase == Phase::Serving,
                     "native handoff completion contradicts its final configuration"
                 );
-                let mut next = completed_configuration_status(status, report, deleting)?
-                    .context("handoff completion did not advance its accepted baseline")?;
-                next.switchover = Some(observed.clone());
-                next.service_endpoint = None;
-                next.phase = if deleting {
-                    ControllerPhase::Stopping
-                } else {
-                    ControllerPhase::Switching
-                };
-                return Ok(Plan::Status(Box::new(next)));
+                anyhow::bail!("native handoff completion lost its retained acceptance proposal");
             }
         } else {
             ensure!(
@@ -772,11 +750,10 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
                 .is_some_and(|endpoint| !endpoint.is_empty()),
         "serving FM report has no native service endpoint"
     );
-    if !deleting {
-        if let Some(next) = completed_configuration_status(status, report, false)? {
-            return Ok(Plan::Status(Box::new(next)));
-        }
-    }
+    ensure!(
+        report.status.completed_configuration.as_ref() == authority.projection().completed.as_ref(),
+        "native completed membership has no matched committed authority"
+    );
     let publish = serving && !deleting;
     let primary = report.primary_index()?;
     let selector = if publish {
@@ -813,20 +790,54 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
         }
     };
     next.service_endpoint = report.status.service_endpoint.clone().filter(|_| publish);
-    next.primary_node_id = (publish || report.status.phase == Phase::Switching)
-        .then(|| report.status.primary_node_id.clone());
-    next.configuration_epoch = report.status.configuration_epoch;
-    next.switchover = report
-        .status
-        .switchover
-        .as_ref()
-        .map(crate::SwitchoverStatus::from);
-    if report.status.phase != Phase::Switching {
-        next.target_primary_node_id = publish.then(|| report.status.primary_node_id.clone());
-    }
     next.reason = None;
     if &next != status {
         return Ok(Plan::Status(Box::new(next)));
     }
     Ok(Plan::Wait)
+}
+
+pub(crate) fn native_work_plan(observation: &Observation) -> Result<Option<Plan>> {
+    let Some(report) = &observation.fm else {
+        return Ok(None);
+    };
+    let Some(proposal) = &report.native_work else {
+        return Ok(None);
+    };
+    ensure!(
+        report.status.error.is_none() && !report.joined,
+        "original native work owner is unavailable"
+    );
+    let authority = AuthorityView::new(&observation.set)?;
+    if let Some(status) = authority.native_status(proposal)? {
+        return Ok(Some(Plan::Status(Box::new(status))));
+    }
+    let canonical = authority.projection();
+    let must_withdraw = observation.set.metadata.deletion_timestamp.is_some()
+        || matches!(
+            canonical.accepted,
+            Some(kuberic_fm::AcceptedIntent::Switchover { .. })
+        )
+        || (matches!(
+            canonical.accepted,
+            Some(kuberic_fm::AcceptedIntent::Loss { .. })
+        ) && canonical.repair.as_ref().is_some_and(|repair| {
+            canonical
+                .completed
+                .as_ref()
+                .is_some_and(|completed| repair.node_id == completed.primary_node_id)
+        }));
+    if must_withdraw {
+        let disabled = resources::disabled_selector(&observation.set)?;
+        if observation
+            .service
+            .as_ref()
+            .and_then(|service| service.spec.as_ref())
+            .and_then(|service| service.selector.as_ref())
+            != Some(&disabled)
+        {
+            return Ok(Some(Plan::Route(disabled)));
+        }
+    }
+    Ok(Some(Plan::Native(Box::new(proposal.clone()))))
 }

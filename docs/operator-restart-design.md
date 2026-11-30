@@ -1,6 +1,9 @@
 # Restart-safe operator and FM ownership
 
-**Status: proposed, not implemented.** This addresses GAP-01 in the
+**Status: restart recovery remains proposed.** Fresh lifetimes now persist
+versioned C/T/repair authority and use reconciler-controlled native acceptance.
+Stable discovery, complete child owner-term projections and cross-session
+native recovery remain unimplemented. This addresses GAP-01 in the
 [feature-parity tracker](feature-parity.md). Current deployments remain subject
 to the [existing restart contract](../kuberic-operator/README.md#restart-and-shutdown-contract).
 This document adds no recovery capability and requests no immediate runtime
@@ -24,8 +27,9 @@ its storage engine, implement a second replicated database, or treat every
 operator restart as an empty-store FM rebuild.
 
 Use one pure FM decision core behind the Kubernetes reconciler, with separate
-native and Kubernetes effect adapters. Do not wrap the current autonomous
-`ProcessFm` in persistence callbacks and retain a second decision loop.
+native and Kubernetes effect adapters. The fresh Kubernetes `ProcessFm` now
+retains exact proposals/RPC obligations until the reconciler grants execution;
+it is not an autonomous FM wrapped in persistence callbacks.
 
 The target remains one volatile partition, fixed target/minimum 3/2, and the
 same original Pods and Node/RA/RAP/Hosting/application owners. Operator-only
@@ -91,9 +95,11 @@ preemptively.
 
 ### 3.2 Retain a fact only if it cannot be safely reconstructed
 
-The [persisted-state contract](operator-restart-state.md) defines proposed
+The [persisted-state contract](operator-restart-state.md) defines
 field names/types, ownership, commit points, reconstruction/removal rules and
-a complete disposition of the current FM `State` fields. It is not implemented.
+a complete disposition of the current FM `State` fields. Its versioned
+authority/CAS boundary is implemented for fresh original-owner lifetimes;
+its discovery, takeover and reconstruction contract is not.
 The table below summarizes its semantic minimum; avoid duplicating fields
 already retained by allocation or exact-UID-bound immutable configuration.
 
@@ -274,8 +280,9 @@ replica dead or authorize data loss.
 
 ### 4.3 One decision core, explicit effect adapters
 
-The recovery-enabled Kubernetes path replaces the autonomous `ProcessFm`
-facade with the following ownership boundaries:
+The fresh Kubernetes path now replaces autonomous `ProcessFm` acceptance
+with the following ownership boundaries. Recovery extends them with supported
+native handover and observation:
 
 | Component | Responsibility and restriction |
 |---|---|
@@ -698,28 +705,27 @@ is complete for the existing volatile 3/2 profile: shared immutable planning,
 explicit in-memory acceptance and separate native effects preserve current
 refusal behavior. This does not complete durable authority or restart recovery.
 
-The first [Step 2 slice](move-forward-proposal.md#step-2-make-the-kubernetes-reconciler-the-sole-fm-authority-writer)
-now commits fresh-session handoff intent and completion through KubericSet CAS,
-before native handoff execution and dependent routing respectively. Its
-`AuthorityView` validates only the existing handoff fields and original
-parent/cohort; the complete versioned lifetime schema, owner terms and other
-FM effect boundaries below remain proposed. Original-session evidence is still
-required, and operator restart remains unsupported.
+The [Step 2 authority integration](move-forward-proposal.md#step-2-make-the-kubernetes-reconciler-the-sole-fm-authority-writer)
+now initializes versioned authority at allocation and commits exact C/T/repair
+and essential receipts before dependent native commands/ACKs and publication.
+The expanded `AuthorityView` checks the combined original scope, owner,
+membership and lifecycle records. The native adapter retains exact proposals
+and original channels until the reconciler grants execution; targeted callbacks
+wake that same Controller queue. Same-Primary Secondary repair retains valid
+routing, while withdrawal/failure/teardown preserve canonical C.
 
-Bootstrap, application-loss and repair completion now also commit the
-native-completed Primary/epoch projection before dependent client publication.
-This preserves existing same-Primary routing during Secondary repair; it does
-not persist exact membership, accept those native intents before their effects,
-or complete the proposed C/T schema.
+Original-session descriptions, ownership and full cleanup evidence remain
+required. No native State is serialized or reconstructed. The generated
+structural schema and intent CEL conditions were checked against an owned
+Kubernetes API; that is not deployed workload qualification of this integration.
+Operator restart and native takeover remain unsupported.
 
-1. **Minimal authority and convergence:** add only the missing C/T, owner and
-   non-derivable fence/receipt fields to KubericSet. Use the shared pure FM
-   decision core through a validated `AuthorityView`; replace the autonomous
-   Kubernetes `ProcessFm` path rather than adding persistence callbacks.
-   Make watch/native-event/requeue reconciliation derive execution modes and
-   progress through a single-object CAS gate, with read-only observers and
-   explicit fenced effects. No separate FM-state CRD or general journal.
-   Keep current restart refusal until native recovery exists.
+1. **Finish minimal authority and convergence:** retain the implemented
+   single-object CAS/proposal boundary; add stable discovery, distinct
+   advertised/bound listeners and complete child owner-term projection barriers.
+   Do not turn local session caches into recovery authority or add a separate
+   FM-state CRD/general journal. Keep current restart refusal until native
+   recovery exists.
 2. **Upstream native handover:** FM-only reconnect and fenced ownership with
    all original Nodes alive. Add the supported fube contract before enabling
    it in Kuberic.

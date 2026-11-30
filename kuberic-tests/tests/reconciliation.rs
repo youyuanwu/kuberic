@@ -5,9 +5,241 @@ use std::time::Duration;
 use fube_node::control::wire;
 use fube_ra::protocol::*;
 use fubst::serde::ObjectArray;
-use kuberic_fm::{Phase, State};
+use kuberic_fm::{AcceptedIntent, Phase, State};
 
 use support::*;
+
+#[test]
+fn authority_projection_does_not_admit_created_or_ready_idle_replicas() {
+    let config = config();
+    let mut state = State::new(config.clone()).unwrap();
+    let initial = state.authority_projection();
+    assert!(initial.completed.is_none());
+    assert_eq!(initial.accepted, Some(AcceptedIntent::Bootstrap));
+    bootstrap(&mut state, &config);
+    for action in ["AddPrimary", "AddReplica", "AddReplica"] {
+        let command = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
+        assert_eq!(wire::action(&command.message).unwrap(), action);
+        state
+            .observe(command.node, &completion(&command.message))
+            .unwrap();
+        assert_eq!(state.authority_projection(), initial);
+        assert!(state.status().completed_configuration.is_none());
+    }
+    let command = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
+    let reply = completion(&command.message);
+    let proposal = state
+        .propose_admission_completion(command.node, &reply)
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.authority_projection(), initial);
+    state.accept_admission_completion(proposal).unwrap();
+    let admitted = state.authority_projection();
+    let completed = admitted.completed.as_ref().unwrap();
+    assert_eq!(completed.primary_node_id, config.primary_node_id);
+    for placement in &config.nodes {
+        let replica = &completed.members[&placement.identity.id];
+        assert_eq!(replica.replica_id, placement.replica_id);
+        assert_eq!(replica.replica_instance, placement.replica_instance);
+    }
+    assert_eq!(
+        state.status().completed_configuration.as_ref(),
+        Some(completed)
+    );
+    assert!(admitted.accepted.is_none());
+    assert!(admitted.repair.is_none());
+}
+
+#[test]
+fn authority_projection_changes_handoff_intent_before_completed_membership() {
+    let config = config();
+    let mut state = State::new(config.clone()).unwrap();
+    bootstrap(&mut state, &config);
+    serving(&mut state);
+    let baseline = state.authority_projection();
+    let completed = baseline.completed.as_ref().unwrap();
+    let target = &config.nodes[0].identity.id;
+    let proposal = state
+        .propose_switchover(target, completed.configuration_epoch)
+        .unwrap()
+        .unwrap();
+    let intent = proposal.intent().clone();
+    assert_eq!(state.authority_projection(), baseline);
+    state.accept_switchover(proposal, Duration::ZERO).unwrap();
+    let accepted = state.authority_projection();
+    assert_eq!(accepted.completed, baseline.completed);
+    assert_eq!(
+        accepted.accepted,
+        Some(AcceptedIntent::Switchover {
+            source_node_id: completed.primary_node_id.clone(),
+            target_node_id: target.clone(),
+            previous_configuration_epoch: completed.configuration_epoch,
+            configuration_epoch: intent.configuration_epoch,
+        })
+    );
+    let command = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
+    let reply = completion(&command.message);
+    let proposal = state
+        .propose_switchover_completion(0, &reply)
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.authority_projection(), accepted);
+    state.accept_switchover_completion(proposal).unwrap();
+    let admitted = state.authority_projection();
+    let final_configuration = admitted.completed.as_ref().unwrap();
+    assert_eq!(final_configuration.primary_node_id, *target);
+    assert_eq!(
+        final_configuration.configuration_epoch,
+        intent.configuration_epoch
+    );
+    assert_eq!(final_configuration.members, completed.members);
+    assert!(admitted.accepted.is_none());
+}
+
+#[test]
+fn authority_projection_retains_loss_predecessor_until_actual_fresh_admission() {
+    let config = config();
+    let mut state = State::new(config.clone()).unwrap();
+    bootstrap(&mut state, &config);
+    let replies = serving(&mut state);
+    let mut native = decode_do_reconfiguration_reply(&replies[3].1).unwrap().0;
+    for victim in [0, 1, 0] {
+        let node_id = &config.nodes[victim].identity.id;
+        let baseline = state.authority_projection();
+        let completed = baseline.completed.as_ref().unwrap();
+        let predecessor = completed.members[node_id].clone();
+        let report = current_app_host_loss(&config, &native, victim);
+        let proposal = state
+            .propose_app_host_loss(victim, &report)
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.authority_projection(), baseline);
+        state.accept_app_host_loss(proposal).unwrap();
+        let lost = state.authority_projection();
+        assert_eq!(lost.completed, baseline.completed);
+        let repair = lost.repair.as_ref().unwrap();
+        assert_eq!(repair.node_id, *node_id);
+        assert_eq!(repair.predecessor.identity, predecessor);
+        assert_eq!(
+            repair.predecessor.configuration_epoch,
+            completed.configuration_epoch
+        );
+        assert!(repair.successor.is_none());
+        assert!(!repair.predecessor_deleted);
+        let command = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
+        let request = decode_do_reconfiguration(&command.message).unwrap().0;
+        assert_eq!(
+            lost.accepted,
+            Some(AcceptedIntent::Loss {
+                configuration_epoch: request.configuration.unit.current.configuration,
+                candidate_node_id: (completed.primary_node_id == *node_id).then(|| config.nodes
+                    [command.node]
+                    .identity
+                    .id
+                    .clone()),
+            })
+        );
+        let reply = completion(&command.message);
+        let proposal = state
+            .propose_app_host_loss_completion(command.node, &reply)
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.authority_projection(), lost);
+        state.accept_app_host_loss_completion(proposal).unwrap();
+        let allocated = state.authority_projection();
+        let reduced = allocated.completed.as_ref().unwrap();
+        assert!(!reduced.members.contains_key(node_id));
+        assert!(allocated.accepted.is_none());
+        let repair = allocated.repair.as_ref().unwrap();
+        let successor = repair.successor.as_ref().unwrap().clone();
+        assert!(completed.members.values().all(|replica| {
+            successor.replica_id > replica.replica_id
+                && successor.replica_instance > replica.replica_instance
+        }));
+        assert_eq!(repair.predecessor.identity, predecessor);
+        let deletion = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
+        state
+            .observe(deletion.node, &completion(&deletion.message))
+            .unwrap();
+        let deleted = state.authority_projection();
+        assert_eq!(deleted.completed, allocated.completed);
+        assert!(deleted.repair.as_ref().unwrap().predecessor_deleted);
+        let build = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
+        state
+            .observe(build.node, &completion(&build.message))
+            .unwrap();
+        assert_eq!(state.authority_projection(), deleted);
+        let admission = state.propose_admission().unwrap().unwrap();
+        assert_eq!(state.authority_projection(), deleted);
+        state.accept_admission(admission).unwrap();
+        let admitting = state.authority_projection();
+        assert_eq!(admitting.completed, deleted.completed);
+        assert_eq!(admitting.repair, deleted.repair);
+        let command = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
+        let request = decode_do_reconfiguration(&command.message).unwrap().0;
+        assert_eq!(
+            admitting.accepted,
+            Some(AcceptedIntent::AdmitRepair {
+                configuration_epoch: request.configuration.unit.current.configuration,
+            })
+        );
+        let reply = completion(&command.message);
+        let proposal = state
+            .propose_admission_completion(command.node, &reply)
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.authority_projection(), admitting);
+        state.accept_admission_completion(proposal).unwrap();
+        let admitted = state.authority_projection();
+        assert_eq!(
+            admitted.completed.as_ref().unwrap().members[node_id],
+            successor
+        );
+        assert!(admitted.accepted.is_none());
+        assert!(admitted.repair.is_none());
+        native = decode_do_reconfiguration_reply(&reply).unwrap().0;
+    }
+}
+
+#[test]
+fn authority_projection_retains_native_redirection_and_intent_during_uncertainty() {
+    let config = config();
+    let mut state = State::new(config.clone()).unwrap();
+    bootstrap(&mut state, &config);
+    let replies = serving(&mut state);
+    let native = decode_do_reconfiguration_reply(&replies[3].1).unwrap().0;
+    let baseline = state.authority_projection();
+    state
+        .observe(
+            1,
+            &replica_up_message(&current_app_host_loss(&config, &native, 1), Owner::Fm).unwrap(),
+        )
+        .unwrap();
+    let original = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
+    let request = decode_do_reconfiguration(&original.message).unwrap().0;
+    let report = candidate_change(&request, &config.nodes[2].identity.native().unwrap());
+    let original_authority = state.authority_projection();
+    let proposal = state
+        .propose_candidate_change(original.node, &report)
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.authority_projection(), original_authority);
+    state.accept_candidate_change(proposal).unwrap();
+    let redirected = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
+    let request = decode_do_reconfiguration(&redirected.message).unwrap().0;
+    let accepted = state.authority_projection();
+    assert_eq!(accepted.completed, baseline.completed);
+    assert_eq!(accepted.repair, original_authority.repair);
+    assert_eq!(
+        accepted.accepted,
+        Some(AcceptedIntent::Loss {
+            configuration_epoch: request.configuration.unit.current.configuration,
+            candidate_node_id: Some(config.nodes[redirected.node].identity.id.clone()),
+        })
+    );
+    state.fail("lost native control");
+    assert_eq!(state.authority_projection(), accepted);
+}
 
 fn accept_planned_observation(
     state: &mut State,

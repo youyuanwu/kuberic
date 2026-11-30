@@ -1,7 +1,8 @@
 # Proposal: move Kuberic forward with its own FM
 
-**Status: Step 1 complete for the current fresh volatile 3/2 profile;
-Steps 2-5 remain proposed.** This is the
+**Status: Step 1 complete; Step 2's versioned authority/native CAS boundary
+implemented for the current fresh volatile 3/2 profile.** Remaining Step 2
+discovery/owner-projection work and Steps 3-5 remain proposed. This is the
 implementation direction for the
 [operator restart design](operator-restart-design.md) and
 [minimal state contract](operator-restart-state.md), not another authority
@@ -36,14 +37,14 @@ Kuberic already implements FM logic in
 [`kuberic-fm/src/state.rs`](../kuberic-fm/src/state.rs). Its process
 [runtime](../kuberic-fm/src/runtime.rs) initializes fresh state, drives native
 commands and publishes observations. The Kubernetes
-[`ProcessFm`](../kuberic-operator/src/fm.rs) adapter wraps that autonomous
-session, while the [reconciler](../kuberic-operator/src/reconciler.rs) performs
-Kubernetes planning and status writes.
+[`ProcessFm`](../kuberic-operator/src/fm.rs) adapter now retains proposed work
+until the [reconciler](../kuberic-operator/src/reconciler.rs) commits authority
+and grants execution. Standalone execution still accepts work locally.
 
-That is a useful implementation base, but not the intended recovery boundary:
-the process core advances authority and sends commands before its status
-projection becomes durable. Adding persistence callbacks would retain that
-second decision loop and its crash windows.
+Before this refactor, the autonomous process core advanced authority and sent
+commands before its status projection became durable. The explicit proposal,
+CAS and effect boundary replaces that crash window rather than adding
+persistence callbacks to a second decision loop.
 
 Fube's [local FM](../fube/crates/tools/fube-cluster/README.md#fm-process-boundary)
 is not a drop-in replacement. It owns an in-memory ledger and autonomous
@@ -306,28 +307,56 @@ replies, stale child revisions and edited receipts; affected real-process
 controller journeys pass at `--test-threads=2`. Effect dispatch is boxed to
 bound async-frame stack use, with ordinary test stacks passing.
 
-This is not the whole-lifetime versioned `nativeAuthority` schema or the
-complete `AuthorityView` below. Bootstrap, application loss, repair and native
-shutdown still use the autonomous fresh session; native evidence/cleanup
-ownership and full reports remain in memory despite compact teardown receipts.
-No restart, takeover or stable discovery is
-enabled, and this is not a persistence callback added to the FM loop.
+**Exact native authority projection slice implemented.** The shared FM core
+exposes `State::authority_projection`: completed membership with exact replica
+IDs/instances, accepted bootstrap/handoff/loss/repair-admission intent, and
+retained predecessor/successor/deletion lineage. It reads accepted records, not
+phase-based guesses or original allocation identities after repair.
+`Status.completed_configuration` exposes the same exact completed membership
+to observers. Publication validates its epoch, Primary and original identities;
+the handoff `AuthorityView` also requires its exact three-member baseline or
+matched final configuration.
 
-Implement the versioned authority and `AuthorityView` in the existing operator.
-Replace the autonomous Kubernetes `ProcessFm` path with explicit observation
-and effect interfaces using the same FM policy.
+Focused tests distinguish Ready Idles from completed members, retain C while T
+is accepted, exercise repeated repaired incarnations and RA-selected
+redirection, and reject inconsistent native membership. The core/operator/wire
+suites and full real-process suite at `--test-threads=2` pass. Native frozen
+descriptions and original request ownership still require session-local
+retention; semantic projections cannot reconstruct endpoints/LSNs.
 
-Commit allocation/intent/receipts before effects. Remove backend-local
-reservation/session caches as recovery authority. Make finalizer installation
-and release explicit effects, and add the owner/child-projection fences.
-Provision stable FM discovery for new versioned lifetimes.
+**Versioned authority/native acceptance implemented for fresh lifetimes.**
+The first allocation CAS initializes `status.nativeAuthority` with version 1,
+the original process holder/instance/generation, empty C and bootstrap T.
+The expanded `AuthorityView` checks the combined parent, exact completed
+membership, accepted intent, repair lineage, handoff and teardown records.
+Canonical Primary/epoch/membership survive routing withdrawal, failure and
+teardown. Marker-less old allocations are not imported.
 
-Extend error-path fencing beyond this handoff slice. `block()` now checks
-original observation revisions and preserves the Primary when a handoff receipt
-is retained; other fresh-only paths still clear `primary_node_id`. This is not
-the complete owner-term/canonical-C fence. A stale worker must not mutate
-projections/report retention or invalidate another owner's session. Routing
-withdrawal cannot erase C's Primary.
+Kubernetes `ProcessFm` now retains immutable native proposals and their original
+RPC obligations instead of autonomously accepting work. The existing evaluator
+and reconciler commit bootstrap/loss/redirection/repair authority, actual
+completion and individual native-deletion receipts before granting dependent
+commands or ACKs. Unchanged exact retries need no redundant status write.
+Ambiguous authority writes require a same-parent read proving the exact status.
+Owner changes fence native and failure effects without clearing canonical C.
+Standalone FM execution retains local acceptance of the same shared policy.
+
+Targeted native callbacks wake the existing Controller queue using
+`kube-runtime`'s `unstable-runtime-reconcile-on` feature; periodic requeues still
+cover deadlines. There is no second orchestration framework or durable State
+checkpoint. Native evidence, reservation/session ownership and full cleanup
+reports remain in memory and are not recovery authority.
+
+Generated structural CRD/CEL rules were accepted by an owned Kubernetes API.
+Server-side status dry runs accepted valid intent shapes and rejected
+incompatible epoch/candidate fields. This is schema validation, not deployed
+workload KinD qualification of this integration.
+
+**Still required for Step 2:** stable FM discovery, distinct advertised/bound
+listener addresses and comprehensive child owner-term projection barriers.
+The current original-owner fence does not negotiate native takeover or fence an
+old TCP session at the Node. Backend-local caches cannot become recovery
+authority.
 
 Keep fresh-only admission and explicit restart refusal while upstream
 cross-session recovery is unavailable. Persisting authority is necessary but
