@@ -9,6 +9,7 @@ pub mod deploy;
 pub mod discovery;
 mod fm;
 pub mod node;
+pub mod node_authority;
 mod plan;
 mod process;
 pub mod processes;

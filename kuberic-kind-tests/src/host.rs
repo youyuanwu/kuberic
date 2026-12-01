@@ -1104,14 +1104,12 @@ pub fn prepare_image(cluster: &Cluster) -> Result<String> {
             ("kuberic-kind-tests", "kuberic-kind"),
             ("kuberic-operator", "kuberic-operator"),
             ("kuberic-operator", "kuberic-node"),
+            ("kuberic-operator", "kuberic-node-host"),
         ],
     )?;
     artifacts.extend(build(
         "fube/Cargo.toml",
-        &[
-            ("fube-node-runner", "fube-node"),
-            ("hosting-local-app", "hosting-local-app"),
-        ],
+        &[("hosting-local-app", "hosting-local-app")],
     )?);
     let context = tempfile::Builder::new()
         .prefix("kind-image-")
@@ -1120,7 +1118,7 @@ pub fn prepare_image(cluster: &Cluster) -> Result<String> {
         ("kuberic-kind", "kuberic-kind"),
         ("kuberic-operator", "kuberic-operator"),
         ("kuberic-node", "kuberic-node"),
-        ("fube-node", "fube-node-real"),
+        ("kuberic-node-host", "kuberic-node-host"),
     ] {
         fs::copy(
             artifacts.get(binary).context("missing image executable")?,

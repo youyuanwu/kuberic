@@ -11,7 +11,7 @@ use tokio::time::Instant;
 pub struct Cluster {
     pub fm: OwnedApp,
     pub nodes: Vec<OwnedApp>,
-    pub configs: Vec<fube_node_runner::Config>,
+    pub configs: Vec<kuberic_node::Config>,
     controls: tempfile::TempDir,
     _root: tempfile::TempDir,
 }
@@ -45,7 +45,7 @@ impl Cluster {
         fs::write(&path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
         let fm = start(&binaries.fm, &path);
         let configs: Vec<_> = config.nodes.iter().enumerate().map(|(index, placement)| {
-            fube_node_runner::Config {
+            kuberic_node::Config {
                 schema_version: 1,
                 deployment: config.deployment.clone(),
                 name: format!("node{}", index + 1),

@@ -147,7 +147,7 @@ ordinary application package, driver RBAC and production operator are unchanged.
 
 The fixture derives from the operator runtime image and installs its shared
 owned-node supervisor at `/opt/fube/fube-node`, with the
-real runner at `/opt/fube/fube-node-real`. The wrapper owns the actual node child,
+Kuberic-owned host at `/opt/kuberic/kuberic-node-host`. The wrapper owns the actual node child,
 forwards kubelet SIGTERM, checks successful exit, reaping, no surviving original
 application PID, final runner cleanup and resource joins, and rejects forced
 cleanup. It writes that exact deployment/node/Pod-UID report to the container

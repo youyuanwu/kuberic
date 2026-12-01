@@ -466,13 +466,34 @@ handover. The standalone runner still has no candidate-session listener,
 authorization policy or recovery opt-in; Kuberic's restart refusal is unchanged.
 See the [upstream primitive's exact scope](../fube/docs/cluster/MinimalFmCluster.md#owner-authorized-fm-successor-primitive).
 
-**Selected integration: direct Kubernetes observation, not grant files.** Add
-a Kuberic-owned Node adapter in the original Node supervision path, with
-read-only API credentials scoped to its exact parent. It directly validates
-the committed owner/instance/generation and supplies the trusted local fube
-authorization. The runner needs an explicit owner hook and candidate-session
-support; it does not need to understand Kubernetes or read a filesystem grant.
-Current Pods have no API token and current runners have no such integration.
+**Selected integration: direct Kubernetes observation, not grant files.** The
+`node_authority::NodeAuthority` library now pins the original cohort/Pod UID,
+validates canonical authority with the existing checked view, and re-reads the
+parent before each explicit local grant. It retains a bounded owner high-water
+mark and exact pending attempt, including an ambiguous local reply. New grants
+require stable full 3/2 membership; bootstrap, teardown/cleanup-only, repair,
+in-flight intent and same-holder generation-round recovery remain blocked.
+
+Kuberic now owns the `kuberic-node` host crate and its configuration, native
+session/process composition and `kuberic_node::authority` delivery boundary.
+It uses fube Node/RA/RAP/Hosting, ingress and transport libraries directly, not
+the standalone `fube-node-runner`. The operator package builds
+`kuberic-node-host`, retaining the existing supervisor and positive cleanup-report
+boundary. No upstream runner hook is needed; shared native successor fencing
+remains in fube.
+
+The mockable interface, bounded request channel, deadlines and retry policy
+belong to Kuberic. `run_with_authority` can compose the independent API observer
+with its original live Node without API I/O on the native drive loop.
+Startup-only authorization does not authorize later operator owners.
+Mock-backed adapter tests record effects and inject API failures; host tests
+exercise actual native exact-grant checks and channel cancellation.
+
+These are library seams, not deployed integration. The original Node supervisor
+now launches the owned host without this channel. Scoped read-only API
+credentials, name-filtered watch/requeues, observer integration and candidate
+sessions remain to be implemented. Current Pods have no API token. No grant file,
+grant ConfigMap, PV/PVC or Kubernetes dependency in fube is introduced.
 
 Work against fube's supported external-Node profile, not its local FM manager.
 The [R1-R6 contract](operator-restart-state.md#5-reconstruction-contract-required-from-fube)

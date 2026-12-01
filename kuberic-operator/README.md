@@ -72,7 +72,8 @@ advertisement. Stable discovery does not enable native restart or takeover.
 The crate's reusable library exports `KubericSet`, `evaluate`, `Reconciler`,
 native FM ownership and cleanup contracts. Planning, reconciliation, runtime
 and supervision remain separate modules. Its binaries are `kuberic-operator`
-for the watch/requeue loop and `kuberic-node` for owned-node supervision;
+for the watch/requeue loop, `kuberic-node` for owned-node supervision, and
+`kuberic-node-host` for the native host implemented by the `kuberic-node` crate;
 deterministic tests call the library without starting the operator runtime.
 
 This is not a production-ready or highly available operator. Install only one
@@ -90,17 +91,16 @@ Build native Linux binaries compatible with Debian trixie:
 ```sh
 git submodule update --init --recursive
 cargo build --locked -p kuberic-operator --bins
-cargo build --locked --manifest-path fube/Cargo.toml -p fube-node-runner --bin fube-node
 mkdir -p target/operator-image
-cp target/debug/kuberic-operator target/debug/kuberic-node target/operator-image/
-cp fube/target/debug/fube-node target/operator-image/fube-node-real
+cp target/debug/kuberic-operator target/debug/kuberic-node \
+  target/debug/kuberic-node-host target/operator-image/
 docker build -f kuberic-operator/deploy/Dockerfile \
   -t REGISTRY/kuberic-operator:TAG target/operator-image
 docker push REGISTRY/kuberic-operator:TAG
 ```
 
 The runtime image contains the operator, `kuberic-node` owned-child supervisor,
-and real fube runner. It does not contain an application package. Build a
+and Kuberic's own native Node host. It does not contain an application package. Build a
 workload image derived from it that installs your package at the KubericSet's
 `spec.packagePath`. The sample used by KinD is assembled automatically by
 `just kind-test`.
@@ -129,7 +129,7 @@ repository.
 ## Cleanup evidence
 
 The production-path `kuberic-node` supervisor, installed as
-`/opt/fube/fube-node`, owns `/opt/fube/fube-node-real`. It validates its
+`/opt/fube/fube-node`, owns `/opt/kuberic/kuberic-node-host`. It validates its
 downward-API Pod UID against the immutable runner configuration, forwards
 SIGTERM immediately to the owned PID, and writes a bounded termination
 message only after successful node exit, application reaping, owned group
@@ -173,10 +173,25 @@ The [proposed restart design](../docs/operator-restart-design.md#node-side-autho
 uses a Kuberic-owned Node adapter to read/watch its exact KubericSet and supply
 validated owner authorization through a local fube hook, following CNPG's
 instance-side API observation. It adds no grant file, grant ConfigMap or PV/PVC
-and keeps fube Kubernetes-independent. This adapter, its scoped read-only API
-credentials and the runner handover integration are not implemented; current
-workload Pods still have no API token. The shared fube successor primitive alone
-does not enable restart.
+and keeps fube Kubernetes-independent. The `node_authority::NodeAuthority`
+library now validates the exact original cohort and canonical owner, directly
+re-reads before an explicit local grant, and retains bounded owner/pending-attempt
+fences. It accepts new grants only for stable full 3/2 membership; unsupported
+recovery cuts return errors. Tests use the existing mock API and a recording
+local-authority boundary rather than a second validation implementation.
+
+The `kuberic-node` crate owns Node configuration, transport/process composition
+and the mockable interface/bounded delivery channel in `kuberic_node::authority`,
+including deadlines and ambiguous-reply handling. `run_with_authority` composes
+an independent observer with the original live Node; no fube runner hook or
+standalone-runner dependency is needed. The operator package's `kuberic-node-host`
+binary runs that library, preserving the existing supervisor/report boundary.
+Startup-only authorization cannot admit future operator owners.
+
+The deployed host still runs without an API authority observer.
+Scoped read-only API credentials, name-filtered watch/requeues, observer integration
+and candidate-session handover remain unimplemented; current workload Pods
+still have no API token. These library seams do not enable restart.
 
 SIGTERM/SIGINT stops reconciliation and attempts to invalidate locally owned
 FM intent, disable Services and persist blocked status. It does not initiate

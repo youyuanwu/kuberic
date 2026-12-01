@@ -2,7 +2,7 @@ use std::{fs, path::Path, process::Command, time::Duration};
 
 use anyhow::{ensure, Context, Result};
 use fube_local_host::process::OwnedApp;
-use fube_node_runner::Config;
+use kuberic_node::Config;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::{
@@ -43,7 +43,7 @@ impl Report {
 pub async fn run(path: &Path) -> Result<()> {
     // Install the handler before acquiring the child; tini forwards kubelet SIGTERM here.
     let mut term = signal(SignalKind::terminate())?;
-    // ConfigMap keys are symlinks; the runner deliberately accepts only regular files.
+    // ConfigMap keys are symlinks; the host deliberately accepts only regular files.
     let path = path
         .canonicalize()
         .context("resolving projected node configuration")?;
@@ -58,7 +58,7 @@ pub async fn run(path: &Path) -> Result<()> {
             == Some(&pod_uid),
         "configuration does not belong to this Pod UID"
     );
-    let mut command = Command::new("/opt/fube/fube-node-real");
+    let mut command = Command::new("/opt/kuberic/kuberic-node-host");
     command.arg("--config").arg(&path);
     let mut owner = None;
     OwnedApp::start(&mut owner, command)?;

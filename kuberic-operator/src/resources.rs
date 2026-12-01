@@ -174,7 +174,7 @@ pub fn service(set: &KubericSet, allocation: &Allocation) -> Result<Service> {
     })
 }
 
-pub fn runner_config(cohort: &FrozenCohort, index: usize) -> Result<fube_node_runner::Config> {
+pub fn runner_config(cohort: &FrozenCohort, index: usize) -> Result<kuberic_node::Config> {
     let fm = cohort.fm_config()?;
     let allocation = &cohort.allocation;
     let node = fm.nodes.get(index).context("foreign node index")?;
@@ -182,7 +182,7 @@ pub fn runner_config(cohort: &FrozenCohort, index: usize) -> Result<fube_node_ru
     let mut parameters = allocation.spec.parameters.clone();
     parameters.insert("TargetReplicaSetSize".into(), "3".into());
     parameters.insert("MinReplicaSetSize".into(), "2".into());
-    let config = fube_node_runner::Config {
+    let config = kuberic_node::Config {
         schema_version: 1,
         deployment: allocation.deployment.clone(),
         name: allocation.nodes[index].pod_name.clone(),

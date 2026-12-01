@@ -58,6 +58,7 @@ struct Store {
     deletes: Vec<(Kind, String, String, Option<i64>)>,
     fm_service_ip: Option<String>,
     paused_write: Option<PausedWrite>,
+    fail_read: Option<Kind>,
 }
 
 impl Store {
@@ -78,6 +79,10 @@ pub struct MockApi {
 }
 
 impl MockApi {
+    pub fn fail_next_read(&self, kind: Kind) {
+        self.store.lock().unwrap().fail_read = Some(kind);
+    }
+
     pub fn pause_next_write(
         &self,
         namespace: &str,
@@ -302,6 +307,14 @@ fn execute(
     bytes: &[u8],
 ) -> Result<(u16, Value), Failure> {
     let route = route(store, parts.uri.path())?;
+    if parts.method == Method::GET && store.fail_read == Some(route.kind) {
+        store.fail_read = None;
+        return Err(Failure(
+            503,
+            "ServiceUnavailable",
+            "injected read failure".into(),
+        ));
+    }
     let mut labels = Vec::new();
     for (name, value) in form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()) {
         if name != "labelSelector" || parts.method != Method::GET || route.name.is_some() {

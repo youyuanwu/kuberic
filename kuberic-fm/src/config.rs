@@ -1,12 +1,12 @@
 use std::{collections::BTreeSet, fs, io::Read, net::SocketAddrV4, path::Path};
 
 use anyhow::{ensure, Context, Result};
-use fube_node_runner::{Fm, Identity, Placement};
 use fube_ra::protocol::{
     ApplicationId, GenerationHeader, GenerationNumber, PackageId, PartitionId, Service,
     ServiceType, VersionInstance,
 };
 use fubst::serde::Guid;
+use kuberic_node::{Fm, Identity, Placement};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]

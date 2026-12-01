@@ -4,6 +4,13 @@ Kuberic is being rebuilt on top of [fube](fube/). The initial implementation is
 `kuberic-fm`, a process-only external FM for fube's experimental
 `external-fm-volatile-three-v1` profile.
 
+`kuberic-node` is Kuberic's own Node-host library. It owns fixed original 3/2
+configuration, native-session driving and positive process/resource cleanup,
+using fube's Node/RA/RAP/Hosting, ingress and transport libraries directly.
+The operator package supplies its `kuberic-node-host` executable and the existing
+`kuberic-node` process supervisor. Kuberic does not depend on fube's standalone
+`fube-node-runner`; its native reliability engine remains shared, not reimplemented.
+
 ## Current scope
 
 The FM owns fresh bootstrap, initial primary placement, sequential replica
@@ -429,7 +436,7 @@ cargo test --locked -p kuberic-tests --test processes
 ```
 
 The binary-dependent journeys share one test executable, separate from the mock
-and native-channel suites. A shared `OnceLock` builds `fube-node`,
+and native-channel suites. A shared `OnceLock` builds `kuberic-node-host`,
 `hosting-local-app` and `kuberic-fm` before their first use. Cargo checks freshness
 on each test run;
 build failures fail the tests rather than skipping them. Nested builds use the
@@ -445,7 +452,7 @@ every original Node.
 Deletion during node startup also qualifies bootstrap completion without client
 publication, followed by the same native deletion and physical cleanup.
 They need no Docker, Kubernetes or native Service Fabric.
-`FUBE_NODE_EXE`, `FUBE_NODE_APP` and `KUBERIC_FM_EXE` override individual
+`KUBERIC_NODE_EXE`, `FUBE_NODE_APP` and `KUBERIC_FM_EXE` override individual
 executables; overridden binaries are validated and are not built by the helper.
 
 The fixture follows fube's temporary bind-to-port-zero allocation for node

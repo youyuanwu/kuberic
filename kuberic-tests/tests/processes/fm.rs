@@ -66,7 +66,7 @@ impl Drop for GroupHelper {
     }
 }
 
-fn node_status(config: &fube_node_runner::Config) -> Value {
+fn node_status(config: &kuberic_node::Config) -> Value {
     serde_json::from_slice(&fs::read(config.run_directory.join("status.json")).unwrap()).unwrap()
 }
 
