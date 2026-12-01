@@ -2,7 +2,9 @@
 
 **Status: Step 1 complete; Step 2's versioned authority/native CAS, stable
 discovery and child projection barriers are implemented for the current fresh
-volatile 3/2 profile.** Steps 3-5 and native restart/takeover remain proposed.
+volatile 3/2 profile.** Step 3 has begun with a shared RA/Node successor-grant
+primitive; the external-runner recovery contract, Steps 4-5 and native
+restart/takeover remain gated.
 This is the
 implementation direction for the
 [operator restart design](operator-restart-design.md) and
@@ -433,6 +435,21 @@ Real-process and owned KinD journeys preserve current bootstrap, handoff,
 application-crash repair, routing and teardown behavior.
 
 ### Step 3: establish the minimum fube recovery capabilities
+
+**Shared admission primitive implemented; runner recovery still gated.** Fube's
+RA/Node API accepts an explicitly owner-authorized exact predecessor/successor
+FM instance and generation. Native generation negotiation switches source and
+receive admission atomically, rejects predecessor traffic even with a newer
+header, preserves running commits and obtains fresh LFUM without reopening
+replicas. Pending original LFUM owners cannot be abandoned by this grant.
+
+Shared RA tests cover nonempty stable 3/2 inventory and queued/in-flight work.
+A native-wire empty-Node test keeps the old socket open while a separately
+supplied candidate Link negotiates, rejects queued old traffic and completes
+correlated LFUM on the successor. This is not a qualified original-process
+handover. The standalone runner still has no candidate-session listener,
+authorization policy or recovery opt-in; Kuberic's restart refusal is unchanged.
+See the [upstream primitive's exact scope](../fube/docs/cluster/MinimalFmCluster.md#owner-authorized-fm-successor-primitive).
 
 Work against fube's supported external-Node profile, not its local FM manager.
 The [R1-R6 contract](operator-restart-state.md#5-reconstruction-contract-required-from-fube)
