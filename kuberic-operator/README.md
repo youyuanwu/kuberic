@@ -72,9 +72,9 @@ advertisement. Stable discovery does not enable native restart or takeover.
 The crate's reusable library exports `KubericSet`, `evaluate`, `Reconciler`,
 native FM ownership and cleanup contracts. Planning, reconciliation, runtime
 and supervision remain separate modules. Its binaries are `kuberic-operator`
-for the watch/requeue loop, `kuberic-node` for owned-node supervision, and
-`kuberic-node-host` for the native host implemented by the `kuberic-node` crate;
-deterministic tests call the library without starting the operator runtime.
+for the watch/requeue loop and `kuberic-node` for owned-node supervision.
+The separate `kuberic-node` crate supplies the `kuberic-node-host` executable.
+Deterministic tests call the library without starting the operator runtime.
 
 This is not a production-ready or highly available operator. Install only one
 instance per namespace. The generated Deployment has one replica and uses
@@ -90,7 +90,7 @@ Build native Linux binaries compatible with Debian trixie:
 
 ```sh
 git submodule update --init --recursive
-cargo build --locked -p kuberic-operator --bins
+cargo build --locked -p kuberic-operator -p kuberic-node --bins
 mkdir -p target/operator-image
 cp target/debug/kuberic-operator target/debug/kuberic-node \
   target/debug/kuberic-node-host target/operator-image/
@@ -119,7 +119,15 @@ The generated installation contains a ServiceAccount, namespace Role and
 RoleBinding, and Deployment. CRD installation is a separate administrator
 operation; the operator has no cluster-wide RBAC. Set the example KubericSet's
 namespace and workload image before applying it. Pods receive their own UID
-from the downward API and do not receive a Kubernetes API token.
+from the downward API and run the Node-side authority consumer. Following CNPG,
+the operator creates a per-set `<name>-node-reader` ServiceAccount, Role and
+RoleBinding before Pods.
+The Role permits only `get/list/watch` on that named KubericSet. It grants no
+status, child-resource or Lease access. Pods keep automatic token mounting
+disabled and explicitly project a rotating token, cluster CA and namespace
+into the standard service-account directory. The access objects use the
+existing parent ownership/writer CAS barriers and are removed only after
+positive original-Node cleanup. There is no optional or legacy token-free path.
 
 `run` reads `POD_NAMESPACE` and `POD_IP` from the generated Deployment. Its
 flags also expose the namespace, advertised IPv4 address, node control port,
@@ -136,6 +144,13 @@ message only after successful node exit, application reaping, owned group
 cleanup and native resource/channel joins. Forced or failed cleanup is not a
 successful receipt. Reports identify the parent UID, deployment, node and Pod
 UID.
+
+Owned-child environment isolation is retained: hosts receive only
+the checked original Pod/set UIDs and Kubernetes API host/port. Tokens remain
+projected files, not environment values. The host inherits stdout/stderr directly;
+the supervisor does not relay or drain logs, so a stalled log sink cannot block
+its signal/deadline loop. Child-side logging can still stall, in which case
+bounded shutdown must fail rather than manufacture a positive cleanup receipt.
 
 The operator attaches `operator.kuberic.io/cleanup-report` before publishing
 node configuration and retains each Pod until its actual container termination
@@ -171,9 +186,9 @@ allocate a genuinely fresh KubericSet; it cannot recover an old one.
 
 The [proposed restart design](../docs/operator-restart-design.md#node-side-authorization-from-kubernetes)
 uses a Kuberic-owned Node adapter to read/watch its exact KubericSet and supply
-validated owner authorization through a local fube hook, following CNPG's
+validated owner authorization through fube's local Node API, following CNPG's
 instance-side API observation. It adds no grant file, grant ConfigMap or PV/PVC
-and keeps fube Kubernetes-independent. The `node_authority::NodeAuthority`
+and keeps fube Kubernetes-independent. The `kuberic_node::observer::NodeAuthority`
 library now validates the exact original cohort and canonical owner, directly
 re-reads before an explicit local grant, and retains bounded owner/pending-attempt
 fences. It accepts new grants only for stable full 3/2 membership; unsupported
@@ -182,16 +197,20 @@ local-authority boundary rather than a second validation implementation.
 
 The `kuberic-node` crate owns Node configuration, transport/process composition
 and the mockable interface/bounded delivery channel in `kuberic_node::authority`,
-including deadlines and ambiguous-reply handling. `run_with_authority` composes
-an independent observer with the original live Node; no fube runner hook or
-standalone-runner dependency is needed. The operator package's `kuberic-node-host`
-binary runs that library, preserving the existing supervisor/report boundary.
+including deadlines and ambiguous-reply handling. `observer::run_host` composes
+the observer with the original live Node; no fube runner hook or
+standalone-runner dependency is needed. Its `kuberic-node-host` binary runs that
+library, preserving the existing supervisor/report boundary.
 Startup-only authorization cannot admit future operator owners.
 
-The deployed host still runs without an API authority observer.
-Scoped read-only API credentials, name-filtered watch/requeues, observer integration
-and candidate-session handover remain unimplemented; current workload Pods
-still have no API token. These library seams do not enable restart.
+The deployed host runs the name-filtered watch/requeue
+consumer beside its original live Node. It uses `kuberic-api`'s same canonical
+validator as the controller and directly reads the parent before each local
+authorization. API outages, watch expiration and invalid/stale authority block
+new grants without resetting fences or terminating applications. The isolated
+KinD authority journey verifies all three live observers, actual projected
+credential scope, application write/read and positive cleanup, including removal
+of access objects. Candidate sessions and operator/FM restart remain unsupported.
 
 SIGTERM/SIGINT stops reconciliation and attempts to invalidate locally owned
 FM intent, disable Services and persist blocked status. It does not initiate

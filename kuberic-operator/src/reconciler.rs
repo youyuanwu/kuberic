@@ -62,6 +62,7 @@ pub struct Reconciler {
     maps: Api<ConfigMap>,
     services: Api<Service>,
     endpoints: Api<EndpointSlice>,
+    access: crate::access::AccessApi,
     fm: Arc<dyn FmApi>,
     processes: Arc<dyn ProcessApi>,
     clock: Arc<dyn Fn() -> Result<u64> + Send + Sync>,
@@ -83,7 +84,8 @@ impl Reconciler {
             pods: Api::namespaced(client.clone(), &settings.namespace),
             maps: Api::namespaced(client.clone(), &settings.namespace),
             services: Api::namespaced(client.clone(), &settings.namespace),
-            endpoints: Api::namespaced(client, &settings.namespace),
+            endpoints: Api::namespaced(client.clone(), &settings.namespace),
+            access: crate::access::AccessApi::new(client, &settings.namespace),
             settings,
             fm,
             processes,
@@ -151,10 +153,12 @@ impl Reconciler {
         } else {
             None
         };
+        let node_access = self.access.observe(&name).await?;
         Ok(Observation {
             set,
             pods,
             config_maps,
+            node_access,
             service: self
                 .services
                 .get_opt(&resources::write_service_name(&name))
@@ -231,6 +235,7 @@ impl Reconciler {
                         .as_ref()
                         .map(|object| (object.uid(), object.resource_version()))
                 && current.fm_listener == observation.fm_listener
+                && current.node_access == observation.node_access
                 && current.fm_foreign_endpoints == observation.fm_foreign_endpoints
                 && current.owner_scope == observation.owner_scope,
             StaleObservation::Resources
@@ -479,6 +484,15 @@ impl Reconciler {
                     )
                     .await?;
             }
+            Plan::CreateNodeAccess(kind) => {
+                self.access
+                    .create(
+                        kind,
+                        set,
+                        allocation.context("missing Node access allocation")?,
+                    )
+                    .await?;
+            }
             Plan::LabelPod(index) => {
                 let mut pod = current
                     .pods
@@ -720,6 +734,22 @@ impl Reconciler {
                     .delete(&map.name_any(), &delete_params(&map.metadata, false)?)
                     .await?;
             }
+            Plan::DeleteNodeAccess(kind) => {
+                let metadata = current
+                    .node_access
+                    .metadata(kind)
+                    .context("missing Node access delete target")?;
+                self.access
+                    .delete(
+                        kind,
+                        metadata
+                            .name
+                            .as_deref()
+                            .context("missing Node access name")?,
+                        &delete_params(metadata, false)?,
+                    )
+                    .await?;
+            }
             Plan::DeleteService => {
                 let service = current
                     .service
@@ -911,6 +941,9 @@ impl Reconciler {
                 self.endpoints
                     .replace(&endpoints.name_any(), &PostParams::default(), &endpoints)
                     .await?;
+            }
+            ProjectionTarget::NodeAccess(kind) => {
+                self.access.fence(kind, &current.node_access, owner).await?;
             }
         }
         Ok(())

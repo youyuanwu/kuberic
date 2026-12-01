@@ -1,5 +1,5 @@
 use crate::{err, Result};
-use fube_ra::protocol::{GenerationHeader, GenerationNumber, NodeInstance, PartitionId};
+use fube_ra::protocol::{GenerationHeader, GenerationNumber, PartitionId};
 use fubst::serde::Guid;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -11,59 +11,55 @@ use std::{
     time::Duration,
 };
 
+use kuberic_api::FrozenCohort;
+pub use kuberic_fm::{Fm, Identity, Placement};
+
+pub const RUN_ROOT: &str = "/run/fube";
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct Identity {
-    pub id: String,
-    pub instance: u64,
+pub struct AuthorityBinding {
+    pub cohort: FrozenCohort,
+    pub pod_uid: String,
 }
 
-impl Identity {
-    pub fn native(&self) -> Result<NodeInstance> {
-        if self.id.is_empty()
-            || self.id.len() > 32
-            || self.instance == 0
-            || !self.id.bytes().all(|value| value.is_ascii_hexdigit())
+impl AuthorityBinding {
+    fn validate(&self, config: &Config) -> Result<()> {
+        let native = self.cohort.fm_config().map_err(err)?;
+        let index = self
+            .cohort
+            .bindings
+            .iter()
+            .position(|binding| binding.pod_uid == self.pod_uid)
+            .ok_or("Node authority Pod is not in the original cohort")?;
+        let allocation = &self.cohort.allocation;
+        if config.deployment != allocation.deployment
+            || config.name != allocation.nodes[index].pod_name
+            || config.node != native.nodes[index]
+            || config.fm != native.fm
+            || config.peers
+                != native
+                    .nodes
+                    .iter()
+                    .enumerate()
+                    .filter(|(peer, _)| *peer != index)
+                    .map(|(_, node)| node.clone())
+                    .collect::<Vec<_>>()
+            || config.partition != allocation.partition
+            || config.package != Path::new(&allocation.spec.package_path)
+            || config.application != allocation.spec.service.application
+            || config.package_version_instance != allocation.spec.service.package_version_instance
+            || config.parameters != self.cohort.node_parameters(index).map_err(err)?
+            || config
+                .run_directory
+                .file_name()
+                .and_then(|name| name.to_str())
+                != Some(&self.pod_uid)
         {
-            return Err("invalid exact Node identity".into());
-        }
-        let id = u128::from_str_radix(&self.id, 16).map_err(err)?;
-        if id == 0 {
-            return Err("Node ID must be nonzero".into());
-        }
-        Ok(NodeInstance {
-            id: id.to_le_bytes(),
-            instance: self.instance,
-        })
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Placement {
-    pub identity: Identity,
-    pub address: SocketAddrV4,
-    pub replica_id: i64,
-    pub replica_instance: i64,
-}
-
-impl Placement {
-    fn validate(&self) -> Result<()> {
-        self.identity.native()?;
-        address(self.address)?;
-        if self.replica_id < 0 || self.replica_instance <= 0 {
-            return Err("invalid original replica identity".into());
+            return Err("Node authority configuration changed original Pod, native identity or application bindings".into());
         }
         Ok(())
     }
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Fm {
-    pub identity: Identity,
-    pub address: SocketAddrV4,
-    pub generation: i64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -90,6 +86,8 @@ pub struct Config {
     pub shutdown_timeout_ms: u64,
     #[serde(default = "progress_query_wait_ms")]
     pub remote_replica_progress_query_wait_ms: u32,
+    /// Absent only for the standalone native driver, which has no KubericSet.
+    pub authority: Option<Box<AuthorityBinding>>,
 }
 
 fn progress_query_wait_ms() -> u32 {
@@ -124,6 +122,50 @@ fn absolute(path: &Path) -> bool {
 }
 
 impl Config {
+    pub fn for_cohort(cohort: &FrozenCohort, index: usize) -> anyhow::Result<Self> {
+        use anyhow::Context;
+        let fm = cohort.fm_config()?;
+        let allocation = &cohort.allocation;
+        let node = fm.nodes.get(index).context("foreign Node index")?;
+        let binding = cohort
+            .bindings
+            .get(index)
+            .context("missing original Pod binding")?;
+        let config = Self {
+            schema_version: 1,
+            deployment: allocation.deployment.clone(),
+            name: allocation.nodes[index].pod_name.clone(),
+            node: node.clone(),
+            fm: fm.fm,
+            peers: fm
+                .nodes
+                .iter()
+                .enumerate()
+                .filter(|(peer, _)| *peer != index)
+                .map(|(_, peer)| peer.clone())
+                .collect(),
+            partition: allocation.partition.clone(),
+            target: 3,
+            minimum: 2,
+            package: PathBuf::from(&allocation.spec.package_path),
+            application: allocation.spec.service.application.clone(),
+            package_version_instance: allocation.spec.service.package_version_instance,
+            parameters: cohort.node_parameters(index)?,
+            run_directory: PathBuf::from(RUN_ROOT)
+                .join(&allocation.deployment)
+                .join(&binding.pod_uid),
+            startup_timeout_ms: 30_000,
+            shutdown_timeout_ms: 20_000,
+            remote_replica_progress_query_wait_ms: 30_000,
+            authority: Some(Box::new(AuthorityBinding {
+                cohort: cohort.clone(),
+                pod_uid: binding.pod_uid.clone(),
+            })),
+        };
+        config.validate().map_err(anyhow::Error::msg)?;
+        Ok(config)
+    }
+
     pub fn control_profile(&self) -> fube_node::control::ingress::Profile {
         fube_node::control::ingress::Profile::Stateful {
             target: self.target,
@@ -235,6 +277,9 @@ impl Config {
         if bytes > 16 * 1024 {
             return Err("application parameter budget exceeded".into());
         }
+        if let Some(authority) = &self.authority {
+            authority.validate(self)?;
+        }
         Ok(())
     }
 
@@ -302,7 +347,7 @@ mod tests {
             config.minimum = minimum;
             config.peers.resize(peers, baseline.peers[0].clone());
             config.run_directory = root.path().join("not-acquired");
-            let error = crate::run(config.clone(), std::future::pending())
+            let error = crate::run(config.clone(), std::future::pending(), None)
                 .await
                 .unwrap_err();
             assert!(error.contains("original three-Node"), "{error}");

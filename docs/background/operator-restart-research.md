@@ -255,6 +255,10 @@ do not add a grant file, grant ConfigMap or PV. This does not copy CNPG's
 PostgreSQL promotion, primary Lease or shutdown rules into RA. CNPG instances
 can also patch Cluster status; Kuberic deliberately retains the reconciler as
 the sole authority writer and gives its Node adapter read-only API access.
+CNPG also has its operator manage the instance ServiceAccount, Role and
+RoleBinding ([creation/reconciliation calls](https://github.com/cloudnative-pg/cloudnative-pg/blob/8f824a4aa60050ab0b85c48fdb4d32452ef4e3db/internal/controller/cluster_create.go#L77-L90)).
+Kuberic follows that per-parent provisioning pattern for every KubericSet,
+while deliberately omitting CNPG's status and Lease permissions.
 API observation cannot replace native session/generation fencing, actual
 completion, or the remaining external-FM recovery contracts.
 
@@ -272,7 +276,7 @@ This describes the pre-recovery implementation, not the proposed durable
 schema. The existing KubericSet is an appropriate place for minimum authority,
 but its fields and write ordering are not yet a safe recovery contract:
 
-- [CRD status](../../kuberic-operator/src/crd.rs#L208-L233) contains allocation,
+- [CRD status](../../kuberic-api/src/crd.rs) contains allocation,
   bindings and observed phase/endpoint/configuration/switchover information.
   Active membership, fresh repair incarnations, pending commands and replay
   fences also live in [FM memory](../../kuberic-fm/src/state.rs).

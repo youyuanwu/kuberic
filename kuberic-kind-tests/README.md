@@ -70,13 +70,22 @@ The deterministic staggered-shutdown journey instead runs the library
 `Reconciler` and original reconciler-controlled `ProcessFm` inside its Job, so it can pause
 effects at a precise teardown boundary without production scheduling hooks.
 Workload Pods run
-the actual fube runner and `hosting-local-app` stateful/data-replicator package.
+Kuberic's own Node host over fube libraries and the `hosting-local-app` stateful/data-replicator package.
 Original Node/RA and replica links use concrete Pod IPs, not translated host
 ports. Node-to-FM discovery uses the owned stable ClusterIP Service and
 owner-fenced EndpointSlice to the operator's separately bound Pod-IP listener.
 Application traffic uses the primary ClusterIP Service.
 The archived control-plane/worker layout is retained; the shorter kubelet sync
 period keeps initial ConfigMap projection skew within the runner startup budget.
+
+The `node-authority` journey checks the standard access path. Each original Node must
+report a checked API observation while alive. A read-only probe inside each Pod
+uses its actual projected credentials to get/list/watch only the named parent
+and verifies denial of another parent, dry-run status writes, child reads and
+Lease access. The ordinary driver still cannot mutate workload resources.
+The journey performs the sample write/read and normal teardown; the host checks
+that owned ServiceAccount/Role/RoleBinding objects disappear as well. This does
+not qualify FM reconnect, takeover or operator restart.
 
 The healthy journey checks native final-configuration publication, exact primary
 selection, a quorum-acknowledged write and readback through the Service, then

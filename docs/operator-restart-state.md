@@ -25,11 +25,15 @@ The leader's authority writer is the sole writer of the fields below.
 Diagnostic updates preserve them; administrative target requests do not
 overwrite an already accepted transition.
 
-For proposed restart support, a Kuberic-owned Node adapter reads/watches that
+A Kuberic-owned Node adapter reads/watches that
 same object with read-only Kubernetes credentials and explicitly supplies its
 validated owner to fube's local admission hook. It does not elect an FM, write
 status or receive authority from a TCP connection. This follows CNPG's
-instance-side API observation, not its PostgreSQL promotion policy.
+instance-side API observation, not its PostgreSQL promotion policy. The operator
+manages exact-parent read-only access and its fenced cleanup for every KubericSet.
+`kuberic-api` supplies the shared schema/canonical validation.
+This adds no recovery authority or per-Node grant record and does not enable
+operator restart.
 
 Three classes of value have different meanings:
 
@@ -659,7 +663,7 @@ The decisions above were checked against:
 
 - [FM state, command construction, completion, loss and repair](../kuberic-fm/src/state.rs).
 - [Immutable service/profile and generation construction](../kuberic-fm/src/config.rs).
-- [Existing KubericSet allocation, status and teardown types](../kuberic-operator/src/crd.rs).
+- [Shared KubericSet allocation, status and teardown types](../kuberic-api/src/crd.rs).
 - [Current handoff/routing reconciliation](../kuberic-operator/src/plan.rs#L562-L700).
 - [Native deletion and physical-cleanup gates](../kuberic-operator/src/teardown.rs).
 - [Cleanup receipt predicate](../kuberic-operator/src/process.rs)

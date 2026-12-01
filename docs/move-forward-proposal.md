@@ -467,8 +467,8 @@ authorization policy or recovery opt-in; Kuberic's restart refusal is unchanged.
 See the [upstream primitive's exact scope](../fube/docs/cluster/MinimalFmCluster.md#owner-authorized-fm-successor-primitive).
 
 **Selected integration: direct Kubernetes observation, not grant files.** The
-`node_authority::NodeAuthority` library now pins the original cohort/Pod UID,
-validates canonical authority with the existing checked view, and re-reads the
+`kuberic_node::observer::NodeAuthority` pins the original cohort/Pod UID,
+validates canonical authority through shared `kuberic-api`, and re-reads the
 parent before each explicit local grant. It retains a bounded owner high-water
 mark and exact pending attempt, including an ambiguous local reply. New grants
 require stable full 3/2 membership; bootstrap, teardown/cleanup-only, repair,
@@ -477,23 +477,31 @@ in-flight intent and same-holder generation-round recovery remain blocked.
 Kuberic now owns the `kuberic-node` host crate and its configuration, native
 session/process composition and `kuberic_node::authority` delivery boundary.
 It uses fube Node/RA/RAP/Hosting, ingress and transport libraries directly, not
-the standalone `fube-node-runner`. The operator package builds
+the standalone `fube-node-runner`. The node crate also builds
 `kuberic-node-host`, retaining the existing supervisor and positive cleanup-report
 boundary. No upstream runner hook is needed; shared native successor fencing
 remains in fube.
 
 The mockable interface, bounded request channel, deadlines and retry policy
-belong to Kuberic. `run_with_authority` can compose the independent API observer
+belong to Kuberic. `observer::run_host` composes the independent API observer
 with its original live Node without API I/O on the native drive loop.
 Startup-only authorization does not authorize later operator owners.
 Mock-backed adapter tests record effects and inject API failures; host tests
 exercise actual native exact-grant checks and channel cancellation.
 
-These are library seams, not deployed integration. The original Node supervisor
-now launches the owned host without this channel. Scoped read-only API
-credentials, name-filtered watch/requeues, observer integration and candidate
-sessions remain to be implemented. Current Pods have no API token. No grant file,
-grant ConfigMap, PV/PVC or Kubernetes dependency in fube is introduced.
+The deployed observer/access integration is the only KubericSet path. The operator
+owns the per-set ServiceAccount/Role/RoleBinding and explicitly projects read-only credentials;
+list/watch use the exact parent-name field selector. Access resources participate
+in child CAS barriers and positive-cleanup ordering. The supervisor forwards only
+the required UID/API environment; the host inherits stdout/stderr without a
+supervisor relay. There is no opt-in
+or older token-free compatibility mode. Standalone native process tests use the
+native driver without a Kubernetes binding; they do not model API observation.
+Mock tests cover stale events, watch expiration, API outages, access drift,
+frozen bindings and owner barriers. The isolated KinD authority journey verifies
+the three actual Node observers, scoped credentials, data use and cleanup.
+Candidate sessions/takeover remain unimplemented. No grant file, grant ConfigMap,
+PV/PVC or Kubernetes dependency in fube is introduced.
 
 Work against fube's supported external-Node profile, not its local FM manager.
 The [R1-R6 contract](operator-restart-state.md#5-reconstruction-contract-required-from-fube)
@@ -519,7 +527,7 @@ proof that all composed closure cuts are qualified.
 
 The authority-delivery policy is the Node adapter's direct validation of
 KubericSet authority, with the reconciler remaining its sole writer. Before
-enabling recovery, define its explicit opt-in/version and qualify wrong/reused
+enabling recovery, define its supported profile/version and qualify wrong/reused
 parent UIDs, stale watches, API outages, exact local authorization, pending-grant
 owner changes and partial handover. Later generation rounds must also match
 committed authority. Neither a greater integer, a remote advertisement nor a

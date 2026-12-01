@@ -1,11 +1,10 @@
 use std::sync::Mutex;
+use std::time::Duration;
 
 use kube::{api::PostParams, Api, ResourceExt};
 use kuberic_node::authority::{FmSession, LocalAuthority, Snapshot};
-use kuberic_operator::{
-    node_authority::{Authorization, NodeAuthority},
-    FrozenCohort, KubericSet, Teardown, TeardownStage,
-};
+use kuberic_node::observer::{Authorization, NodeAuthority};
+use kuberic_operator::{FrozenCohort, KubericSet, Teardown, TeardownStage};
 use kuberic_tests::controller::{api::Kind, spec, Fixture, NAME, NAMESPACE};
 
 struct LocalState {
@@ -342,6 +341,7 @@ async fn bootstrap_cleanup_and_same_holder_generation_rounds_do_not_gain_authori
         } else {
             fixture.serving().await;
         }
+
         let (mut authority, local) = adapter(&fixture).await;
         authority.observe().await.unwrap();
         let mut set = if fault == 2 {
@@ -377,4 +377,126 @@ async fn bootstrap_cleanup_and_same_holder_generation_rounds_do_not_gain_authori
         assert!(local.grants().is_empty());
         fixture.api.check();
     }
+}
+
+async fn wait_for(ready: impl Fn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !ready() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn scoped_watch_wakes_direct_validation_and_stale_events_cannot_rewind_a_grant() {
+    let fixture = Fixture::new().await;
+    fixture.serving().await;
+    let before = fixture.set().await;
+    let cohort = before.status.as_ref().unwrap().cohort().unwrap();
+    let local = RecordingLocal::new(&cohort);
+    let mut authority = NodeAuthority::new(
+        fixture.api.node_client(NAMESPACE, NAME),
+        cohort.clone(),
+        &cohort.bindings[0].pod_uid,
+    )
+    .unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let observe = authority.run(
+        &local,
+        async { stopped.await.unwrap() },
+        Duration::from_secs(30),
+    );
+    let scenario = async {
+        wait_for(|| !fixture.api.watch_requests().is_empty()).await;
+        assert!(local.grants().is_empty());
+        let current = successor(&fixture).await;
+        wait_for(|| !local.grants().is_empty()).await;
+        let grants = local.grants();
+        let owner = &current
+            .status
+            .as_ref()
+            .unwrap()
+            .native_authority
+            .as_ref()
+            .unwrap()
+            .owner;
+        assert_eq!(grants[0].1.source.instance, owner.instance);
+        assert_eq!(grants[0].1.generation.generation, owner.generation);
+        fixture
+            .api
+            .stale_watch(NAMESPACE, NAME, serde_json::to_value(before).unwrap());
+        wait_for(|| local.grants().len() > grants.len()).await;
+        assert!(local.grants().iter().all(|grant| grant == &grants[0]));
+        assert!(fixture
+            .api
+            .watch_requests()
+            .iter()
+            .all(|selector| selector == &format!("metadata.name={NAME}")));
+        assert_eq!(fixture.set().await, current);
+        stop.send(()).unwrap();
+    };
+    let (observed, ()) = tokio::join!(observe, scenario);
+    observed.unwrap();
+    fixture.api.check();
+}
+
+#[tokio::test]
+async fn api_outage_blocks_new_grants_and_watch_expiration_requeues_without_resetting_native_state()
+{
+    let fixture = Fixture::new().await;
+    fixture.serving().await;
+    let (mut original, local) = adapter(&fixture).await;
+    let scope = original.observe().await.unwrap();
+    assert_eq!(
+        original.authorize(&scope, &local).await.unwrap(),
+        Authorization::Current
+    );
+    let cohort = fixture.set().await.status.unwrap().cohort().unwrap();
+    let mut authority = NodeAuthority::new(
+        fixture.api.node_client(NAMESPACE, NAME),
+        cohort.clone(),
+        &cohort.bindings[0].pod_uid,
+    )
+    .unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let observe = authority.run(
+        &local,
+        async { stopped.await.unwrap() },
+        Duration::from_millis(20),
+    );
+    let scenario = async {
+        wait_for(|| !fixture.api.watch_requests().is_empty()).await;
+        let watches = fixture.api.watch_requests().len();
+        let mut next = fixture.set().await;
+        let owner = &mut next
+            .status
+            .as_mut()
+            .unwrap()
+            .native_authority
+            .as_mut()
+            .unwrap()
+            .owner;
+        owner.holder_id = uuid::Uuid::new_v4().to_string();
+        owner.instance += 1;
+        owner.generation += 1;
+        let before = local.snapshot().await.unwrap();
+        fixture.api.set_read_failure(Some(503));
+        write_status(&fixture, &next).await;
+        wait_for(|| fixture.api.failed_reads() > 0).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(local.grants().is_empty());
+        assert_eq!(local.snapshot().await.unwrap(), before);
+        fixture.api.fail_next_watch(410);
+        fixture.api.set_read_failure(None);
+        wait_for(|| !local.grants().is_empty() && fixture.api.watch_requests().len() > watches)
+            .await;
+        assert_eq!(local.grants()[0].0, before.fm);
+        assert_eq!(local.snapshot().await.unwrap(), before);
+        stop.send(()).unwrap();
+    };
+    let (observed, ()) = tokio::join!(observe, scenario);
+    observed.unwrap();
+    fixture.api.check();
 }

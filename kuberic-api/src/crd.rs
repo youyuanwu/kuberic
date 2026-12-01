@@ -69,13 +69,13 @@ pub struct FmAuthority {
 }
 
 impl FmAuthority {
-    pub(crate) fn discovery(&self) -> Result<Option<SocketAddrV4>> {
+    pub fn discovery(&self) -> Result<Option<SocketAddrV4>> {
         match (&self.address, &self.service_uid) {
             (None, None) => Ok(None),
             (Some(address), Some(uid)) => {
                 let address: SocketAddrV4 = address.parse()?;
                 ensure!(
-                    crate::plan::component(uid)
+                    crate::component(uid)
                         && address.port() != 0
                         && !address.ip().is_unspecified()
                         && !address.ip().is_multicast()
@@ -88,7 +88,7 @@ impl FmAuthority {
         }
     }
 
-    pub(crate) fn same_seed(&self, other: &Self) -> bool {
+    pub fn same_seed(&self, other: &Self) -> bool {
         self.id == other.id
             && self.instance == other.instance
             && self.generation == other.generation
@@ -162,6 +162,20 @@ pub struct FrozenCohort {
 }
 
 impl FrozenCohort {
+    pub fn node_parameters(&self, index: usize) -> Result<Vec<(String, String)>> {
+        let binding = self
+            .bindings
+            .get(index)
+            .context("foreign Node parameter index")?;
+        let mut parameters = self.allocation.spec.parameters.clone();
+        parameters.insert("TargetReplicaSetSize".into(), "3".into());
+        parameters.insert("MinReplicaSetSize".into(), "2".into());
+        Ok(parameters
+            .into_iter()
+            .map(|(name, value)| (name, value.replace("{node_ip}", &binding.ip)))
+            .collect())
+    }
+
     pub fn fm_config(&self) -> Result<kuberic_fm::Config> {
         ensure!(
             self.bindings.len() == 3 && self.allocation.nodes.len() == 3,
@@ -367,7 +381,7 @@ pub struct NativeAuthorityV1 {
 }
 
 impl NativeAuthorityV1 {
-    pub(crate) fn initial(holder_id: String, allocation: &Allocation) -> Self {
+    pub fn initial(holder_id: String, allocation: &Allocation) -> Self {
         Self {
             schema_version: 1,
             owner: NativeOwner {
@@ -381,7 +395,7 @@ impl NativeAuthorityV1 {
         }
     }
 
-    pub(crate) fn update(&mut self, projection: &kuberic_fm::AuthorityProjection) {
+    pub fn update(&mut self, projection: &kuberic_fm::AuthorityProjection) {
         self.members = projection
             .completed
             .as_ref()

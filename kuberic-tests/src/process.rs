@@ -125,7 +125,7 @@ fn build_binaries() -> Result<Binaries> {
     let mut artifacts = build(root, "fube/Cargo.toml", &targets)?;
     let mut owned = Vec::new();
     if node.is_none() {
-        owned.push(("kuberic-operator", "kuberic-node-host"));
+        owned.push(("kuberic-node", "kuberic-node-host"));
     }
     if fm.is_none() {
         owned.push(("kuberic-fm", "kuberic-fm"));

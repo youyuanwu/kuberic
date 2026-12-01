@@ -5,8 +5,9 @@
 
 pub mod authority;
 pub mod config;
+pub mod observer;
 
-pub use config::{Config, Fm, Identity, Placement};
+pub use config::{AuthorityBinding, Config, Fm, Identity, Placement, RUN_ROOT};
 use fube_hosting::local::{Activation, NodeContext, Options};
 use fube_local_host::manifest::Package;
 use fube_node::{
@@ -731,22 +732,8 @@ fn channel_loss(
 
 /// Run once. Losing an admitted session never reconnects or grants promotion;
 /// the original owner stays alive until the caller requests local shutdown.
-pub async fn run(config: Config, stop: impl Future<Output = Result<()>>) -> Result<Outcome> {
-    run_inner(config, stop, None).await
-}
-
-/// Compose a Node-local authority consumer before startup. The independent
-/// observer owns API I/O; this host applies its exact requests to the live Node.
-/// A grant alone does not admit a session or enable takeover.
-pub async fn run_with_authority(
-    config: Config,
-    stop: impl Future<Output = Result<()>>,
-    authority: authority::Requests,
-) -> Result<Outcome> {
-    run_inner(config, stop, Some(authority)).await
-}
-
-async fn run_inner(
+/// The standalone native driver supplies no Kubernetes authority consumer.
+pub async fn run(
     config: Config,
     stop: impl Future<Output = Result<()>>,
     mut authority: Option<authority::Requests>,

@@ -4,6 +4,8 @@
 versioned C/T/repair authority and use reconciler-controlled native acceptance.
 Stable FM discovery and explicit advertised/bound listener separation are
 implemented for fresh lifetimes, together with mutable child writer barriers.
+All KubericSet lifetimes run the read-only Node authority observer with
+operator-managed scoped credentials.
 Cross-session native recovery remains unimplemented. This addresses GAP-01 in the
 [feature-parity tracker](feature-parity.md). Current deployments remain subject
 to the [existing restart contract](../kuberic-operator/README.md#restart-and-shutdown-contract).
@@ -27,7 +29,8 @@ Node PV is part of this design.
 Retain SF's exact configuration epochs, membership and native completion
 barriers. A separate FM-state CRD is not the default design. Persist new
 authority before issuing its effects, not every intermediate observation or
-callback. Node-side observation/admission integration remains proposed.
+callback. Node-side API observation/local authorization is implemented;
+cross-session native admission remains gated.
 
 Follow ordinary SF FM's persisted-partition-state and retry model. Do not copy
 its storage engine, implement a second replicated database, or treat every
@@ -371,6 +374,14 @@ no status, child-resource or Lease write permission. Unlike CNPG's broader
 instance controller, it is not another status writer or PostgreSQL-style
 primary-election actor.
 
+Node authority observation is required, with no opt-in flag or compatibility
+mode. Following CNPG, the
+operator creates the per-set ServiceAccount, exact-parent Role and RoleBinding
+before Pods. Automatic token mounting stays disabled; the Pod explicitly
+projects the rotating token, namespace and cluster CA. Access children carry the
+same owner/writer CAS fences as other mutable projections and are deleted after
+positive original-Node cleanup.
+
 Use initial list/watch and requeues to wake the adapter; directly read and
 validate the parent before applying a new local authorization. Observations
 and authorization effects are separate steps. Match the schema, lifetime,
@@ -457,9 +468,9 @@ The required live-owner handover sequence is:
 
 This specifies R1/R2 obligations plus Kuberic's Kubernetes authority consumer,
 not a new private reliability RPC or an implemented runner recovery path.
-The first library slice now provides `node_authority::NodeAuthority` with
+The implemented `kuberic_node::observer::NodeAuthority` provides
 separate observation and explicit authorization. It pins the original cohort
-and Pod UID, reuses the checked authority view, and directly re-reads the parent
+and Pod UID, reuses `kuberic-api`'s canonical validation, and directly re-reads the parent
 at the effect boundary. It retains an owner high-water mark and freezes the exact
 local attempt before awaiting its response; an ambiguous response permits only
 an exact retry until actual native admission is observed. Its initial grant
@@ -468,19 +479,24 @@ Same-holder generation rounds also remain unsupported.
 
 Kuberic's `kuberic-node` crate now owns Node configuration, native transport/process
 composition and positive local cleanup over fube's shared native libraries.
-The operator package's `kuberic-node-host` executable replaces the standalone
+The node crate's `kuberic-node-host` executable replaces the standalone
 fube runner while preserving the original supervisor/report boundary. There is
 no fube runner dependency or upstream owner hook.
 
 Kuberic owns the mockable interface, bounded channel, deadlines and retry
-semantics in `kuberic_node::authority`. Its `run_with_authority` library entry
+semantics in `kuberic_node::authority`. Its `observer::run_host` library entry
 point composes the independent observer with the live original Node without
 Kubernetes I/O on the native drive loop. Configuring the consumer before startup
 does not preauthorize unknown future owners.
 
-This does not wire the deployed authority observer, API credentials, name-filtered
-watch/requeue loop or a candidate listener, and it does not negotiate takeover.
-Current workload Pods still lack API credentials. This is an
+The host runs that name-filtered watch/requeue loop with scoped
+projected credentials; the supervisor explicitly forwards the checked UID/API
+environment; the host inherits stdout/stderr without blocking supervisor log
+forwarding. Backpressure tests qualify signal forwarding and bounded failure when
+a child cannot stop. Mock tests qualify read/effect boundaries and
+watch/API failures. The isolated KinD authority journey qualifies all three actual
+Node consumers, credential restrictions, normal data use and positive cleanup.
+There is still no candidate listener or negotiated takeover. This is an
 adaptation for the external-FM profile, not SF empty-store rebuild: C/T remains
 authoritative throughout.
 
@@ -769,7 +785,7 @@ FM policy and durable reconciliation, treating these upstream contracts as
 explicit recovery gates rather than adopting fube's local FM manager.
 
 The pinned fube baseline is
-`c31dc164fb6651e153f37d0041a458143ea52a74`. It has live-session generation/LFUM
+`d69932b11bd529a858a7b45eef8179f127e2f2dc`. It has live-session generation/LFUM
 machinery and the shared owner-authorized successor primitive, but its
 [documented scope](../fube/docs/cluster/ExternalFmContainerNode.md#ordinary-fm-lfum-status)
 explicitly does not make that startup recovery or production FM rebuild.
@@ -871,9 +887,9 @@ Operator restart and native takeover remain unsupported.
    Do not turn local session caches into recovery authority or add a separate
    FM-state CRD/general journal. Keep current restart refusal until native
    recovery exists.
-2. **Node-side authority and native handover:** integrate the Kuberic-owned
-   observer/read-only RBAC into the owned Node host, then
-   qualify candidate sessions and fenced FM-only reconnect with all original
+2. **Node-side authority and native handover:** retain the implemented
+   observer/read-only RBAC and owned-host integration, then qualify candidate
+   sessions and fenced FM-only reconnect with all original
    Nodes alive. Include stale/API-unavailable observations, wrong parent UID,
    owner changes during a pending grant, partial handover and old live sockets.
    Do not add a grant file/PV or enable recovery ahead of the native contract.

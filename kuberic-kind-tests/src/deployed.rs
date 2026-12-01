@@ -99,6 +99,34 @@ pub async fn run(scenario: Scenario) -> Result<()> {
         .and_then(|status| status.native_authority.as_ref())
         .context("missing discovery owner")?
         .owner;
+    if scenario == Scenario::NodeAuthority {
+        println!(
+            "{}",
+            serde_json::json!({
+                "event": "node_authority_ready", "set_uid": uid, "cohort": cohort,
+            })
+        );
+        let proof = Api::<ConfigMap>::namespaced(client.clone(), &namespace);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(proof) = proof.get_opt("node-access-proven").await? {
+                ensure!(
+                    proof.data.as_ref().and_then(|data| data.get("setUid")) == Some(&uid),
+                    "Node access proof changed original lifetime"
+                );
+                break;
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "Node credentials were not verified"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        println!(
+            "{}",
+            serde_json::json!({"event": "node_authority_access", "set_uid": uid, "read_only": true})
+        );
+    }
     ensure!(
         discovery.uid() == cohort.allocation.fm.service_uid
             && discovery.spec.as_ref().is_some_and(|spec| {

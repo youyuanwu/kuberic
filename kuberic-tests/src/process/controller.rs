@@ -171,6 +171,9 @@ impl Supervisor {
                 .to_path_buf();
             config.run_directory = self.root.path().join("run").join(relative);
             config.package = self.package.clone();
+            // Kubernetes stays in-process in this fixture; the child drives only
+            // native execution. Watch and real-Pod tests cover API observation.
+            config.authority = None;
             config.validate().unwrap();
             fs::create_dir_all(config.run_directory.parent().unwrap()).unwrap();
             let path = self.root.path().join(format!("{uid}.json"));

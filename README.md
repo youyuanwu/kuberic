@@ -7,9 +7,16 @@ Kuberic is being rebuilt on top of [fube](fube/). The initial implementation is
 `kuberic-node` is Kuberic's own Node-host library. It owns fixed original 3/2
 configuration, native-session driving and positive process/resource cleanup,
 using fube's Node/RA/RAP/Hosting, ingress and transport libraries directly.
-The operator package supplies its `kuberic-node-host` executable and the existing
-`kuberic-node` process supervisor. Kuberic does not depend on fube's standalone
+The node crate also supplies the `kuberic-node-host` executable; the operator
+package supplies the existing `kuberic-node` process supervisor.
+Kuberic does not depend on fube's standalone
 `fube-node-runner`; its native reliability engine remains shared, not reimplemented.
+
+`kuberic-api` shares the KubericSet schema and canonical authority validation
+between controller and Node consumers. Every KubericSet gets parent-scoped
+read-only API access and its Node hosts observe Kubernetes directly. There is
+no token-free compatibility mode or opt-in flag. This does **not** enable
+operator restart or native session takeover.
 
 ## Current scope
 

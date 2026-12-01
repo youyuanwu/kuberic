@@ -1,10 +1,13 @@
 //! Read-only parent authority consumption; no owner claims or FM policy.
 
+use crate::authority::{FmSession, LocalAuthority, NodeInstance};
 use anyhow::{ensure, Context, Result};
+use futures_util::StreamExt;
 use kube::{Api, Client, ResourceExt};
-use kuberic_node::authority::{FmSession, LocalAuthority, NodeInstance};
+use kube_runtime::watcher;
+use std::{future::Future, time::Duration};
 
-use crate::{authority::AuthorityView, FrozenCohort, KubericSet, NativeOwner};
+use kuberic_api::{validate_authority, FrozenCohort, KubericSet, NativeOwner};
 
 #[derive(Clone, Debug)]
 pub struct Observation {
@@ -45,12 +48,12 @@ impl NodeAuthority {
         let mut pods = std::collections::BTreeSet::new();
         let mut maps = std::collections::BTreeSet::new();
         ensure!(
-            crate::plan::component(&cohort.allocation.resource_uid)
-                && crate::plan::component(&cohort.allocation.resource_name)
-                && crate::plan::component(&cohort.allocation.namespace)
+            kuberic_api::component(&cohort.allocation.resource_uid)
+                && kuberic_api::component(&cohort.allocation.resource_name)
+                && kuberic_api::component(&cohort.allocation.namespace)
                 && cohort.bindings.iter().all(|binding| {
-                    crate::plan::component(&binding.pod_uid)
-                        && crate::plan::component(&binding.config_map_uid)
+                    kuberic_api::component(&binding.pod_uid)
+                        && kuberic_api::component(&binding.config_map_uid)
                         && pods.insert(&binding.pod_uid)
                         && maps.insert(&binding.config_map_uid)
                 }),
@@ -81,7 +84,7 @@ impl NodeAuthority {
     }
 
     fn validate(&self, set: &KubericSet) -> Result<NativeOwner> {
-        AuthorityView::new(set)?;
+        validate_authority(set)?;
         let status = set
             .status
             .as_ref()
@@ -112,11 +115,7 @@ impl NodeAuthority {
     }
 
     pub async fn observe(&mut self) -> Result<Observation> {
-        let set = self
-            .sets
-            .get(&self.cohort.allocation.resource_name)
-            .await
-            .context("reading canonical Node authority")?;
+        let set = self.read_parent().await?;
         let owner = self.validate(&set)?;
         self.observed_owner = Some(owner.clone());
         Ok(Observation {
@@ -138,11 +137,7 @@ impl NodeAuthority {
             "Node authority observation belongs to another original owner"
         );
         let live = local.snapshot().await.map_err(anyhow::Error::msg)?;
-        let set = self
-            .sets
-            .get(&self.cohort.allocation.resource_name)
-            .await
-            .context("revalidating canonical Node authority before authorization")?;
+        let set = self.read_parent().await?;
         let owner = self.validate(&set)?;
         self.observed_owner = Some(owner.clone());
         ensure!(
@@ -214,4 +209,137 @@ impl NodeAuthority {
             .context("applying exact local Node authorization")?;
         Ok(Authorization::Granted)
     }
+
+    async fn read_parent(&self) -> Result<KubericSet> {
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            self.sets.get(&self.cohort.allocation.resource_name),
+        )
+        .await
+        .context("canonical Node authority read timed out")?
+        .context("reading canonical Node authority")
+    }
+
+    pub async fn reconcile(&mut self, local: &impl LocalAuthority) -> Result<Authorization> {
+        let observation = self.observe().await?;
+        self.authorize(&observation, local).await
+    }
+
+    /// Watch events are wakeups only; every attempted grant directly reads the
+    /// canonical parent again. Errors block grants, never terminate applications.
+    pub async fn run(
+        &mut self,
+        local: &impl LocalAuthority,
+        stop: impl Future<Output = ()>,
+        requeue: Duration,
+    ) -> Result<()> {
+        ensure!(
+            (Duration::from_millis(20)..=Duration::from_secs(60)).contains(&requeue),
+            "invalid Node authority requeue interval"
+        );
+        let config = watcher::Config::default().fields(&format!(
+            "metadata.name={}",
+            self.cohort.allocation.resource_name
+        ));
+        let mut events = watcher(self.sets.clone(), config.clone()).boxed();
+        let mut timer = tokio::time::interval(requeue);
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut previous = None;
+        tokio::pin!(stop);
+        loop {
+            tokio::select! {
+                biased;
+                () = &mut stop => return Ok(()),
+                _ = timer.tick() => {}
+                event = events.next() => {
+                    let error = match event {
+                        Some(Ok(_)) => None,
+                        Some(Err(error)) => Some(format!("Node authority watch failed: {error}")),
+                        None => {
+                            events = watcher(self.sets.clone(), config.clone()).boxed();
+                            Some("Node authority watch ended; restarting".into())
+                        }
+                    };
+                    if let Some(error) = error {
+                        self.report(&error, &mut previous);
+                        tokio::select! {
+                            () = &mut stop => return Ok(()),
+                            () = tokio::time::sleep(requeue) => {}
+                        }
+                        continue;
+                    }
+                }
+            }
+            let result = tokio::select! {
+                biased;
+                () = &mut stop => return Ok(()),
+                result = self.reconcile(local) => result,
+            };
+            let message = match result {
+                Ok(Authorization::Current) => "native session matches committed owner".into(),
+                Ok(Authorization::Granted) => {
+                    "exact successor negotiation authorized; native admission still required".into()
+                }
+                Err(error) => format!("new Node authorization blocked: {error:#}"),
+            };
+            self.report(&message, &mut previous);
+        }
+    }
+
+    fn report(&self, message: &str, previous: &mut Option<String>) {
+        if previous.as_deref() != Some(message) {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "event": "node_authority_observation",
+                    "set_uid": self.cohort.allocation.resource_uid,
+                    "pod_uid": self.pod_uid,
+                    "message": message,
+                })
+            );
+            *previous = Some(message.into());
+        }
+    }
+}
+
+/// Compose the API consumer and native host in the same original process.
+pub async fn run_host(
+    config: crate::Config,
+    client: Client,
+    stop: impl Future<Output = crate::Result<()>>,
+) -> crate::Result<crate::Outcome> {
+    config.validate()?;
+    let binding = config
+        .authority
+        .as_ref()
+        .ok_or("missing Kubernetes Node authority binding")?;
+    let mut observer =
+        NodeAuthority::new(client, binding.cohort.clone(), &binding.pod_uid).map_err(crate::err)?;
+    let (local, requests) = crate::authority::channel(Duration::from_secs(3))?;
+    let (shutdown, mut stopping) = tokio::sync::watch::channel(false);
+    let native_shutdown = shutdown.clone();
+    let native = async {
+        let stop = async {
+            let result = stop.await;
+            native_shutdown.send_replace(true);
+            result
+        };
+        let result = crate::run(config, stop, Some(requests)).await;
+        shutdown.send_replace(true);
+        result
+    };
+    let observe = observer.run(
+        &local,
+        async move {
+            while !*stopping.borrow_and_update() {
+                if stopping.changed().await.is_err() {
+                    break;
+                }
+            }
+        },
+        Duration::from_secs(1),
+    );
+    let (native, observed) = tokio::join!(native, observe);
+    observed.map_err(crate::err)?;
+    native
 }

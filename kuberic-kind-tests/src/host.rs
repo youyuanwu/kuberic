@@ -338,6 +338,73 @@ impl Cluster {
         Ok(())
     }
 
+    fn verify_node_access(&self, namespace: &str, event: &Value) -> Result<()> {
+        let cohort: kuberic_operator::FrozenCohort =
+            serde_json::from_value(event["cohort"].clone())?;
+        cohort.fm_config()?;
+        ensure!(
+            cohort.allocation.namespace == namespace
+                && event["set_uid"] == cohort.allocation.resource_uid,
+            "Node access probe changed its original lifetime"
+        );
+        let encoded = serde_json::to_string(&cohort)?;
+        for (index, node) in cohort.allocation.nodes.iter().enumerate() {
+            let output = self.kubectl(&[
+                "-n",
+                namespace,
+                "exec",
+                &node.pod_name,
+                "-c",
+                "node",
+                "--",
+                "/opt/fube/kuberic-kind",
+                "probe-node-authority",
+                "--cohort",
+                &encoded,
+                "--node-index",
+                &index.to_string(),
+            ])?;
+            let report: Value = serde_json::from_str(&output)?;
+            ensure!(
+                report["set_uid"] == cohort.allocation.resource_uid
+                    && report["pod_uid"] == cohort.bindings[index].pod_uid
+                    && report["node_id"] == node.node_id
+                    && report["read_only"] == true
+                    && report["scoped_list_watch"] == true,
+                "Node credentials did not prove exact read-only API scope: {report}"
+            );
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                let logs =
+                    self.kubectl(&["-n", namespace, "logs", &node.pod_name, "-c", "node"])?;
+                let observed = logs
+                    .lines()
+                    .filter(|line| line.starts_with('{'))
+                    .map(serde_json::from_str::<Value>)
+                    .collect::<std::result::Result<Vec<_>, _>>()?
+                    .iter()
+                    .any(|event| {
+                        event["event"] == "node_authority_observation"
+                            && event["set_uid"] == cohort.allocation.resource_uid
+                            && event["pod_uid"] == cohort.bindings[index].pod_uid
+                            && event["message"] == "native session matches committed owner"
+                    });
+                if observed {
+                    break;
+                }
+                ensure!(
+                    Instant::now() < deadline,
+                    "original Node did not directly observe its authority: {logs}"
+                );
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            eprintln!("{report}");
+        }
+        self.apply(&json!({"apiVersion": "v1", "kind": "ConfigMap",
+            "metadata": {"name": "node-access-proven", "namespace": namespace},
+            "data": {"setUid": cohort.allocation.resource_uid}}))
+    }
+
     fn wait_for_scenario(&self, namespace: &str, scenario: Scenario) -> Result<()> {
         let application_fault = matches!(
             scenario,
@@ -351,6 +418,7 @@ impl Cluster {
         let mut faults = BTreeMap::<u64, Value>::new();
         let mut restored = std::collections::BTreeSet::new();
         let mut copy_released = false;
+        let mut node_access_verified = false;
         loop {
             let job: Value = serde_json::from_str(
                 &self.kubectl(&["-n", namespace, "get", "job", "driver", "-o", "json"])?,
@@ -360,7 +428,7 @@ impl Cluster {
                 "in-cluster driver failed: {}",
                 job["status"]
             );
-            if application_fault {
+            if application_fault || scenario == Scenario::NodeAuthority {
                 let pods: Value = serde_json::from_str(&self.kubectl(&[
                     "-n",
                     namespace,
@@ -388,7 +456,10 @@ impl Cluster {
                     let logs = self.kubectl(&["-n", namespace, "logs", "job/driver"])?;
                     for line in logs.lines().filter(|line| line.starts_with('{')) {
                         let event: Value = serde_json::from_str(line)?;
-                        if event["event"] == "application_fault_ready" {
+                        if event["event"] == "node_authority_ready" && !node_access_verified {
+                            self.verify_node_access(namespace, &event)?;
+                            node_access_verified = true;
+                        } else if event["event"] == "application_fault_ready" {
                             let cycle = event["cycle"].as_u64().context("fault cycle")?;
                             if !faults.contains_key(&cycle) {
                                 ensure!(
@@ -474,6 +545,16 @@ impl Cluster {
                     && event["resources_absent"] == true
             })
             .context("successful driver omitted final lifecycle verification")?;
+        ensure!(
+            scenario != Scenario::NodeAuthority
+                || node_access_verified
+                    && events
+                        .iter()
+                        .any(|event| event["event"] == "node_authority_access"
+                            && event["set_uid"] == completed["set_uid"]
+                            && event["read_only"] == true),
+            "Node authority journey omitted actual credential-scope verification"
+        );
         if application_fault {
             ensure!(
                 faults.keys().copied().collect::<Vec<_>>() == [0, 1]
@@ -587,7 +668,7 @@ impl Cluster {
             "-n",
             namespace,
             "get",
-            "pods,configmaps,services,kubericsets",
+            "pods,configmaps,services,kubericsets,serviceaccounts,roles,rolebindings",
             "-l",
             "operator.kuberic.io/set-uid",
             "-o",
@@ -977,6 +1058,7 @@ fn scenario_resources(
 ) -> Result<Value> {
     let arguments = match scenario {
         Scenario::Bootstrap => vec!["run"],
+        Scenario::NodeAuthority => vec!["run", "--node-authority"],
         Scenario::DeleteDuringBootstrap => vec!["run", "--early-delete"],
         Scenario::StaggeredShutdown => vec!["run", "--staggered-shutdown"],
         Scenario::PrimaryAppFailover => vec!["run", "--primary-app-failover"],
@@ -986,14 +1068,15 @@ fn scenario_resources(
     };
     let scripted = scenario == Scenario::StaggeredShutdown;
     let mut rules = if scripted {
-        json!([
-            {"apiGroups": ["operator.kuberic.io"], "resources": ["kubericsets", "kubericsets/status", "kubericsets/finalizers"],
-             "verbs": ["get", "list", "create", "update", "patch", "delete"]},
-            {"apiGroups": [""], "resources": ["pods", "pods/finalizers", "configmaps", "services"],
-             "verbs": ["get", "list", "create", "update", "patch", "delete"]},
-            {"apiGroups": ["discovery.k8s.io"], "resources": ["endpointslices"],
-             "verbs": ["get", "list", "create", "update", "delete"]}
-        ])
+        let mut rules = kuberic_operator::deploy::role_rules();
+        rules
+            .as_array_mut()
+            .context("controller RBAC rules")?
+            .push(json!({
+                "apiGroups": ["operator.kuberic.io"], "resources": ["kubericsets"],
+                "verbs": ["create", "delete"]
+            }));
+        rules
     } else {
         json!([
             {"apiGroups": ["operator.kuberic.io"], "resources": ["kubericsets"],
@@ -1104,7 +1187,7 @@ pub fn prepare_image(cluster: &Cluster) -> Result<String> {
             ("kuberic-kind-tests", "kuberic-kind"),
             ("kuberic-operator", "kuberic-operator"),
             ("kuberic-operator", "kuberic-node"),
-            ("kuberic-operator", "kuberic-node-host"),
+            ("kuberic-node", "kuberic-node-host"),
         ],
     )?;
     artifacts.extend(build(
@@ -1188,6 +1271,7 @@ pub fn prepare_image(cluster: &Cluster) -> Result<String> {
             .arg(root().join("kuberic-kind-tests/deploy/Dockerfile"))
             .arg(context.path()),
     )?;
+    eprintln!("KinD qualification images: {base}, {image}");
     checked(Command::new("kind").args(["load", "docker-image", &image, "--name", &cluster.name]))?;
     Ok(image)
 }

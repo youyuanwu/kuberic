@@ -6,8 +6,9 @@ use fube_ra::protocol::{
     ServiceType, VersionInstance,
 };
 use fubst::serde::Guid;
-use kuberic_node::{Fm, Identity, Placement};
+mod types;
 use serde::{Deserialize, Serialize};
+pub use types::{Fm, Identity, Placement};
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

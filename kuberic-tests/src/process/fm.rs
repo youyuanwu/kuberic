@@ -46,6 +46,7 @@ impl Cluster {
         let fm = start(&binaries.fm, &path);
         let configs: Vec<_> = config.nodes.iter().enumerate().map(|(index, placement)| {
             kuberic_node::Config {
+                authority: None,
                 schema_version: 1,
                 deployment: config.deployment.clone(),
                 name: format!("node{}", index + 1),

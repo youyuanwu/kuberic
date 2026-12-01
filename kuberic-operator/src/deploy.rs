@@ -1,6 +1,19 @@
 use anyhow::{ensure, Result};
 use serde_json::{json, Value};
 
+pub fn role_rules() -> Value {
+    json!([
+        {"apiGroups": ["operator.kuberic.io"], "resources": ["kubericsets", "kubericsets/status", "kubericsets/finalizers"],
+         "verbs": ["get", "list", "watch", "update", "patch"]},
+        {"apiGroups": [""], "resources": ["pods", "pods/finalizers", "configmaps", "services", "serviceaccounts"],
+         "verbs": ["get", "list", "watch", "create", "update", "patch", "delete"]},
+        {"apiGroups": ["rbac.authorization.k8s.io"], "resources": ["roles", "rolebindings"],
+         "verbs": ["get", "list", "watch", "create", "update", "delete"]},
+        {"apiGroups": ["discovery.k8s.io"], "resources": ["endpointslices"],
+         "verbs": ["get", "list", "watch", "create", "update", "delete"]}
+    ])
+}
+
 pub fn installation(namespace: &str, image: &str) -> Result<Value> {
     ensure!(
         !namespace.is_empty() && !image.is_empty(),
@@ -11,14 +24,7 @@ pub fn installation(namespace: &str, image: &str) -> Result<Value> {
          "metadata": {"name": "kuberic-operator", "namespace": namespace}},
         {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role",
          "metadata": {"name": "kuberic-operator", "namespace": namespace},
-         "rules": [
-            {"apiGroups": ["operator.kuberic.io"], "resources": ["kubericsets", "kubericsets/status", "kubericsets/finalizers"],
-             "verbs": ["get", "list", "watch", "update", "patch"]},
-            {"apiGroups": [""], "resources": ["pods", "pods/finalizers", "configmaps", "services"],
-             "verbs": ["get", "list", "watch", "create", "update", "patch", "delete"]},
-            {"apiGroups": ["discovery.k8s.io"], "resources": ["endpointslices"],
-             "verbs": ["get", "list", "watch", "create", "update", "delete"]}
-         ]},
+         "rules": role_rules()},
         {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBinding",
          "metadata": {"name": "kuberic-operator", "namespace": namespace},
          "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "kuberic-operator"},

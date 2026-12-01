@@ -12,8 +12,9 @@ use std::{
 
 use anyhow::{ensure, Context, Result};
 use futures_util::StreamExt;
-use k8s_openapi::api::core::v1::{ConfigMap, Pod, Service};
+use k8s_openapi::api::core::v1::{ConfigMap, Pod, Service, ServiceAccount};
 use k8s_openapi::api::discovery::v1::EndpointSlice;
+use k8s_openapi::api::rbac::v1::{Role, RoleBinding};
 use kube::{api::ListParams, Api, Client, ResourceExt};
 use kube_runtime::{controller::Action, reflector::ObjectRef, watcher, Controller};
 use tokio::{
@@ -331,6 +332,9 @@ impl Operator {
             .owns(Api::<ConfigMap>::namespaced(self.client.clone(), &self.config.namespace), watcher::Config::default())
             .owns(Api::<Service>::namespaced(self.client.clone(), &self.config.namespace), watcher::Config::default())
             .owns(Api::<EndpointSlice>::namespaced(self.client.clone(), &self.config.namespace), watcher::Config::default())
+            .owns(Api::<ServiceAccount>::namespaced(self.client.clone(), &self.config.namespace), watcher::Config::default())
+            .owns(Api::<Role>::namespaced(self.client.clone(), &self.config.namespace), watcher::Config::default())
+            .owns(Api::<RoleBinding>::namespaced(self.client.clone(), &self.config.namespace), watcher::Config::default())
             .graceful_shutdown_on(stop)
             .run(
                 |set, operator: Arc<Self>| async move {

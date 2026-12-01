@@ -3,7 +3,7 @@ use std::{sync::Arc, time::Duration};
 use anyhow::{bail, ensure, Context, Result};
 use k8s_openapi::api::core::v1::{ConfigMap, Pod, Service};
 use kube::{
-    api::{DeleteParams, ListParams, PostParams, Preconditions},
+    api::{DeleteParams, ListParams, Patch, PatchParams, PostParams, Preconditions, WatchParams},
     Api, Client, ResourceExt,
 };
 use kuberic_operator::{
@@ -48,6 +48,75 @@ pub fn inspect_node(cohort: &FrozenCohort, node_index: usize) -> Result<serde_js
         "original node is not running: {status}"
     );
     Ok(status)
+}
+
+pub async fn probe_node_authority(
+    cohort: &FrozenCohort,
+    node_index: usize,
+) -> Result<serde_json::Value> {
+    let status = inspect_node(cohort, node_index)?;
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .map_err(|_| anyhow::anyhow!("Node probe TLS provider was already installed"))?;
+    let client = Client::try_from(kube::Config::incluster()?)?;
+    let sets = Api::<KubericSet>::namespaced(client.clone(), &cohort.allocation.namespace);
+    let name = &cohort.allocation.resource_name;
+    ensure!(
+        sets.get(name).await?.uid().as_deref() == Some(&cohort.allocation.resource_uid),
+        "Node credentials read another original parent"
+    );
+    let selector = format!("metadata.name={name}");
+    let listed = sets.list(&ListParams::default().fields(&selector)).await?;
+    ensure!(
+        listed.items.len() == 1
+            && listed.items[0].uid().as_deref() == Some(&cohort.allocation.resource_uid),
+        "Node credentials could not list their exact parent"
+    );
+    let watch = sets
+        .watch(&WatchParams::default().fields(&selector).timeout(1), "0")
+        .await?;
+    drop(watch);
+    ensure!(
+        matches!(sets.get("not-the-original-parent").await,
+        Err(kube::Error::Api(error)) if error.code == 403),
+        "Node credentials can read another parent"
+    );
+    let status_write = sets
+        .patch_status(
+            name,
+            &PatchParams {
+                dry_run: true,
+                ..PatchParams::default()
+            },
+            &Patch::Merge(serde_json::json!({"status": {"reason": "dry-run permission probe"}})),
+        )
+        .await;
+    ensure!(
+        matches!(status_write, Err(kube::Error::Api(error)) if error.code == 403),
+        "Node credentials can write parent status"
+    );
+    let child_read = Api::<Pod>::namespaced(client.clone(), &cohort.allocation.namespace)
+        .get(&cohort.allocation.nodes[node_index].pod_name)
+        .await;
+    ensure!(
+        matches!(child_read, Err(kube::Error::Api(error)) if error.code == 403),
+        "Node credentials can read workload children"
+    );
+    let lease_read = Api::<k8s_openapi::api::coordination::v1::Lease>::namespaced(
+        client,
+        &cohort.allocation.namespace,
+    )
+    .get("node-access-probe")
+    .await;
+    ensure!(
+        matches!(lease_read, Err(kube::Error::Api(error)) if error.code == 403),
+        "Node credentials can access Leases"
+    );
+    Ok(serde_json::json!({
+        "event": "node_authority_proven", "set_uid": cohort.allocation.resource_uid,
+        "pod_uid": cohort.bindings[node_index].pod_uid,
+        "node_id": status["node"]["id"], "read_only": true, "scoped_list_watch": true,
+    }))
 }
 
 pub fn copy_barrier(
