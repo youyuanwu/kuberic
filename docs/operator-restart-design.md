@@ -18,10 +18,16 @@ and requeues. Re-observe resources and native owners on every reconciliation;
 do not checkpoint the FM process or introduce a general operation/event journal.
 
 Use CNPG's target/current intent and observation-driven controller pattern,
-while retaining SF's exact configuration epochs, membership and native
-completion barriers. A separate FM-state CRD is not the default design.
-Persist new authority before issuing its effects, not every intermediate
-observation or callback.
+including instance-side observation of Kubernetes authority. A Kuberic-owned
+Node adapter reads/watches its exact KubericSet and supplies local authorization
+to fube; it does not trust a replacement operator because its TCP connection
+arrived. Keep fube Kubernetes-independent. No grant file, grant ConfigMap or
+Node PV is part of this design.
+
+Retain SF's exact configuration epochs, membership and native completion
+barriers. A separate FM-state CRD is not the default design. Persist new
+authority before issuing its effects, not every intermediate observation or
+callback. Node-side observation/admission integration remains proposed.
 
 Follow ordinary SF FM's persisted-partition-state and retry model. Do not copy
 its storage engine, implement a second replicated database, or treat every
@@ -94,13 +100,21 @@ delegated promotion access is later required, design field validation or a
 separate request interface then; do not introduce a second authority store
 preemptively.
 
+The Node adapter consumes this same authority through the Kubernetes API; it
+does not persist another grant record. No PV/PVC, Node-local durable store or
+projected grant file is needed for operator-only restart. Standard projected
+ServiceAccount credentials authenticate API access; they are not an FM grant.
+Original Node/RA/RAP/Hosting/application state and native admission fences
+remain in memory on the surviving owners. Restarting those owners is not
+covered by this storage model.
+
 ### 3.2 Retain a fact only if it cannot be safely reconstructed
 
 The [persisted-state contract](operator-restart-state.md) defines
 field names/types, ownership, commit points, reconstruction/removal rules and
 a complete disposition of the current FM `State` fields. Its versioned
 authority/CAS boundary is implemented for fresh original-owner lifetimes;
-its discovery, takeover and reconstruction contract is not.
+its cross-session discovery, takeover and reconstruction contract is not.
 The table below summarizes its semantic minimum; avoid duplicating fields
 already retained by allocation or exact-UID-bound immutable configuration.
 
@@ -262,8 +276,8 @@ Rules:
    two conflicting authority proposals field by field.
 6. Retry or regenerate an already committed operation only while its native
    state/result policy permits it, without changing semantic identity. Fresh
-   owner terms/generations are transport authority, not reasons to mutate PC/CC
-   or restart application Open.
+   owner terms/generations are committed control-owner fences, not authority
+   created by transport or reasons to mutate PC/CC or restart application Open.
 
 An accepted C/T pair is a compact semantic plan, not an ordered queue of
 messages or a general saga. Derive which native step is needed from current
@@ -291,6 +305,7 @@ native handover and observation:
 | Validated `AuthorityView` | One in-memory interpretation of the committed allocation/bindings, owner, C/T, handoff, repair and teardown; reject contradictions before planning |
 | Pure FM decision core | Own native FM configuration policy, epoch/replica allocation and evidence validation; propose decisions without I/O or internal authority advancement |
 | Kubernetes reconciler | Derive resource/lifecycle work, invoke FM policy, perform the sole authority CAS and dispatch only effects justified by committed state |
+| Kuberic-owned Node authority adapter (proposed) | Read/watch the exact parent with read-only Kubernetes access, validate its committed owner, then explicitly apply only the corresponding local fube authorization; no authority writes, placement decisions or native completion fabrication |
 | Effect adapters | Execute fenced Kubernetes mutations or native transport/negotiation/retry work; never independently select a target, allocate an epoch/replica or advance C |
 
 The FM core returns an authority proposal, an eligible effect justified by
@@ -339,6 +354,55 @@ which uses native FM instance as the owner term for this profile. Native
 generation, configuration epoch and data-loss epoch remain separate domains;
 their integer encodings are not implicitly interchangeable.
 
+#### Node-side authorization from Kubernetes
+
+Follow CNPG's instance-manager pattern for authority delivery: a Kuberic-owned
+adapter alongside the original Node owner observes the canonical API object,
+not the operator process's socket identity. This belongs in the Kuberic Node
+supervision/integration layer, not a Kubernetes client inside fube. Extend the
+runner's local owner integration to accept this authorization explicitly;
+neither a remote native message nor an opaque file can grant it.
+
+Give that adapter Kubernetes credentials with `get`, `list` and `watch` scoped
+to its namespace and parent name, using the matching name-field selector for
+list/watch. Validate the configured parent UID and exact original Node/Pod
+bindings: RBAC name scoping does not prevent parent name reuse. The adapter has
+no status, child-resource or Lease write permission. Unlike CNPG's broader
+instance controller, it is not another status writer or PostgreSQL-style
+primary-election actor.
+
+Use initial list/watch and requeues to wake the adapter; directly read and
+validate the parent before applying a new local authorization. Observations
+and authorization effects are separate steps. Match the schema, lifetime,
+logical FM ID and original bindings, and require the current committed
+`owner.holderId`/`instance`/`generation`. Obtain the exact predecessor from the
+surviving Node's live `FmSession`, not by inventing a prior owner from a counter.
+Supply only the corresponding successor to the trusted fube owner hook.
+Any later generation round for the same holder must also be authorized by
+its committed generation; a former owner cannot privately negotiate upward.
+Derive the permitted mode from the same validated authority: receipt-complete
+cleanup-only ownership does not authorize a new native FM session merely
+because its Kubernetes owner term changed.
+
+API failure, ambiguous authority, a different UID, regressive observations or
+unexplained higher native authority prevents new authorization. Keep retries
+bounded and surface the wait/failure. Do not reset the native fence, erase C/T
+or infer application shutdown from API unavailability. This does not introduce
+an automatic Node-termination policy.
+
+The current fube primitive freezes one exact pending successor grant. Handling
+an owner change while that grant is pending, or safely retrying after partial
+handover, requires an explicit native contract; a watch update must not
+silently replace it. Unsupported cuts block until qualified. Retain only
+bounded local admission/readiness state, not grant files, a per-Node journal or
+a persisted upload-ACK bitmap.
+
+Kubernetes observation is not native admission: it neither atomically revokes
+old in-flight work nor proves the successor has fenced a Node. The native
+handshake and actual inventory/completion gates below remain mandatory.
+Kubernetes credentials authenticate authority reads, not native TCP peers;
+the current control network remains trusted, unencrypted and unauthenticated.
+
 The new owner must establish the native generation/instance fence on the
 required original Nodes before issuing replica/configuration effects. First
 bounded support requires all three original Nodes to participate. This is a
@@ -367,30 +431,35 @@ The required live-owner handover sequence is:
 
 1. Claim the KubericSet owner instance and commit the proposed native
    generation before any message depending on it.
-2. Reach each required original Node at its frozen control address over a
+2. Each original Node's Kuberic adapter validates the committed owner directly
+   through Kubernetes and authorizes only its exact native candidate/round.
+   A lagging watch or missing authorization makes the new FM wait/retry, not
+   bypass the local gate or publish a grant file.
+3. Reach each required original Node at its frozen control address over a
    candidate connection even while the old session is live. Fube must admit
    only native negotiation for the configured logical FM and authorized new
    incarnation; ordinary configuration traffic is not yet allowed.
-3. Use native generation proposal/update semantics. Validate exact Node
+4. Use native generation proposal/update semantics. Validate exact Node
    identities and generation responses; re-read canonical ownership before
    any further proposal or generation increase. Unexplained higher authority
    blocks rather than rewinding a Node or reconstructing a lost FM store.
-4. Bind the new session only through that negotiated fence. Old session
+5. Bind the new session only through that negotiated fence. Old session
    traffic must become stale without waiting for its TCP connection to close;
    drain/cancel its transport contexts without discarding native work.
-5. Process each required Node's nonempty generation/configuration inventory
+6. Process each required Node's nonempty generation/configuration inventory
    on the new session, committing any essential consequences before ACK.
    Keep the per-round readiness set in memory and repeat discovery if this
    process dies. Upload ACK advances its native generation obligation, not
    replica admission or writer authority.
-6. Only after the required fences and observations succeed may the new owner
+7. Only after the required fences and observations succeed may the new owner
    resume eligible effects for committed C/T. Obtain real final completion
    separately; do not reopen applications to make the new socket usable.
 
-This specifies R1/R2 obligations, not a new private takeover message or an
-implemented transport path. The current native codecs alone do not provide
-candidate-session admission. It is an adaptation for the external-FM profile,
-not SF empty-store rebuild: C/T remains authoritative throughout.
+This specifies R1/R2 obligations plus Kuberic's Kubernetes authority consumer,
+not a new private reliability RPC or an implemented runner recovery path.
+The shared successor-grant API does not itself wire a Kubernetes observer or
+candidate listener. This is an adaptation for the external-FM profile, not SF
+empty-store rebuild: C/T remains authoritative throughout.
 
 Persist the negotiated round before relying on its effects. If Nodes report a
 higher admitted generation, re-read the canonical record and reconcile it with
@@ -421,8 +490,9 @@ closing an old listener alone fences native traffic. Foreign or conflicting
 slice ownership blocks rather than publishing mixed backends.
 
 Listener readiness means it can perform recovery negotiation, not that the
-partition can serve clients. The Service routes connections; exact native
-identity/generation checks establish authority. This does not depend on
+partition can serve clients. The Service routes connections; Kubernetes-backed
+authorization and native identity/generation negotiation establish the session
+fence. A TCP connection is not authority. This does not depend on
 rebinding a previous Pod's IP, changing original Node addresses or restarting
 their peer mesh.
 
@@ -473,14 +543,18 @@ prerequisites converge rather than constructing fresh replica state.
    and freeze exact bindings, including the discovery Service UID/address.
    Once required bindings are complete, initialize the negotiation listener
    and fenced EndpointSlice, then ensure each original Node's immutable
-   configuration is published. A crash between individual publications must
+   configuration is published. Recovery-enabled lifetimes also provision the
+   Kuberic Node adapter's read-only API access and expected parent UID/bindings;
+   this is not a mutable owner/grant file. A crash between publications must
    not require every Node to exist before finishing the missing publications.
    Do not replace a missing already-bound Pod/Node, rewrite a published
    configuration for the new owner, or infer fresh replica state from absence.
    Deletion retains its existing bounded acceptance/teardown rules.
-4. **Admit and observe original owners.** Complete the required per-Node native
-   ownership/generation handshake. Nodes may negotiate as they become
-   reachable; replica/configuration effects still require all three.
+4. **Admit and observe original owners.** Each Kuberic Node adapter directly
+   validates the current parent owner and supplies its local native
+   authorization. Complete the required per-Node ownership/generation
+   handshake; an API observation alone cannot satisfy it. Nodes may negotiate
+   as they become reachable; replica/configuration effects still require all three.
    Collect incarnation-bound inventory and native pending/completed-operation
    evidence from the surviving Nodes.
    Keep re-queryable inventory in memory; persist only required changes to
@@ -654,6 +728,9 @@ from existing receipts; it adds no persisted cleanup stage.
 | Exact current-T completion arrives after a controller/API timeout | Validate and fold it under current ownership; no time-created terminal hold |
 | Completion committed, public status/Service stale | Repair projections from canonical state |
 | Authority-store write result unknown | Resolve by direct read before dependent effects |
+| Node adapter has a stale watch, API failure or a recreated same-name parent | Do not grant new native authority; directly validate the original UID/current owner, without resetting original native state |
+| New owner committed; only some Nodes authorized or negotiated | Re-observe the same authority and repeat the supported native handover; no new epoch, persistent grant file or inferred all-Node readiness |
+| Owner changes while an exact native grant is pending | Require qualified grant supersession/replay; otherwise block rather than overwrite the grant or reuse the old candidate |
 | Old operator resumes after takeover | Store CAS and native session fences reject stale authority; projection barriers reject stale writes |
 | API server unavailable or Lease renewal lost | Stop new authority/effects as ownership becomes uncertain; no claim that surviving writers stopped |
 | Required live native-control owner missing before deletion completes | Block bounded operator-only recovery; do not turn it into Pod-loss failover |
@@ -669,8 +746,8 @@ FM policy and durable reconciliation, treating these upstream contracts as
 explicit recovery gates rather than adopting fube's local FM manager.
 
 The pinned fube baseline is
-`8cccf93fff74615b29b1d99a176870245257505d`. It already has live-session
-generation/LFUM machinery, but its
+`c31dc164fb6651e153f37d0041a458143ea52a74`. It has live-session generation/LFUM
+machinery and the shared owner-authorized successor primitive, but its
 [documented scope](../fube/docs/cluster/ExternalFmContainerNode.md#ordinary-fm-lfum-status)
 explicitly does not make that startup recovery or production FM rebuild.
 Its [limits](../fube/docs/cluster/ExternalFmContainerNode.md#failure-behavior-and-limits)
@@ -699,12 +776,20 @@ local controls or import their data-loss policy by updating this dependency.
 R1-R6 remain contracts to establish for the recovery-enabled external profile,
 not a claim that fube lacks every underlying primitive.
 
+The Kubernetes watcher and read-only RBAC belong to Kuberic. Fube must expose
+the local authorization/session integration needed by that adapter without
+acquiring a Kubernetes dependency or requiring a filesystem grant protocol.
+The current primitive's pending-grant and prior-LFUM restrictions remain real
+gates, not permission to discard outstanding native ownership.
+
 Before Kuberic may enable recovery:
 
 - Support FM control disconnect/reconnect while retaining original native
   owners, including safe disposal of old Channel contexts.
 - Define authorized FM identity/instance/generation takeover and stable
-  endpoint discovery, not arbitrary peer adoption.
+  endpoint discovery, not arbitrary peer adoption. Enforce exact locally
+  authorized candidate/round admission, including changed-owner/pending-grant
+  and subsequent generation cases.
 - Provide nonempty discovery/reconciliation for supported live replicas and
   interrupted work. Preserve SF's distinction between initial replica upload
   and LFUM generation upload, including their separate acknowledgements.
@@ -763,9 +848,12 @@ Operator restart and native takeover remain unsupported.
    Do not turn local session caches into recovery authority or add a separate
    FM-state CRD/general journal. Keep current restart refusal until native
    recovery exists.
-2. **Upstream native handover:** FM-only reconnect and fenced ownership with
-   all original Nodes alive. Add the supported fube contract before enabling
-   it in Kuberic.
+2. **Node-side authority and native handover:** add the Kuberic-owned direct
+   Kubernetes observer/read-only RBAC and fube's local runner hook, then
+   qualify candidate sessions and fenced FM-only reconnect with all original
+   Nodes alive. Include stale/API-unavailable observations, wrong parent UID,
+   owner changes during a pending grant, partial handover and old live sockets.
+   Do not add a grant file/PV or enable recovery ahead of the native contract.
 3. **Stable-cohort restart:** recover an idle, fully admitted 3/2 set with no
    accepted in-flight operation; preserve identities/data and permit later
    ordinary work. An accepted transition or changed owner still blocks.
@@ -783,7 +871,7 @@ run new suites now. Genuine unequal-history candidate-selection qualification
 remains separately deferred and is not a dependency of this design.
 
 New recovery-enabled lifetimes must start with the durable schema and native
-protocol. Existing lifetimes created under the current frozen Pod-IP/fresh-only
+protocol. Existing lifetimes created under the current fresh-only
 contract are not retroactively adopted. No old-state conversion, automatic
 operator image upgrade, whole-Pod/Node restart, membership resize, application
 spare pool, destructive data-loss policy or etcd disaster recovery is included.

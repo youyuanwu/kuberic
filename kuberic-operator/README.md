@@ -169,6 +169,15 @@ newer owner/publication cause explicit refusal rather than borrowing that
 authority; routing can remain visible. A new process may
 allocate a genuinely fresh KubericSet; it cannot recover an old one.
 
+The [proposed restart design](../docs/operator-restart-design.md#node-side-authorization-from-kubernetes)
+uses a Kuberic-owned Node adapter to read/watch its exact KubericSet and supply
+validated owner authorization through a local fube hook, following CNPG's
+instance-side API observation. It adds no grant file, grant ConfigMap or PV/PVC
+and keeps fube Kubernetes-independent. This adapter, its scoped read-only API
+credentials and the runner handover integration are not implemented; current
+workload Pods still have no API token. The shared fube successor primitive alone
+does not enable restart.
+
 SIGTERM/SIGINT stops reconciliation and attempts to invalidate locally owned
 FM intent, disable Services and persist blocked status. It does not initiate
 deletion of every deployment or claim that remote writers stopped. Abrupt

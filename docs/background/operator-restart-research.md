@@ -230,6 +230,34 @@ network-isolation fencing to other instance machinery.
 Sources: [primary acquisition][cnpg-primary], [primary Lease resource][cnpg-lease],
 [Lease behavior][cnpg-lease-runtime], [failover quorum][cnpg-quorum].
 
+### Instance-side observation supplies the control boundary
+
+The instance manager constructs its own Kubernetes client/controller manager.
+Its Cluster cache is restricted to the configured namespace and name, and a
+controller watches that Cluster. The generated Pod Role permits `get`, `list`
+and `watch` on the named Cluster; its primary Lease access is also name-scoped.
+For normal primary selection, the operator patches `status.targetPrimary`,
+the target instance observes it, acquires the primary Lease and checks its
+actual PostgreSQL role before promotion. It records `currentPrimary` afterward.
+The former primary observes a different target and requests its own shutdown.
+This path does not require authorizing a replacement operator's TCP connection
+or delivering a separate operator-successor grant file.
+
+Sources: [scoped instance client][cnpg-instance-client],
+[Cluster watch][cnpg-instance-watch], [instance RBAC][cnpg-instance-rbac],
+[target update][cnpg-target], [instance promotion][cnpg-primary],
+[former-primary handling][cnpg-old-primary].
+
+The selected Kuberic adaptation is a Kubernetes-aware Node-side authority
+consumer outside fube, with direct parent validation before its explicit local
+authorization effect. Keep KubericSet owner/C/T as the sole durable authority;
+do not add a grant file, grant ConfigMap or PV. This does not copy CNPG's
+PostgreSQL promotion, primary Lease or shutdown rules into RA. CNPG instances
+can also patch Cluster status; Kuberic deliberately retains the reconciler as
+the sole authority writer and gives its Node adapter read-only API access.
+API observation cannot replace native session/generation fencing, actual
+completion, or the remaining external-FM recovery contracts.
+
 Borrow the reconciliation architecture, not PostgreSQL's role/election rules.
 For example, CNPG can reset an absent target from live Pod observations; that
 does not authorize Kuberic to abandon an already-issued SF configuration.
@@ -409,6 +437,9 @@ revisions recorded above.
 [cnpg-query]: https://github.com/cloudnative-pg/cloudnative-pg/blob/8f824a4aa60050ab0b85c48fdb4d32452ef4e3db/internal/controller/cluster_controller.go#L454-L485
 [cnpg-watch]: https://github.com/cloudnative-pg/cloudnative-pg/blob/8f824a4aa60050ab0b85c48fdb4d32452ef4e3db/internal/controller/cluster_controller.go#L1317-L1349
 [cnpg-instance-watch]: https://github.com/cloudnative-pg/cloudnative-pg/blob/8f824a4aa60050ab0b85c48fdb4d32452ef4e3db/internal/cmd/manager/instance/run/cmd.go#L261-L280
+[cnpg-instance-client]: https://github.com/cloudnative-pg/cloudnative-pg/blob/8f824a4aa60050ab0b85c48fdb4d32452ef4e3db/internal/cmd/manager/instance/run/cmd.go#L178-L199
+[cnpg-instance-rbac]: https://github.com/cloudnative-pg/cloudnative-pg/blob/8f824a4aa60050ab0b85c48fdb4d32452ef4e3db/pkg/specs/roles.go#L78-L112
+[cnpg-old-primary]: https://github.com/cloudnative-pg/cloudnative-pg/blob/8f824a4aa60050ab0b85c48fdb4d32452ef4e3db/internal/management/controller/instance_controller.go#L614-L644
 [cnpg-wait]: https://github.com/cloudnative-pg/cloudnative-pg/blob/8f824a4aa60050ab0b85c48fdb4d32452ef4e3db/internal/controller/cluster_controller.go#L408-L427
 [cnpg-time]: https://github.com/cloudnative-pg/cloudnative-pg/blob/8f824a4aa60050ab0b85c48fdb4d32452ef4e3db/internal/controller/replicas.go#L433-L461
 [cnpg-patch]: https://github.com/cloudnative-pg/cloudnative-pg/blob/8f824a4aa60050ab0b85c48fdb4d32452ef4e3db/pkg/resources/status/patch.go#L34-L80
