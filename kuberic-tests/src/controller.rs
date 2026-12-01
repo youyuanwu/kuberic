@@ -264,6 +264,14 @@ impl ScriptedFm {
 
 #[async_trait]
 impl FmApi for ScriptedFm {
+    async fn owner_scope(
+        &self,
+        uid: &str,
+        observed: Option<&kuberic_operator::NativeOwner>,
+    ) -> Option<kuberic_operator::NativeOwner> {
+        self.admission.owner_scope(uid, observed).await
+    }
+
     fn holder_id(&self) -> String {
         self.holder_id.to_string()
     }
@@ -598,6 +606,54 @@ pub struct Fixture {
 }
 
 impl Fixture {
+    pub async fn projection_successor(&self) -> (Arc<ScriptedFm>, Reconciler, KubericSet) {
+        let fm = Arc::new(ScriptedFm::new());
+        let mut next = self.set().await;
+        let owner = &mut next
+            .status
+            .as_mut()
+            .unwrap()
+            .native_authority
+            .as_mut()
+            .unwrap()
+            .owner;
+        owner.holder_id = fm.holder_id();
+        owner.instance += 1;
+        owner.generation += 1;
+        let committed = Api::<KubericSet>::namespaced(self.client.clone(), NAMESPACE)
+            .replace_status(NAME, &PostParams::default(), &next)
+            .await
+            .unwrap();
+        let clock = self.clock.clone();
+        let controller = Reconciler::new(
+            self.client.clone(),
+            settings(),
+            fm.clone(),
+            self.processes.clone(),
+        )
+        .unwrap()
+        .with_clock(move || Ok(clock.load(Ordering::SeqCst)));
+        (fm, controller, committed)
+    }
+
+    pub async fn fence_successor(&self, controller: &Reconciler) {
+        for _ in 0..16 {
+            let observation = controller.observe(NAME).await.unwrap();
+            let plan = kuberic_operator::evaluate(&observation, &settings());
+            if matches!(plan, kuberic_operator::Plan::FenceProjection(_)) {
+                controller.apply(&observation, plan).await.unwrap();
+            } else {
+                assert!(
+                    matches!(&plan, kuberic_operator::Plan::Blocked(reason)
+                        if reason.contains("native FM backend has no original allocation admission")),
+                    "metadata barriers must converge without granting native admission: {plan:?}"
+                );
+                return;
+            }
+        }
+        panic!("child metadata barriers did not converge");
+    }
+
     pub async fn new() -> Self {
         let api = api::MockApi::default();
         let client = api.client(NAMESPACE);

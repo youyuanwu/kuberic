@@ -12,6 +12,7 @@ use kube::{api::ObjectMeta, ResourceExt};
 
 use crate::{Allocation, FrozenCohort, KubericSet};
 
+pub use crate::projection::{PUBLICATION_EPOCH, WRITER_GENERATION, WRITER_HOLDER, WRITER_INSTANCE};
 pub const SET_UID: &str = "operator.kuberic.io/set-uid";
 pub const NODE_ID: &str = "operator.kuberic.io/node-id";
 pub const POD_UID: &str = "operator.kuberic.io/pod-uid";
@@ -48,7 +49,7 @@ pub(crate) fn metadata(
     allocation: &Allocation,
     name: &str,
 ) -> Result<ObjectMeta> {
-    Ok(ObjectMeta {
+    let mut metadata = ObjectMeta {
         name: Some(name.into()),
         namespace: set.namespace(),
         owner_references: Some(vec![owner(set)?]),
@@ -61,7 +62,16 @@ pub(crate) fn metadata(
             serde_json::to_string(&allocation.spec)?,
         )])),
         ..ObjectMeta::default()
-    })
+    };
+    crate::projection::stamp_owner(
+        &mut metadata,
+        &set.status
+            .as_ref()
+            .and_then(|status| status.native_authority.as_ref())
+            .context("child creation requires a committed owner fence")?
+            .owner,
+    );
+    Ok(metadata)
 }
 
 pub fn config_map(set: &KubericSet, allocation: &Allocation, node: usize) -> Result<ConfigMap> {
@@ -139,8 +149,15 @@ pub fn pod(set: &KubericSet, allocation: &Allocation, node: usize) -> Result<Pod
 }
 
 pub fn service(set: &KubericSet, allocation: &Allocation) -> Result<Service> {
+    let mut metadata = metadata(set, allocation, &write_service_name(&set.name_any()))?;
+    crate::projection::stamp_epoch(
+        &mut metadata,
+        set.status
+            .as_ref()
+            .and_then(|status| status.configuration_epoch),
+    );
     Ok(Service {
-        metadata: metadata(set, allocation, &write_service_name(&set.name_any()))?,
+        metadata,
         spec: Some(ServiceSpec {
             selector: Some(disabled_selector(set)?),
             type_: Some("ClusterIP".into()),

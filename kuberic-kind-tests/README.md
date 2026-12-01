@@ -61,6 +61,8 @@ resources or parent status, except for the switchover scenario's explicit
 listeners. The deployed driver checks the committed discovery Service UID/IP,
 its selectorless routing and the owner-tagged EndpointSlice's distinct concrete
 listener, and requires discovery resources absent after parent finalization.
+For admitted bootstrap it also checks the client Service's writer
+holder/instance/generation and native-completed publication epoch.
 The host independently matches its final native-join/cleanup events
 to the exact cohort observed by the driver.
 
@@ -162,6 +164,8 @@ The lifecycle owner separately requires native deletion and FM joining; the
 driver and host independently check that owned resources disappeared.
 
 This is qualification of the experimental operator, not production readiness.
+Paused former-owner/child-CAS races are exercised against the mock API;
+deployed journeys do not claim native owner takeover or cross-session recovery.
 Versioned C/T/repair authority and compact receipts are persisted, but original
 native descriptions, full evidence and execution ownership still require the
 lifecycle owner's process. The retained authority

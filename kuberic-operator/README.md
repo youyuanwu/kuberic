@@ -28,6 +28,25 @@ deletion. Unchanged exact retries do not cause redundant CAS writes. Owner
 changes fence old-backend native/failure effects; they do not negotiate takeover.
 Standalone FM execution uses local acceptance of the same shared policy.
 
+Original mutable children carry `operator.kuberic.io/writer-holder`,
+`writer-instance` and `writer-generation` annotations. Client Services also
+carry `publication-epoch`, updated from committed C even when the same Primary
+selector remains valid. Normal effects and `Blocked` reject different/newer
+child writers or publication newer than the observed parent.
+
+An explicit `FenceProjection` plan can CAS only an exact original child's
+writer metadata to its committed newer holder, preserving selectors, immutable
+configuration and foreign finalizers. This does not claim ownership or admit a
+native session. Already queued old-version writes conflict after that child's
+barrier; before the barrier, old projections can remain visible. These are
+per-child barriers, not an atomic transaction across Kubernetes objects.
+
+The backend pins the first observed owner per KubericSet UID across reconciler
+facade recreation. That local effect-rights pin is not recovery authority.
+An unadmitted replacement may still withdraw routing diagnostically under its
+initial observed scope, but cannot borrow a later holder or newer child
+publication. There is no automatic owner claim or native takeover path.
+
 Each fresh allocation provisions an owned selectorless `<name>-fm` IPv4
 ClusterIP Service on TCP port 19000. Its UID/address pair is initially absent
 and is committed together before the FM EndpointSlice or any original Node
@@ -143,8 +162,11 @@ Exact native descriptions, transport/process ownership and full cleanup reports
 remain in memory; persisted authority alone cannot reconstruct native progress
 or closure. A new
 operator process **never adopts an existing allocation**, even if its status
-and termination messages look complete. It marks that KubericSet blocked,
-removes client publication and retains cleanup finalizers. A new process may
+and termination messages look complete. Within its pinned initial owner scope,
+it attempts to mark that KubericSet blocked and withdraw client publication,
+while retaining cleanup finalizers. Missing/incompatible child fences or a
+newer owner/publication cause explicit refusal rather than borrowing that
+authority; routing can remain visible. A new process may
 allocate a genuinely fresh KubericSet; it cannot recover an old one.
 
 SIGTERM/SIGINT stops reconciliation and attempts to invalidate locally owned

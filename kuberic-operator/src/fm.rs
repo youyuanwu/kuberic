@@ -64,6 +64,12 @@ impl FmObservation {
 #[async_trait]
 pub trait FmApi: Send + Sync {
     fn holder_id(&self) -> String;
+    /// Pin the first observed owner per UID; re-reading cannot adopt a newer term.
+    async fn owner_scope(
+        &self,
+        uid: &str,
+        observed: Option<&crate::NativeOwner>,
+    ) -> Option<crate::NativeOwner>;
     async fn listener_address(&self) -> Result<Option<SocketAddrV4>>;
     /// Reserve only before first allocation persistence and resource creation.
     async fn reserve(&self, allocation: &Allocation) -> Result<()>;
@@ -231,6 +237,14 @@ impl ProcessFm {
 
 #[async_trait]
 impl FmApi for ProcessFm {
+    async fn owner_scope(
+        &self,
+        uid: &str,
+        observed: Option<&crate::NativeOwner>,
+    ) -> Option<crate::NativeOwner> {
+        self.admission.owner_scope(uid, observed).await
+    }
+
     fn holder_id(&self) -> String {
         self.holder_id.to_string()
     }

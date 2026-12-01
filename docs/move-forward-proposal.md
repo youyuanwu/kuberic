@@ -1,9 +1,9 @@
 # Proposal: move Kuberic forward with its own FM
 
-**Status: Step 1 complete; Step 2's versioned authority/native CAS boundary
-implemented for the current fresh volatile 3/2 profile.** Remaining Step 2
-child owner-projection work and Steps 3-5 remain proposed. Stable FM discovery
-is implemented for new lifetimes. This is the
+**Status: Step 1 complete; Step 2's versioned authority/native CAS, stable
+discovery and child projection barriers are implemented for the current fresh
+volatile 3/2 profile.** Steps 3-5 and native restart/takeover remain proposed.
+This is the
 implementation direction for the
 [operator restart design](operator-restart-design.md) and
 [minimal state contract](operator-restart-state.md), not another authority
@@ -389,8 +389,31 @@ Service identity, distinct listener projection and absence of discovery
 resources after parent finalization. This qualifies fresh original-owner
 execution, not reconnect or restart.
 
-**Still required for Step 2:** comprehensive child owner-term projection
-barriers beyond the discovery slice.
+**Child projection barriers implemented.** Original Pods, ConfigMaps, client
+and FM Services, and the FM EndpointSlice carry a writer holder/instance/
+generation fence in addition to lifetime ownership. Client routing also carries
+the native-completed publication epoch, advancing it even when a same-Primary
+repair leaves the selector unchanged. Missing/incompatible fences and child
+publication newer than the observed parent are rejected, not backfilled.
+
+The existing evaluator can select a metadata-only child CAS barrier for the
+committed writer when an older term remains on an exact original child.
+It preserves selectors, immutable configurations, finalizers and native state.
+Normal effects and `Blocked` require matching child fences first. The FM backend
+pins first-observed effect scope across facade recreation; this local safety
+pin cannot reconstruct authority or admit a native session. An unadmitted
+replacement can still perform owner-preserving diagnostic withdrawal in that
+first scope, but cannot borrow a subsequently observed owner or child revision.
+
+Adversarial mock tests pause routing, `Blocked` withdrawal and cleanup-retention
+release after their last observation. A simulated parent-owner change and
+metadata CAS barriers make those queued writes conflict; successor projections,
+positive receipts, foreign finalizers and canonical C remain intact. This is
+Kubernetes fencing qualification, not an actual native owner handover. The
+real-process controller journeys pass at two threads, and owned KinD repeated
+handoff/crash composition and staggered cleanup pass on ordinary stacks.
+Public effect dispatch is boxed to bound direct-library callers' async frames.
+
 The current original-owner fence does not negotiate native takeover or fence an
 old TCP session at the Node. Backend-local caches cannot become recovery
 authority.

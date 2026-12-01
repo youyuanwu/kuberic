@@ -182,18 +182,11 @@ fn resources(
 }
 
 fn disabled(observation: &Observation) -> Result<Option<Plan>> {
-    let Some(service) = &observation.service else {
+    if observation.service.is_none() {
         return Ok(None);
-    };
+    }
     let selector = resources::disabled_selector(&observation.set)?;
-    if service
-        .spec
-        .as_ref()
-        .context("owned Service has no spec")?
-        .selector
-        .as_ref()
-        != Some(&selector)
-    {
+    if !crate::projection::routing_matches(observation, &selector)? {
         return Ok(Some(Plan::Route(selector)));
     }
     Ok(None)

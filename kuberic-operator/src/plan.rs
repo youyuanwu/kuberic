@@ -29,6 +29,7 @@ pub struct Observation {
     pub process_allocation: Option<Allocation>,
     pub now_unix_ms: u64,
     pub fm_holder_id: String,
+    pub owner_scope: Option<crate::NativeOwner>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,6 +37,7 @@ pub enum Plan {
     AddFinalizer,
     RemoveFinalizer,
     Allocate,
+    FenceProjection(crate::ProjectionTarget),
     CreateConfigMap(usize),
     CreateService,
     CreateFmService,
@@ -357,6 +359,9 @@ fn evaluate_inner(observation: &Observation, settings: &Settings) -> Result<Plan
         .is_some_and(|status| status.allocation.is_some() || status.native_authority.is_some())
     {
         AuthorityView::new(set)?;
+        if let Some(plan) = crate::projection::plan(observation)? {
+            return Ok(plan);
+        }
     }
     if set.metadata.deletion_timestamp.is_some() {
         return crate::teardown::evaluate(observation, settings);
@@ -743,13 +748,7 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
             "switchover requires Serving membership and an original Secondary target"
         );
         let disabled = resources::disabled_selector(set)?;
-        if observation
-            .service
-            .as_ref()
-            .and_then(|service| service.spec.as_ref())
-            .and_then(|spec| spec.selector.as_ref())
-            != Some(&disabled)
-        {
+        if !crate::projection::routing_matches(observation, &disabled)? {
             return Ok(Plan::Route(disabled));
         }
         if status.phase != ControllerPhase::Switching || status.service_endpoint.is_some() {
@@ -801,13 +800,7 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
     } else {
         resources::disabled_selector(set)?
     };
-    if observation
-        .service
-        .as_ref()
-        .and_then(|service| service.spec.as_ref())
-        .and_then(|spec| spec.selector.as_ref())
-        != Some(&selector)
-    {
+    if !crate::projection::routing_matches(observation, &selector)? {
         return Ok(Plan::Route(selector));
     }
     let mut next = status.clone();
@@ -864,13 +857,7 @@ pub(crate) fn native_work_plan(observation: &Observation) -> Result<Option<Plan>
         }));
     if must_withdraw {
         let disabled = resources::disabled_selector(&observation.set)?;
-        if observation
-            .service
-            .as_ref()
-            .and_then(|service| service.spec.as_ref())
-            .and_then(|service| service.selector.as_ref())
-            != Some(&disabled)
-        {
+        if !crate::projection::routing_matches(observation, &disabled)? {
             return Ok(Some(Plan::Route(disabled)));
         }
     }

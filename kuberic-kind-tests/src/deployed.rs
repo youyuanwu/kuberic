@@ -129,6 +129,21 @@ pub async fn run(scenario: Scenario) -> Result<()> {
         );
         let service = services.get(&resources::write_service_name(&name)).await?;
         ensure!(
+            service.annotations().get(resources::WRITER_HOLDER) == Some(&owner.holder_id)
+                && service.annotations().get(resources::WRITER_INSTANCE)
+                    == Some(&owner.instance.to_string())
+                && service.annotations().get(resources::WRITER_GENERATION)
+                    == Some(&owner.generation.to_string())
+                && service.annotations().get(resources::PUBLICATION_EPOCH)
+                    == started
+                        .status
+                        .as_ref()
+                        .and_then(|status| status.configuration_epoch)
+                        .map(|epoch| epoch.to_string())
+                        .as_ref(),
+            "client Service publication lost its committed writer or native configuration identity"
+        );
+        ensure!(
             service
                 .spec
                 .as_ref()

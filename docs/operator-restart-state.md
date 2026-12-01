@@ -96,6 +96,14 @@ listener. Conflicting projections and additional unowned slices block. The
 projection can be recreated while the same original owner is admitted, but
 cannot authorize a new FM session or Node takeover.
 
+Mutable children also carry explicit writer holder/instance/generation
+annotations. Their lifetime UID and original child binding remain required.
+Metadata-only owner barriers use child UID/resourceVersion CAS; client Services
+project C's publication epoch even when their selector does not change.
+These are fenced projections, not new canonical authority or native admission.
+An FM backend's first-observed effect scope is retained locally across facade
+recreation, never restored from status as session ownership.
+
 ### 2.2 New authority section
 
 ```text

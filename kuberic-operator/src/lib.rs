@@ -12,6 +12,7 @@ pub mod node;
 mod plan;
 mod process;
 pub mod processes;
+mod projection;
 mod reconciler;
 pub mod resources;
 mod runtime;
@@ -29,6 +30,7 @@ pub use crd::{
 pub use fm::{FmApi, FmObservation, ProcessFm};
 pub use plan::{evaluate, Observation, Plan};
 pub use process::{CleanupReceipt, CleanupState, NodeCleanup, ProcessApi, ProcessObservation};
+pub use projection::ProjectionTarget;
 pub use reconciler::{ReconcileOutcome, Reconciler, StaleObservation};
 pub use runtime::{Config, Operator};
 pub use settings::Settings;

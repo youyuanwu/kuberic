@@ -20,6 +20,147 @@ use kuberic_operator::{
 use support::{api::Kind, Fixture, NAME, NAMESPACE};
 
 #[tokio::test]
+async fn new_owner_child_cas_barrier_rejects_already_queued_routing_and_blocked_writes() {
+    for blocked in [false, true] {
+        let fixture = Fixture::new().await;
+        fixture.serving().await;
+        let name = resources::write_service_name(NAME);
+        let services: Api<Service> = Api::namespaced(fixture.client.clone(), NAMESPACE);
+        if !blocked {
+            let mut service = services.get(&name).await.unwrap();
+            service.spec.as_mut().unwrap().selector =
+                Some(resources::disabled_selector(&fixture.set().await).unwrap());
+            services
+                .replace(&name, &PostParams::default(), &service)
+                .await
+                .unwrap();
+        }
+        let controller = Arc::new(fixture.recreate());
+        let observation = controller.observe(NAME).await.unwrap();
+        let plan = if blocked {
+            Plan::Blocked("paused original failure withdrawal".into())
+        } else {
+            let plan = evaluate(&observation, &support::settings());
+            assert!(matches!(plan, Plan::Route(_)));
+            plan
+        };
+        let (arrived, resume) = fixture
+            .api
+            .pause_next_write(NAMESPACE, Kind::Service, &name);
+        let old = controller.clone();
+        let queued = tokio::spawn(async move { old.apply(&observation, plan).await });
+        tokio::time::timeout(std::time::Duration::from_secs(3), arrived)
+            .await
+            .unwrap()
+            .unwrap();
+        let before = services.get(&name).await.unwrap();
+        let (fm, successor, accepted) = fixture.projection_successor().await;
+        fixture.fence_successor(&successor).await;
+        let fenced = services.get(&name).await.unwrap();
+        assert_eq!(fenced.spec, before.spec);
+        assert_ne!(fenced.resource_version(), before.resource_version());
+        assert_eq!(
+            fenced.annotations().get(resources::WRITER_HOLDER),
+            Some(&fm.holder_id())
+        );
+        assert_eq!(fm.starts.load(Ordering::SeqCst), 0);
+        resume.send(()).unwrap();
+        let error = queued.await.unwrap().unwrap_err();
+        if blocked {
+            assert!(format!("{error:#}").contains("Conflict"), "{error:#}");
+        } else {
+            assert!(
+                matches!(error.downcast_ref::<kube::Error>(), Some(kube::Error::Api(response)) if response.code == 409)
+            );
+        }
+        assert_eq!(services.get(&name).await.unwrap(), fenced);
+        assert_eq!(fixture.set().await, accepted);
+        assert!(controller
+            .reconcile(NAME)
+            .await
+            .unwrap_err()
+            .is::<StaleObservation>());
+        fixture.api.check();
+    }
+}
+
+#[tokio::test]
+async fn recreated_diagnostic_worker_cannot_borrow_a_new_owner_or_newer_publication() {
+    let fixture = Fixture::new().await;
+    fixture.serving().await;
+    let diagnostic = Arc::new(support::ScriptedFm::new());
+    let observer = Reconciler::new(
+        fixture.client.clone(),
+        support::settings(),
+        diagnostic.clone(),
+        fixture.processes.clone(),
+    )
+    .unwrap();
+    observer.observe(NAME).await.unwrap();
+    let (fm, successor, accepted) = fixture.projection_successor().await;
+    fixture.fence_successor(&successor).await;
+    let services: Api<Service> = Api::namespaced(fixture.client.clone(), NAMESPACE);
+    let name = resources::write_service_name(NAME);
+    let fenced = services.get(&name).await.unwrap();
+    let recreated = Reconciler::new(
+        fixture.client.clone(),
+        support::settings(),
+        diagnostic.clone(),
+        fixture.processes.clone(),
+    )
+    .unwrap();
+    assert!(recreated
+        .reconcile(NAME)
+        .await
+        .unwrap_err()
+        .is::<StaleObservation>());
+    assert!(diagnostic.allocation().await.unwrap().is_none());
+    assert_eq!(services.get(&name).await.unwrap(), fenced);
+    assert_eq!(fixture.set().await, accepted);
+    assert_eq!(fm.starts.load(Ordering::SeqCst), 0);
+    fixture.api.check();
+}
+
+#[tokio::test]
+async fn newer_child_publication_cannot_be_overwritten_using_a_stale_parent_epoch() {
+    let fixture = Fixture::new().await;
+    fixture.serving().await;
+    let before = fixture.set().await;
+    let services: Api<Service> = Api::namespaced(fixture.client.clone(), NAMESPACE);
+    let name = resources::write_service_name(NAME);
+    let mut newer = services.get(&name).await.unwrap();
+    newer.metadata.annotations.as_mut().unwrap().insert(
+        resources::PUBLICATION_EPOCH.into(),
+        (before.status.as_ref().unwrap().configuration_epoch.unwrap() + 1).to_string(),
+    );
+    let newer = services
+        .replace(&name, &PostParams::default(), &newer)
+        .await
+        .unwrap();
+    let observation = fixture.controller.observe(NAME).await.unwrap();
+    let plan = evaluate(&observation, &support::settings());
+    assert!(matches!(plan, Plan::Blocked(_)));
+    assert!(fixture
+        .controller
+        .apply(&observation, plan)
+        .await
+        .unwrap_err()
+        .is::<StaleObservation>());
+    assert_eq!(fixture.set().await, before);
+    assert_eq!(services.get(&name).await.unwrap(), newer);
+    assert!(fixture
+        .fm
+        .observe()
+        .await
+        .unwrap()
+        .unwrap()
+        .status
+        .error
+        .is_none());
+    fixture.api.check();
+}
+
+#[tokio::test]
 async fn discovery_binding_cas_precedes_projection_and_native_configuration() {
     let fixture = Fixture::new().await;
     for _ in 0..3 {
@@ -995,6 +1136,22 @@ async fn secondary_application_repair_keeps_exact_primary_routing_until_final_ad
         ControllerPhase::Serving
     );
     assert_eq!(selector(&fixture).await, selected);
+    let service = Api::<Service>::namespaced(fixture.client.clone(), NAMESPACE)
+        .get(&resources::write_service_name(NAME))
+        .await
+        .unwrap();
+    let completed = fixture
+        .set()
+        .await
+        .status
+        .unwrap()
+        .configuration_epoch
+        .unwrap();
+    assert!(Some(completed) > original.configuration_epoch);
+    assert_eq!(
+        service.annotations().get(resources::PUBLICATION_EPOCH),
+        Some(&completed.to_string())
+    );
     fixture.api.check();
 }
 

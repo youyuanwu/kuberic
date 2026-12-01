@@ -288,6 +288,90 @@ async fn pod_deletions(fixture: &Fixture) {
 }
 
 #[tokio::test]
+async fn new_owner_pod_barrier_rejects_an_already_queued_cleanup_retention_release() {
+    let fixture = Fixture::new().await;
+    fixture.serving().await;
+    let cohort = fixture.set().await.status.unwrap().cohort().unwrap();
+    let pods: Api<Pod> = Api::namespaced(fixture.client.clone(), NAMESPACE);
+    let name = &cohort.allocation.nodes[0].pod_name;
+    let uid = &cohort.bindings[0].pod_uid;
+    let mut pod = pods.get(name).await.unwrap();
+    pod.metadata
+        .finalizers
+        .as_mut()
+        .unwrap()
+        .push("example.com/retain".into());
+    pods.replace(name, &PostParams::default(), &pod)
+        .await
+        .unwrap();
+    request_delete(&fixture).await;
+    fixture.drive().await;
+    pod_deletions(&fixture).await;
+    fixture
+        .processes
+        .publish(&cohort, 0, CleanupState::Complete(receipt()))
+        .await;
+    fixture.controller.reconcile(NAME).await.unwrap();
+    assert!(fixture
+        .set()
+        .await
+        .status
+        .unwrap()
+        .teardown
+        .unwrap()
+        .cleanup_confirmed
+        .contains(uid));
+    let controller = Arc::new(fixture.recreate());
+    let observation = controller.observe(NAME).await.unwrap();
+    let plan = evaluate(&observation, &support::settings());
+    assert_eq!(plan, Plan::ReleaseCleanupReport(0));
+    let (arrived, resume) = fixture.api.pause_next_write(NAMESPACE, Kind::Pod, name);
+    let old = controller.clone();
+    let queued = tokio::spawn(async move { old.apply(&observation, plan).await });
+    tokio::time::timeout(std::time::Duration::from_secs(3), arrived)
+        .await
+        .unwrap()
+        .unwrap();
+    let before = pods.get(name).await.unwrap();
+    let (fm, successor, accepted) = fixture.projection_successor().await;
+    fixture.fence_successor(&successor).await;
+    let fenced = pods.get(name).await.unwrap();
+    assert_eq!(fenced.metadata.finalizers, before.metadata.finalizers);
+    assert_ne!(fenced.resource_version(), before.resource_version());
+    assert!(fenced
+        .finalizers()
+        .iter()
+        .any(|value| value == kuberic_operator::processes::FINALIZER));
+    assert!(fenced
+        .finalizers()
+        .iter()
+        .any(|value| value == "example.com/retain"));
+    resume.send(()).unwrap();
+    let error = queued.await.unwrap().unwrap_err();
+    assert!(
+        matches!(error.downcast_ref::<kube::Error>(), Some(kube::Error::Api(response)) if response.code == 409)
+    );
+    assert_eq!(pods.get(name).await.unwrap(), fenced);
+    assert_eq!(fixture.set().await, accepted);
+    assert!(controller
+        .reconcile(NAME)
+        .await
+        .unwrap_err()
+        .is::<kuberic_operator::StaleObservation>());
+    assert!(fixture
+        .fm
+        .observe()
+        .await
+        .unwrap()
+        .unwrap()
+        .status
+        .error
+        .is_none());
+    assert_eq!(fm.starts.load(Ordering::SeqCst), 0);
+    fixture.api.check();
+}
+
+#[tokio::test]
 async fn original_cleanup_receipt_is_committed_before_fenced_retention_release() {
     use k8s_openapi::api::core::v1::{ContainerState, ContainerStateTerminated, ContainerStatus};
     use kuberic_operator::{

@@ -7,6 +7,7 @@ use std::{
 use http::{Method, Request, Response};
 use kube::{client::Body, Client};
 use serde_json::{json, Value};
+use tokio::sync::oneshot;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Kind {
@@ -38,6 +39,12 @@ impl Kind {
 
 type Key = (String, Kind, String);
 
+struct PausedWrite {
+    key: Key,
+    arrived: oneshot::Sender<()>,
+    resume: oneshot::Receiver<()>,
+}
+
 #[derive(Default)]
 struct Store {
     objects: BTreeMap<Key, Value>,
@@ -50,6 +57,7 @@ struct Store {
     lose_delete_response: Option<Kind>,
     deletes: Vec<(Kind, String, String, Option<i64>)>,
     fm_service_ip: Option<String>,
+    paused_write: Option<PausedWrite>,
 }
 
 impl Store {
@@ -70,6 +78,27 @@ pub struct MockApi {
 }
 
 impl MockApi {
+    pub fn pause_next_write(
+        &self,
+        namespace: &str,
+        kind: Kind,
+        name: &str,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (arrived, waiting) = oneshot::channel();
+        let (resume, paused) = oneshot::channel();
+        let mut store = self.store.lock().unwrap();
+        assert!(
+            store.paused_write.is_none(),
+            "another write is already paused"
+        );
+        store.paused_write = Some(PausedWrite {
+            key: (namespace.into(), kind, name.into()),
+            arrived,
+            resume: paused,
+        });
+        (waiting, resume)
+    }
+
     pub fn set_fm_service_ip(&self, ip: String) {
         self.store.lock().unwrap().fm_service_ip = Some(ip);
     }
@@ -150,6 +179,34 @@ impl MockApi {
     async fn handle(&self, request: Request<Body>) -> Response<Body> {
         let (parts, body) = request.into_parts();
         let body = body.collect_bytes().await.expect("test request body");
+        let paused = {
+            let mut store = self.store.lock().unwrap();
+            let matches = store.paused_write.is_some()
+                && matches!(parts.method, Method::PUT | Method::DELETE)
+                && route(&mut store, parts.uri.path()).is_ok_and(|route| {
+                    !route.status
+                        && route.name.as_ref().is_some_and(|name| {
+                            store.paused_write.as_ref().is_some_and(|paused| {
+                                paused.key == (route.namespace.clone(), route.kind, name.clone())
+                            })
+                        })
+                });
+            if matches {
+                store.paused_write.take()
+            } else {
+                None
+            }
+        };
+        if let Some(paused) = paused {
+            paused
+                .arrived
+                .send(())
+                .expect("paused-write observer dropped");
+            paused
+                .resume
+                .await
+                .expect("paused-write owner dropped without resuming");
+        }
         let result = execute(&mut self.store.lock().unwrap(), &parts, &body);
         match result {
             Ok((code, body)) => response(code, body),
