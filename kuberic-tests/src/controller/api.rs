@@ -7,6 +7,7 @@ use std::{
 use http::{Method, Request, Response};
 use kube::{client::Body, Client};
 use serde_json::{json, Value};
+use tokio::sync::oneshot;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Kind {
@@ -14,6 +15,7 @@ pub enum Kind {
     Pod,
     ConfigMap,
     Service,
+    EndpointSlice,
 }
 
 impl Kind {
@@ -23,18 +25,25 @@ impl Kind {
             Self::Pod => "Pod",
             Self::ConfigMap => "ConfigMap",
             Self::Service => "Service",
+            Self::EndpointSlice => "EndpointSlice",
         }
     }
     fn version(self) -> &'static str {
-        if self == Self::Set {
-            "operator.kuberic.io/v1alpha2"
-        } else {
-            "v1"
+        match self {
+            Self::Set => "operator.kuberic.io/v1alpha2",
+            Self::EndpointSlice => "discovery.k8s.io/v1",
+            _ => "v1",
         }
     }
 }
 
 type Key = (String, Kind, String);
+
+struct PausedWrite {
+    key: Key,
+    arrived: oneshot::Sender<()>,
+    resume: oneshot::Receiver<()>,
+}
 
 #[derive(Default)]
 struct Store {
@@ -42,10 +51,13 @@ struct Store {
     revision: u64,
     unsupported: Option<String>,
     conflict: Option<(Kind, bool)>,
+    fail_response: Option<(Kind, bool)>,
     lose_response: Option<(Kind, bool)>,
     delete_conflict: Option<Kind>,
     lose_delete_response: Option<Kind>,
     deletes: Vec<(Kind, String, String, Option<i64>)>,
+    fm_service_ip: Option<String>,
+    paused_write: Option<PausedWrite>,
 }
 
 impl Store {
@@ -66,6 +78,30 @@ pub struct MockApi {
 }
 
 impl MockApi {
+    pub fn pause_next_write(
+        &self,
+        namespace: &str,
+        kind: Kind,
+        name: &str,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (arrived, waiting) = oneshot::channel();
+        let (resume, paused) = oneshot::channel();
+        let mut store = self.store.lock().unwrap();
+        assert!(
+            store.paused_write.is_none(),
+            "another write is already paused"
+        );
+        store.paused_write = Some(PausedWrite {
+            key: (namespace.into(), kind, name.into()),
+            arrived,
+            resume: paused,
+        });
+        (waiting, resume)
+    }
+
+    pub fn set_fm_service_ip(&self, ip: String) {
+        self.store.lock().unwrap().fm_service_ip = Some(ip);
+    }
     pub fn client(&self, namespace: &str) -> Client {
         let server = self.clone();
         Client::new(
@@ -85,6 +121,10 @@ impl MockApi {
         self.store.lock().unwrap().lose_response = Some((kind, status));
     }
 
+    pub fn fail_next_response(&self, kind: Kind, status: bool) {
+        self.store.lock().unwrap().fail_response = Some((kind, status));
+    }
+
     pub fn conflict_next_delete(&self, kind: Kind) {
         self.store.lock().unwrap().delete_conflict = Some(kind);
     }
@@ -95,6 +135,18 @@ impl MockApi {
 
     pub fn deletes(&self) -> Vec<(Kind, String, String, Option<i64>)> {
         self.store.lock().unwrap().deletes.clone()
+    }
+
+    pub fn lose_object(&self, namespace: &str, kind: Kind, name: &str, uid: &str) {
+        let mut store = self.store.lock().unwrap();
+        let key = (namespace.to_owned(), kind, name.to_owned());
+        let object = store.objects.get(&key).expect("lost object exists");
+        assert_eq!(
+            object["metadata"]["uid"], uid,
+            "cannot lose another incarnation"
+        );
+        store.objects.remove(&key);
+        store.revision();
     }
 
     pub fn finalize(&self, namespace: &str, kind: Kind, name: &str, uid: &str) {
@@ -127,6 +179,34 @@ impl MockApi {
     async fn handle(&self, request: Request<Body>) -> Response<Body> {
         let (parts, body) = request.into_parts();
         let body = body.collect_bytes().await.expect("test request body");
+        let paused = {
+            let mut store = self.store.lock().unwrap();
+            let matches = store.paused_write.is_some()
+                && matches!(parts.method, Method::PUT | Method::DELETE)
+                && route(&mut store, parts.uri.path()).is_ok_and(|route| {
+                    !route.status
+                        && route.name.as_ref().is_some_and(|name| {
+                            store.paused_write.as_ref().is_some_and(|paused| {
+                                paused.key == (route.namespace.clone(), route.kind, name.clone())
+                            })
+                        })
+                });
+            if matches {
+                store.paused_write.take()
+            } else {
+                None
+            }
+        };
+        if let Some(paused) = paused {
+            paused
+                .arrived
+                .send(())
+                .expect("paused-write observer dropped");
+            paused
+                .resume
+                .await
+                .expect("paused-write owner dropped without resuming");
+        }
         let result = execute(&mut self.store.lock().unwrap(), &parts, &body);
         match result {
             Ok((code, body)) => response(code, body),
@@ -172,6 +252,9 @@ fn route(store: &mut Store, path: &str) -> Result<Route, Failure> {
         ["", "apis", "operator.kuberic.io", "v1alpha2", "namespaces", namespace, resource, rest @ ..] => {
             (*namespace, *resource, rest, true)
         }
+        ["", "apis", "discovery.k8s.io", "v1", "namespaces", namespace, "endpointslices", rest @ ..] => {
+            (*namespace, "endpointslices", rest, false)
+        }
         _ => return Err(store.unsupported(format!("route {path}"))),
     };
     let kind = match (custom, resource) {
@@ -179,6 +262,7 @@ fn route(store: &mut Store, path: &str) -> Result<Route, Failure> {
         (false, "pods") => Kind::Pod,
         (false, "configmaps") => Kind::ConfigMap,
         (false, "services") => Kind::Service,
+        (false, "endpointslices") => Kind::EndpointSlice,
         _ => return Err(store.unsupported(format!("resource {resource}"))),
     };
     let (name, status) = match rest {
@@ -270,6 +354,23 @@ fn execute(
         object["metadata"]["resourceVersion"] = store.revision();
         if route.kind == Kind::Set {
             object["metadata"]["generation"] = json!(1);
+        }
+        if route.kind == Kind::Service {
+            let assigned = format!(
+                "10.96.{}.{}",
+                store.revision / 250 % 250,
+                store.revision % 250 + 1
+            );
+            let ip = if object["metadata"]["name"]
+                .as_str()
+                .is_some_and(|name| name.ends_with("-fm"))
+            {
+                store.fm_service_ip.clone().unwrap_or(assigned)
+            } else {
+                assigned
+            };
+            object["spec"]["clusterIP"] = json!(ip);
+            object["spec"]["clusterIPs"] = json!([ip]);
         }
         if route.kind == Kind::Pod {
             for container in object["spec"]["containers"]
@@ -401,6 +502,14 @@ fn execute(
         bumped["metadata"]["resourceVersion"] = store.revision();
         store.objects.insert(key, bumped);
         return Err(conflict("injected concurrent update"));
+    }
+    if store.fail_response == Some((route.kind, route.status)) {
+        store.fail_response = None;
+        return Err(Failure(
+            500,
+            "InternalError",
+            "injected failure without committing the write".into(),
+        ));
     }
     if route.kind == Kind::ConfigMap
         && old["immutable"] == true

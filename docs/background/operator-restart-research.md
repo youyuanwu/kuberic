@@ -247,7 +247,7 @@ but its fields and write ordering are not yet a safe recovery contract:
 - [CRD status](../../kuberic-operator/src/crd.rs#L208-L233) contains allocation,
   bindings and observed phase/endpoint/configuration/switchover information.
   Active membership, fresh repair incarnations, pending commands and replay
-  fences also live in [FM memory](../../kuberic-fm/src/state.rs#L129-L154).
+  fences also live in [FM memory](../../kuberic-fm/src/state.rs).
 - The [runtime sends effects](../../kuberic-fm/src/runtime.rs#L125-L134) before
   publishing its status observation. An observed status write is not a
   pre-effect transaction.

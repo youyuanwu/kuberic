@@ -7,16 +7,18 @@ use std::{
 
 use anyhow::{ensure, Context, Result};
 use k8s_openapi::api::core::v1::{ConfigMap, Pod, Service};
+use k8s_openapi::api::discovery::v1::EndpointSlice;
 use kube::{
-    api::{DeleteParams, ObjectMeta, PostParams, Preconditions},
+    api::{DeleteParams, ListParams, ObjectMeta, PostParams, Preconditions},
     Api, Client, ResourceExt,
 };
 
 use crate::{
+    authority::AuthorityView,
     plan::{new_allocation, owned},
     resources::{self, POD_UID},
-    BootstrapWait, ControllerPhase, FmApi, KubericSet, KubericSetStatus, Observation, Plan,
-    ProcessApi, Settings, Teardown, TeardownStage,
+    BootstrapWait, ControllerPhase, FmApi, KubericSet, KubericSetStatus, NativeAuthorityV1,
+    Observation, Plan, ProcessApi, ProjectionTarget, Settings, Teardown, TeardownStage,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,6 +34,8 @@ pub struct ReconcileOutcome {
 pub enum StaleObservation {
     Resources,
     Premise,
+    Owner,
+    Projection,
 }
 
 impl fmt::Display for StaleObservation {
@@ -41,6 +45,10 @@ impl fmt::Display for StaleObservation {
                 "observation changed before effect; reobserve instead of applying stale authority"
             }
             Self::Premise => "reconciliation premise changed before effect",
+            Self::Owner => {
+                "native authority belongs to another owner; stale workers have no effect rights"
+            }
+            Self::Projection => "child projection belongs to different or newer authority",
         })
     }
 }
@@ -53,6 +61,7 @@ pub struct Reconciler {
     pods: Api<Pod>,
     maps: Api<ConfigMap>,
     services: Api<Service>,
+    endpoints: Api<EndpointSlice>,
     fm: Arc<dyn FmApi>,
     processes: Arc<dyn ProcessApi>,
     clock: Arc<dyn Fn() -> Result<u64> + Send + Sync>,
@@ -73,7 +82,8 @@ impl Reconciler {
             sets: Api::namespaced(client.clone(), &settings.namespace),
             pods: Api::namespaced(client.clone(), &settings.namespace),
             maps: Api::namespaced(client.clone(), &settings.namespace),
-            services: Api::namespaced(client, &settings.namespace),
+            services: Api::namespaced(client.clone(), &settings.namespace),
+            endpoints: Api::namespaced(client, &settings.namespace),
             settings,
             fm,
             processes,
@@ -97,6 +107,37 @@ impl Reconciler {
 
     async fn observe_set(&self, set: KubericSet) -> Result<Observation> {
         let name = set.name_any();
+        let uid = set.uid().context("KubericSet has no UID")?;
+        let owner_scope = self
+            .fm
+            .owner_scope(
+                &uid,
+                set.status
+                    .as_ref()
+                    .and_then(|status| status.native_authority.as_ref())
+                    .map(|native| &native.owner),
+            )
+            .await;
+        let discovery_name = crate::discovery::name(&name);
+        let mut slices = self
+            .endpoints
+            .list(
+                &ListParams::default()
+                    .labels(&format!("kubernetes.io/service-name={discovery_name}")),
+            )
+            .await?
+            .items;
+        let fm_foreign_endpoints = slices
+            .iter()
+            .any(|slice| slice.name_any() != discovery_name);
+        let fm_endpoints = if let Some(index) = slices
+            .iter()
+            .position(|slice| slice.name_any() == discovery_name)
+        {
+            Some(slices.swap_remove(index))
+        } else {
+            self.endpoints.get_opt(&discovery_name).await?
+        };
         let mut pods = Vec::new();
         let mut config_maps = Vec::new();
         for index in 1..=3 {
@@ -118,11 +159,21 @@ impl Reconciler {
                 .services
                 .get_opt(&resources::write_service_name(&name))
                 .await?,
+            fm_service: self
+                .services
+                .get_opt(&crate::discovery::name(&name))
+                .await?
+                .map(Box::new),
+            fm_endpoints: fm_endpoints.map(Box::new),
+            fm_foreign_endpoints,
+            fm_listener: self.fm.listener_address().await?,
             fm: self.fm.observe().await?,
             processes,
             fm_allocation: self.fm.allocation().await?,
             process_allocation: self.processes.allocation().await?,
             now_unix_ms: (self.clock)()?,
+            fm_holder_id: self.fm.holder_id(),
+            owner_scope,
         })
     }
 
@@ -162,19 +213,119 @@ impl Reconciler {
                     == observation
                         .service
                         .as_ref()
-                        .map(|object| (object.uid(), object.resource_version())),
+                        .map(|object| (object.uid(), object.resource_version()))
+                && current
+                    .fm_service
+                    .as_ref()
+                    .map(|object| (object.uid(), object.resource_version()))
+                    == observation
+                        .fm_service
+                        .as_ref()
+                        .map(|object| (object.uid(), object.resource_version()))
+                && current
+                    .fm_endpoints
+                    .as_ref()
+                    .map(|object| (object.uid(), object.resource_version()))
+                    == observation
+                        .fm_endpoints
+                        .as_ref()
+                        .map(|object| (object.uid(), object.resource_version()))
+                && current.fm_listener == observation.fm_listener
+                && current.fm_foreign_endpoints == observation.fm_foreign_endpoints
+                && current.owner_scope == observation.owner_scope,
             StaleObservation::Resources
         );
         Ok(current)
     }
 
+    async fn require_owner(&self, set: &KubericSet) -> Result<()> {
+        self.require_scope(set).await?;
+        if self.fm.allocation().await?.is_some() {
+            if let Some(native) = set
+                .status
+                .as_ref()
+                .and_then(|status| status.native_authority.as_ref())
+            {
+                let allocation = set
+                    .status
+                    .as_ref()
+                    .and_then(|status| status.allocation.as_ref())
+                    .context("owner fence has no allocation")?;
+                ensure!(
+                    native.owner.holder_id == self.fm.holder_id()
+                        && native.owner.instance == allocation.fm.instance
+                        && native.owner.generation == allocation.fm.generation,
+                    StaleObservation::Owner
+                );
+            }
+        }
+        Ok(())
+    }
+
+    async fn require_scope(&self, set: &KubericSet) -> Result<()> {
+        if let Some(native) = set
+            .status
+            .as_ref()
+            .and_then(|status| status.native_authority.as_ref())
+        {
+            ensure!(
+                self.fm
+                    .owner_scope(&set.uid().context("KubericSet has no UID")?, None)
+                    .await
+                    .as_ref()
+                    == Some(&native.owner),
+                StaleObservation::Owner
+            );
+        }
+        Ok(())
+    }
+
+    async fn require_projection_writer(&self, set: &KubericSet) -> Result<()> {
+        self.require_scope(set).await?;
+        ensure!(
+            set.status
+                .as_ref()
+                .and_then(|status| status.native_authority.as_ref())
+                .is_some_and(|native| native.owner.holder_id == self.fm.holder_id()),
+            StaleObservation::Owner
+        );
+        Ok(())
+    }
+
     async fn status(&self, set: &KubericSet, status: KubericSetStatus) -> Result<()> {
         let mut next = set.clone();
         next.status = Some(status);
+        if next.status.as_ref().is_some_and(|status| {
+            status.native_authority.is_some() && status.phase != ControllerPhase::Blocked
+        }) {
+            AuthorityView::new(&next)?;
+        }
         self.sets
             .replace_status(&set.name_any(), &PostParams::default(), &next)
             .await?;
         Ok(())
+    }
+
+    async fn commit_authority(&self, set: &KubericSet, status: KubericSetStatus) -> Result<()> {
+        match self.status(set, status.clone()).await {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                if matches!(error.downcast_ref::<kube::Error>(), Some(kube::Error::Api(response)) if response.code == 409)
+                {
+                    return Err(error);
+                }
+                let current = self.sets.get(&set.name_any()).await.with_context(|| {
+                    format!("resolving ambiguous native authority acceptance: {error:#}")
+                })?;
+                ensure!(
+                    current.uid() == set.uid() && current.status.as_ref() == Some(&status),
+                    error.context(
+                        "ambiguous native write did not confirm the exact accepted authority"
+                    )
+                );
+                Ok(())
+            }
+        }
     }
 
     pub async fn reconcile(&self, name: &str) -> Result<ReconcileOutcome> {
@@ -203,6 +354,16 @@ impl Reconciler {
     }
 
     pub async fn apply(&self, observation: &Observation, plan: Plan) -> Result<ReconcileOutcome> {
+        // Bound both runtime and direct library callers' async frames.
+        Box::pin(self.apply_inner(observation, plan)).await
+    }
+
+    async fn apply_inner(&self, observation: &Observation, plan: Plan) -> Result<ReconcileOutcome> {
+        if matches!(plan, Plan::FenceProjection(_)) {
+            self.require_projection_writer(&observation.set).await?;
+        } else {
+            self.require_owner(&observation.set).await?;
+        }
         if let Plan::Blocked(reason) = plan {
             return self.block(observation, reason).await;
         }
@@ -214,6 +375,12 @@ impl Reconciler {
             });
         }
         let current = self.current(observation).await?;
+        if matches!(plan, Plan::FenceProjection(_)) {
+            self.require_projection_writer(&current.set).await?;
+        } else {
+            self.require_owner(&current.set).await?;
+            crate::projection::require_current(&current)?;
+        }
         ensure!(
             crate::evaluate(&current, &self.settings) == plan,
             StaleObservation::Premise
@@ -222,6 +389,9 @@ impl Reconciler {
         let accepted = set.status.as_ref().cloned().unwrap_or_default();
         let allocation = accepted.allocation.as_ref();
         match plan {
+            Plan::FenceProjection(target) => {
+                Box::pin(self.fence_projection(&current, target)).await?;
+            }
             Plan::AddFinalizer | Plan::RemoveFinalizer => {
                 let mut next = set.clone();
                 let finalizers = next.metadata.finalizers.get_or_insert_default();
@@ -249,6 +419,10 @@ impl Reconciler {
                 self.status(
                     set,
                     KubericSetStatus {
+                        native_authority: Some(NativeAuthorityV1::initial(
+                            self.fm.holder_id(),
+                            &draft,
+                        )),
                         allocation: Some(draft),
                         ..KubericSetStatus::default()
                     },
@@ -275,6 +449,28 @@ impl Reconciler {
                     )
                     .await?;
             }
+            Plan::CreateFmService => {
+                self.services
+                    .create(
+                        &PostParams::default(),
+                        &crate::discovery::service(set, allocation.context("missing allocation")?)?,
+                    )
+                    .await?;
+            }
+            Plan::CreateFmEndpointSlice => {
+                self.endpoints
+                    .create(
+                        &PostParams::default(),
+                        &crate::discovery::endpoint_slice(
+                            set,
+                            allocation.context("missing allocation")?,
+                            current
+                                .fm_listener
+                                .context("original FM listener is unavailable")?,
+                        )?,
+                    )
+                    .await?;
+            }
             Plan::CreatePod(index) => {
                 self.pods
                     .create(
@@ -295,6 +491,23 @@ impl Reconciler {
                     .labels
                     .get_or_insert_default()
                     .insert(POD_UID.into(), uid);
+                self.pods
+                    .replace(&pod.name_any(), &PostParams::default(), &pod)
+                    .await?;
+            }
+            Plan::RetainCleanupReport(index) | Plan::ReleaseCleanupReport(index) => {
+                let mut pod = current
+                    .pods
+                    .get(index)
+                    .and_then(Option::as_ref)
+                    .context("missing original cleanup-report Pod")?
+                    .clone();
+                let finalizers = pod.metadata.finalizers.get_or_insert_default();
+                if matches!(plan, Plan::RetainCleanupReport(_)) {
+                    finalizers.push(crate::processes::FINALIZER.into());
+                } else {
+                    finalizers.retain(|value| value != crate::processes::FINALIZER);
+                }
                 self.pods
                     .replace(&pod.name_any(), &PostParams::default(), &pod)
                     .await?;
@@ -331,6 +544,12 @@ impl Reconciler {
             }
             Plan::Route(selector) => {
                 let mut service = current.service.context("missing owned Service")?;
+                crate::projection::stamp_epoch(
+                    &mut service.metadata,
+                    set.status
+                        .as_ref()
+                        .and_then(|status| status.configuration_epoch),
+                );
                 service
                     .spec
                     .as_mut()
@@ -341,13 +560,28 @@ impl Reconciler {
                     .await?;
             }
             Plan::Status(status) => {
-                self.status(set, *status).await?;
+                if status.allocation != accepted.allocation
+                    || status.native_authority != accepted.native_authority
+                    || status.primary_node_id != accepted.primary_node_id
+                    || status.configuration_epoch != accepted.configuration_epoch
+                    || status
+                        .teardown
+                        .as_ref()
+                        .map(|teardown| &teardown.native_deleted)
+                        != accepted
+                            .teardown
+                            .as_ref()
+                            .map(|teardown| &teardown.native_deleted)
+                {
+                    self.commit_authority(set, *status).await?;
+                } else {
+                    self.status(set, *status).await?;
+                }
             }
             Plan::AwaitBootstrap => {
                 let mut next = accepted;
                 next.phase = ControllerPhase::Stopping;
                 next.service_endpoint = None;
-                next.primary_node_id = None;
                 next.reason = None;
                 next.bootstrap_wait = Some(BootstrapWait {
                     started_unix_ms: current.now_unix_ms,
@@ -365,7 +599,6 @@ impl Reconciler {
                 let mut next = accepted;
                 next.phase = ControllerPhase::Stopping;
                 next.service_endpoint = None;
-                next.primary_node_id = None;
                 next.reason = None;
                 next.teardown = Some(Teardown {
                     cohort,
@@ -376,6 +609,8 @@ impl Reconciler {
                         .checked_add(self.settings.teardown_timeout_ms)
                         .context("teardown deadline overflow")?,
                     stage: TeardownStage::NativeDeletion,
+                    native_deleted: Default::default(),
+                    cleanup_confirmed: Default::default(),
                 });
                 self.status(set, next).await?;
             }
@@ -386,6 +621,15 @@ impl Reconciler {
                     .as_mut()
                     .context("missing retained teardown")?;
                 teardown.stage = stage;
+                if stage == TeardownStage::Pods {
+                    teardown.native_deleted = teardown
+                        .cohort
+                        .allocation
+                        .nodes
+                        .iter()
+                        .map(|node| node.node_id.clone())
+                        .collect();
+                }
                 next.phase = if stage == TeardownStage::Complete {
                     ControllerPhase::Stopped
                 } else {
@@ -399,13 +643,59 @@ impl Reconciler {
                 target_node_id,
                 previous_configuration_epoch,
             } => {
-                if let Err(error) = self
+                let intent = match self
                     .fm
-                    .switchover(&cohort, &target_node_id, previous_configuration_epoch)
+                    .propose_switchover(&cohort, &target_node_id, previous_configuration_epoch)
                     .await
                 {
+                    Ok(intent) => intent,
+                    Err(error) => {
+                        if error.is::<StaleObservation>() {
+                            return Err(error);
+                        }
+                        return self
+                            .block(&current, format!("native switchover refused: {error:#}"))
+                            .await;
+                    }
+                };
+                let revalidated = self.current(&current).await?;
+                ensure!(
+                    matches!(
+                        crate::evaluate(&revalidated, &self.settings),
+                        Plan::Switchover { .. }
+                    ),
+                    StaleObservation::Premise
+                );
+                let report = revalidated
+                    .fm
+                    .as_ref()
+                    .context("missing original native handoff evidence")?;
+                let next = AuthorityView::handoff(&revalidated.set, report)?.accept(&intent)?;
+                self.commit_authority(&revalidated.set, next).await?;
+            }
+            Plan::ExecuteSwitchover(committed) => {
+                if let Err(error) = self.fm.accept_switchover(&committed).await {
+                    if error.is::<StaleObservation>() {
+                        return Err(error);
+                    }
                     return self
-                        .block(&current, format!("native switchover refused: {error:#}"))
+                        .block(
+                            &current,
+                            format!("committed native switchover refused: {error:#}"),
+                        )
+                        .await;
+                }
+            }
+            Plan::Native(proposal) => {
+                if let Err(error) = self.fm.accept_native(&proposal).await {
+                    if error.is::<StaleObservation>() {
+                        return Err(error);
+                    }
+                    return self
+                        .block(
+                            &current,
+                            format!("committed native execution failed: {error:#}"),
+                        )
                         .await;
                 }
             }
@@ -442,6 +732,30 @@ impl Reconciler {
                     )
                     .await?;
             }
+            Plan::DeleteFmService => {
+                let service = current
+                    .fm_service
+                    .as_ref()
+                    .context("missing bound FM Service")?;
+                self.services
+                    .delete(
+                        &service.name_any(),
+                        &delete_params(&service.metadata, false)?,
+                    )
+                    .await?;
+            }
+            Plan::DeleteFmEndpointSlice => {
+                let endpoints = current
+                    .fm_endpoints
+                    .as_ref()
+                    .context("missing FM EndpointSlice")?;
+                self.endpoints
+                    .delete(
+                        &endpoints.name_any(),
+                        &delete_params(&endpoints.metadata, false)?,
+                    )
+                    .await?;
+            }
             Plan::Wait | Plan::Blocked(_) => unreachable!("handled before effects"),
         }
         Ok(ReconcileOutcome {
@@ -452,16 +766,17 @@ impl Reconciler {
     }
 
     async fn block(&self, observation: &Observation, reason: String) -> Result<ReconcileOutcome> {
-        let current = self.observe(&observation.set.name_any()).await?;
-        ensure!(
-            current.set.uid() == observation.set.uid(),
-            "KubericSet UID changed before withdrawal"
-        );
+        let current = self.current(observation).await?;
+        self.require_owner(&current.set).await?;
+        crate::projection::require_current(&current)?;
         let mut errors = Vec::new();
         if let Some(report) = &current.fm {
             if report.cohort.allocation.resource_uid
                 == current.set.uid().context("KubericSet has no UID")?
-                && current.fm_allocation.as_ref() == Some(&report.cohort.allocation)
+                && current
+                    .fm_allocation
+                    .as_ref()
+                    .is_some_and(|reserved| report.cohort.allocation.matches_reservation(reserved))
                 && !report.joined
             {
                 if let Err(error) = self.fm.invalidate(&report.cohort, &reason).await {
@@ -480,9 +795,25 @@ impl Reconciler {
                     service.metadata.uid.as_deref() == Some(teardown.service_uid.as_str())
                 });
             if owned(&service.metadata, &current.set) && original_service {
+                let metadata = service.metadata.clone();
+                if current
+                    .set
+                    .status
+                    .as_ref()
+                    .is_some_and(|status| status.native_authority.is_some())
+                {
+                    crate::projection::stamp_epoch(
+                        &mut service.metadata,
+                        current
+                            .set
+                            .status
+                            .as_ref()
+                            .and_then(|status| status.configuration_epoch),
+                    );
+                }
                 let spec = service.spec.as_mut().context("Service has no spec")?;
                 let disabled = resources::disabled_selector(&current.set)?;
-                if spec.selector.as_ref() != Some(&disabled) {
+                if spec.selector.as_ref() != Some(&disabled) || service.metadata != metadata {
                     spec.selector = Some(disabled);
                     match self
                         .services
@@ -498,7 +829,6 @@ impl Reconciler {
         let mut next = current.set.status.clone().unwrap_or_default();
         next.phase = ControllerPhase::Blocked;
         next.service_endpoint = None;
-        next.primary_node_id = None;
         next.reason = Some(reason.clone());
         if current.set.status.as_ref() != Some(&next) {
             match self.status(&current.set, next).await {
@@ -512,6 +842,78 @@ impl Reconciler {
             blocked: Some(reason),
             resource_absent: false,
         })
+    }
+
+    async fn fence_projection(
+        &self,
+        current: &Observation,
+        target: ProjectionTarget,
+    ) -> Result<()> {
+        let owner = &current
+            .set
+            .status
+            .as_ref()
+            .and_then(|status| status.native_authority.as_ref())
+            .context("missing committed projection owner")?
+            .owner;
+        let mut metadata = target.metadata(current)?.clone();
+        crate::projection::stamp_owner(&mut metadata, owner);
+        match target {
+            ProjectionTarget::ClientService | ProjectionTarget::FmService => {
+                let mut service = match target {
+                    ProjectionTarget::ClientService => current
+                        .service
+                        .as_ref()
+                        .context("missing client Service")?
+                        .clone(),
+                    _ => current
+                        .fm_service
+                        .as_deref()
+                        .context("missing FM Service")?
+                        .clone(),
+                };
+                service.metadata = metadata;
+                self.services
+                    .replace(&service.name_any(), &PostParams::default(), &service)
+                    .await?;
+            }
+            ProjectionTarget::Pod(index) => {
+                let mut pod = current
+                    .pods
+                    .get(index)
+                    .and_then(Option::as_ref)
+                    .context("missing original Pod")?
+                    .clone();
+                pod.metadata = metadata;
+                self.pods
+                    .replace(&pod.name_any(), &PostParams::default(), &pod)
+                    .await?;
+            }
+            ProjectionTarget::ConfigMap(index) => {
+                let mut map = current
+                    .config_maps
+                    .get(index)
+                    .and_then(Option::as_ref)
+                    .context("missing original ConfigMap")?
+                    .clone();
+                map.metadata = metadata;
+                self.maps
+                    .replace(&map.name_any(), &PostParams::default(), &map)
+                    .await?;
+            }
+            ProjectionTarget::FmEndpointSlice => {
+                let mut endpoints = current
+                    .fm_endpoints
+                    .as_deref()
+                    .context("missing FM EndpointSlice")?
+                    .clone();
+                endpoints.metadata = metadata;
+                self.endpoints
+                    .replace(&endpoints.name_any(), &PostParams::default(), &endpoints)
+                    .await?;
+            }
+        }
+        Ok(())
     }
 }
 

@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use anyhow::{ensure, Context, Result};
 use async_trait::async_trait;
 use k8s_openapi::api::core::v1::Pod;
-use kube::{api::PostParams, Api, Client, ResourceExt};
+use kube::{Api, Client, ResourceExt};
 use tokio::sync::Mutex;
 
 use crate::{
@@ -71,7 +71,13 @@ impl ProcessApi for PodProcesses {
     }
 
     async fn observe(&self, cohort: &FrozenCohort) -> Result<Option<ProcessObservation>> {
-        if self.admission.allocation().await.as_ref() != Some(&cohort.allocation) {
+        if !self
+            .admission
+            .allocation()
+            .await
+            .as_ref()
+            .is_some_and(|reserved| cohort.allocation.matches_reservation(reserved))
+        {
             return Ok(None);
         }
         let mut original = self.cohort.lock().await;
@@ -102,7 +108,7 @@ impl ProcessApi for PodProcesses {
         for (node, binding) in cohort.allocation.nodes.iter().zip(&cohort.bindings) {
             let pod = self.pods.get_opt(&node.pod_name).await?;
             let outcome = match pod {
-                Some(mut pod) => {
+                Some(pod) => {
                     let owned = pod
                         .metadata
                         .owner_references
@@ -178,33 +184,14 @@ impl ProcessApi for PodProcesses {
                     }
                     let complete = reports.get(&binding.pod_uid);
                     let held = pod.finalizers().iter().any(|value| value == FINALIZER);
-                    if complete.is_some() && held {
-                        pod.metadata
-                            .finalizers
-                            .get_or_insert_default()
-                            .retain(|value| value != FINALIZER);
-                        self.pods
-                            .replace(&node.pod_name, &PostParams::default(), &pod)
-                            .await?;
-                    } else if complete.is_none() && !held {
-                        if pod.metadata.deletion_timestamp.is_some() {
-                            nodes.push(NodeCleanup {
-                                pod_uid: binding.pod_uid.clone(),
-                                outcome: CleanupState::Failed(
-                                    "Pod deletion began without a retained cleanup observer".into(),
-                                ),
-                            });
-                            continue;
-                        }
-                        // Retain kubelet's actual termination message, not an annotation
-                        // inferred from Pod disappearance or native FM completion.
-                        pod.metadata
-                            .finalizers
-                            .get_or_insert_default()
-                            .push(FINALIZER.into());
-                        self.pods
-                            .replace(&node.pod_name, &PostParams::default(), &pod)
-                            .await?;
+                    if complete.is_none() && !held && pod.metadata.deletion_timestamp.is_some() {
+                        nodes.push(NodeCleanup {
+                            pod_uid: binding.pod_uid.clone(),
+                            outcome: CleanupState::Failed(
+                                "Pod deletion began without retained cleanup evidence".into(),
+                            ),
+                        });
+                        continue;
                     }
                     match complete {
                         Some(report) => CleanupState::Complete(report.receipt()?),
@@ -274,7 +261,8 @@ mod tests {
                 fm: crate::FmAuthority {
                     id: "fm".into(),
                     instance: 1,
-                    address: "10.0.0.1:19000".into(),
+                    address: Some("10.0.0.1:19000".into()),
+                    service_uid: Some("fm-service".into()),
                     generation: 1,
                 },
                 spec: set.spec,

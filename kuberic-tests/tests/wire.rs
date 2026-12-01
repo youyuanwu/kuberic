@@ -6,7 +6,7 @@ use anyhow::Result;
 use fube_node::control::wire::{self, Link};
 use fube_ra::protocol::*;
 use furpc::Message;
-use kuberic_fm::{Config, Phase, State, Status};
+use kuberic_fm::{Config, ListenerBinding, Phase, State, Status};
 use tokio::{
     net::TcpListener,
     sync::{oneshot, watch},
@@ -80,21 +80,33 @@ async fn receive_action(link: &Link, action: &str, superseded: &[&Message]) -> M
 
 #[tokio::test]
 async fn native_channels_drive_scripted_bootstrap_retry_create_and_owned_teardown() {
-    scripted_lifecycle(false).await;
+    scripted_lifecycle(false, false).await;
 }
 
 #[tokio::test]
 async fn native_channels_route_scripted_candidate_changes_then_repair_and_delete_final_membership()
 {
-    scripted_lifecycle(true).await;
+    scripted_lifecycle(true, false).await;
 }
 
-async fn scripted_lifecycle(redirect: bool) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+#[tokio::test]
+async fn forwarded_native_discovery_preserves_original_identities_topology_and_lifecycle() {
+    scripted_lifecycle(true, true).await;
+}
+
+async fn scripted_lifecycle(redirect: bool, forwarded: bool) {
     let mut config = support::config();
-    config.fm.address = match listener.local_addr().unwrap() {
-        std::net::SocketAddr::V4(address) => address,
-        _ => unreachable!(),
+    let (listener, proxy) = if forwarded {
+        let (listener, advertised, proxy) = support::forwarded_listener().await;
+        config.fm.address = advertised;
+        (listener, Some(proxy))
+    } else {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        config.fm.address = match listener.local_addr().unwrap() {
+            std::net::SocketAddr::V4(address) => address,
+            _ => unreachable!(),
+        };
+        (ListenerBinding::Direct(listener), None)
     };
     let (stop, stopped) = oneshot::channel();
     let (status, mut observed) = watch::channel(State::new(config.clone()).unwrap().status());
@@ -255,6 +267,59 @@ async fn scripted_lifecycle(redirect: bool) {
         .unwrap()
         .unwrap();
     assert_eq!(observed.borrow().phase, Phase::Stopped);
+    if let Some(proxy) = proxy {
+        tokio::time::timeout(Duration::from_secs(3), proxy)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn implicit_or_mismatched_forwarding_cannot_start_a_native_session() {
+    for mode in ["direct", "wrong advertisement", "wildcard binding"] {
+        let advertised = TcpListener::bind("127.0.0.10:0").await.unwrap();
+        let mut config = support::config();
+        config.fm.address = match advertised.local_addr().unwrap() {
+            std::net::SocketAddr::V4(address) => address,
+            _ => unreachable!(),
+        };
+        let listener = TcpListener::bind(if mode == "wildcard binding" {
+            "0.0.0.0:0"
+        } else {
+            "127.0.0.1:0"
+        })
+        .await
+        .unwrap();
+        let binding = if mode == "direct" {
+            ListenerBinding::Direct(listener)
+        } else {
+            ListenerBinding::Forwarded {
+                advertised_address: if mode == "wrong advertisement" {
+                    "127.0.0.11:19001".parse().unwrap()
+                } else {
+                    config.fm.address
+                },
+                listener,
+            }
+        };
+        let error = kuberic_fm::run(
+            config,
+            binding,
+            std::future::pending::<Result<()>>(),
+            |_| panic!("invalid binding must fail before native state publication"),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains(if mode == "wildcard binding" {
+                "concrete unicast IPv4"
+            } else {
+                "configured advertised address"
+            }),
+            "{mode}: {error:#}"
+        );
+    }
 }
 
 #[tokio::test]

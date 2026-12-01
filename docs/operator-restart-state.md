@@ -1,9 +1,13 @@
 # Minimal persisted FM state contract
 
-**Status: proposed, not implemented.** This specifies the storage contract for
-the [operator restart design](operator-restart-design.md). It does not update
-the CRD or enable restart recovery. Native observation/replay dependencies
-below are requirements, not capabilities claimed for the current fube pin.
+**Status: fresh-lifetime authority implemented; recovery remains proposed.**
+The CRD now carries versioned C/T/repair and owner authority, initialized by
+allocation CAS and checked before reconciler-controlled native acceptance.
+This specifies the storage contract for the
+[operator restart design](operator-restart-design.md); it does not enable
+restart recovery. Stable discovery is implemented for fresh lifetimes; owner
+handover and native observation/replay dependencies below remain requirements,
+not capabilities claimed for the current fube pin.
 
 The contract covers the existing fixed 3/2 volatile, original-Node profile.
 New lifetimes use this schema from bootstrap. Existing deployments are not
@@ -42,9 +46,10 @@ keep FM decisions pure, parent CAS in the reconciler and observation read-only.
 
 ## 2. Concrete status layout
 
-The names and types below define the proposed version-1 contract, not executable
-Rust definitions. Optional means absent, not a permissive default for malformed
-or partially written authority. Closed records reject unknown fields.
+The names and types below describe the version-1 authority now represented by
+the CRD, plus explicitly marked future recovery requirements.
+Optional means absent, not a permissive default for malformed or partially
+written authority. Closed records reject unknown fields.
 
 ### 2.1 Reuse existing fields
 
@@ -61,22 +66,21 @@ or partially written authority. Closed records reject unknown fields.
 | `status.teardown` | Retain accepted deletion scope/client Service UID and compact receipts; existing timing is diagnostic, not completion authority |
 | `status.phase`, `reason`, `serviceEndpoint` | Derived presentation, not substitutes for C or native completion |
 
-The epoch/Primary fields currently project in-memory FM status. For
-recovery-enabled version 1 they become part of C and must be committed with
-its membership. In particular, do not clear `primaryNodeId` merely because
-routing is disabled. This is a deliberate schema/semantics change for new
-lifetimes, not current implemented behavior.
+The epoch/Primary fields are now canonical C for fresh version-1 lifetimes
+and are committed with exact completed membership before dependent effects.
+`primaryNodeId` is retained when routing is disabled, during failure and through
+teardown. This intentional new-lifetime semantics does not enable recovery.
 
-Add `status.allocation.fm.serviceUid` when binding the stable FM-discovery
-Service. Existing `allocation.fm.address` becomes that Service's lifetime
+`status.allocation.fm.serviceUid` is committed when binding the stable FM-discovery
+Service. `allocation.fm.address` is that Service's lifetime
 address. In version 1, the UID/address pair is absent while the initial
 Service is unbound; this is a permitted incomplete provisioning state, not an
 empty string, placeholder address or partially valid native endpoint. After
 observing the exact owned Service, commit its UID and assigned address
 together before publishing any original native configuration. Once bound,
 both are immutable; a missing/replaced bound Service blocks rather than
-authorizing a new binding. This deliberately changes the current required
-address field for new versioned lifetimes; it is not implemented.
+authorizing a new binding. This deliberate optional-pair change is implemented
+for fresh versioned lifetimes; it does not import older allocations.
 The allocated logical FM ID remains unchanged.
 `allocation.fm.instance`/`generation` describe initial bootstrap seeds; current
 owner values below must not rewrite immutable original runner configurations.
@@ -85,6 +89,20 @@ Accepting a later authorized FM incarnation is an upstream requirement.
 Other support-resource names and the EndpointSlice/listener backend are
 reconciled from parent ownership and current owner observations. Do not copy
 their mutable addresses, ports or resourceVersions into another durable cache.
+The fresh operator labels its selectorless Service's EndpointSlice with the
+Service name and attaches the exact Service UID and committed holder,
+instance and generation. Its one address/port must match the original reserved
+listener. Conflicting projections and additional unowned slices block. The
+projection can be recreated while the same original owner is admitted, but
+cannot authorize a new FM session or Node takeover.
+
+Mutable children also carry explicit writer holder/instance/generation
+annotations. Their lifetime UID and original child binding remain required.
+Metadata-only owner barriers use child UID/resourceVersion CAS; client Services
+project C's publication epoch even when their selector does not change.
+These are fenced projections, not new canonical authority or native admission.
+An FM backend's first-observed effect scope is retained locally across facade
+recreation, never restored from status as session ownership.
 
 ### 2.2 New authority section
 
@@ -130,11 +148,18 @@ The section is stored at `status.nativeAuthority`. An authority-bearing
 partial record is invalid; initial allocation/binding may be incomplete only
 as explicitly permitted by section 2.1 and the initial resource-binding gate.
 
-Create the complete initial authority section in the first accepted-allocation
+The fresh operator creates the complete initial authority section in the first accepted-allocation
 CAS: C absent, `members` empty, bootstrap intent present and the initial owner
 bound. Complete exact resource binding before opening the native effect gate.
 An older allocation without this version marker is not a recoverable new
 lifetime.
+
+The native adapter retains exact proposals and original correlated channels;
+the reconciler commits changed authority or essential deletion receipts before
+granting their commands/ACKs. Owner changes fence the old admitted backend's
+effects, including `Blocked`; they do not perform native takeover. Local
+reservation/session caches and full evidence remain necessary for the original
+lifetime, not sufficient for reconstructing it in a replacement process.
 
 Derive provisioning, native-control and cleanup-only execution modes using the
 [recovery ordering](operator-restart-design.md#6-recovery-is-normal-reconciliation-after-ownership-handover);
@@ -365,6 +390,14 @@ TeardownReceipts {
 These are fields on `status.teardown`, not another object. Missing sets in a
 fully initialized version-1 teardown are invalid; empty means no receipts.
 
+The fresh-only operator now implements these compact sets and explicit
+receipt-before-retention-release effects. It records `nativeDeleted` at the
+all-native-deletion barrier, then `cleanupConfirmed` per validated original
+Pod report. It still requires the original FM/process backends and cached
+full reports; versioned initialization, frozen durable C and reconstruction
+below remain proposed. Older statuses decode missing sets as empty, which
+does not supply a receipt or authorize recovery.
+
 | Field | Commit rule | Retention and reconstruction |
 |---|---|---|
 | `nativeDeleted` | Add a Node only after its exact successful native deletion reply | C is frozen throughout native teardown, so the Node maps to one exact replica/epoch; no duplicate full reply body is needed |
@@ -503,7 +536,7 @@ raw wire history, an event journal or another application owner.
 ## 6. Current FM field-by-field disposition
 
 This inventory covers every field of the current
-[`State`](../kuberic-fm/src/state.rs#L129-L154), not a serialization plan.
+[`State`](../kuberic-fm/src/state.rs), not a serialization plan.
 Nested state is classified separately where needed.
 
 | Current field | Disposition in the proposed contract |

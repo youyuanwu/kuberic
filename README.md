@@ -42,6 +42,8 @@ recovery, application and operational capabilities relative to the old stack.
 The [operator restart design](docs/operator-restart-design.md) proposes minimal
 FM authority on KubericSet, watch-driven reconciliation and native recovery;
 it does not change current restart support.
+The [move-forward proposal](docs/move-forward-proposal.md) sequences Kuberic's
+own FM-core and durable-reconciler work, with explicit fube recovery gates.
 
 ## Build and basic tests
 

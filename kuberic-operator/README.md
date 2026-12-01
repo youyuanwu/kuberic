@@ -1,11 +1,73 @@
 # Experimental namespace operator
 
 `kuberic-operator` deploys the current fube-backed reconciler. It watches
-KubericSets and their Pods, ConfigMaps and Services in one namespace, and
-requeues even without Kubernetes events so native FM progress and deadlines
-continue to be observed. Each KubericSet UID has its own original in-memory
+KubericSets and their Pods, ConfigMaps, Services and EndpointSlices in one namespace, and
+uses targeted native callbacks to wake the existing reconciliation queue and
+periodic requeues for deadlines. The callback path enables `kube-runtime`'s
+experimental `unstable-runtime-reconcile-on` feature. Each KubericSet UID has its own original in-memory
 FM/process admission and a reserved concrete Pod-IP listener. Name reuse cannot
 reuse another UID's authority.
+
+Before new client publication, the reconciler commits the native-completed
+Primary and configuration epoch by KubericSet status CAS. This gate covers
+bootstrap, handoff, application-loss reconfiguration and final repair
+admission. Conflicts and lost replies reobserve; a stale routing plan cannot
+skip a newer configuration's commit even when its selector is unchanged.
+Same-Primary Secondary repair retains its already-valid route and endpoint.
+The first allocation CAS initializes versioned `status.nativeAuthority` with
+the original owner, empty membership and accepted bootstrap intent. Canonical
+C includes exact completed replica IDs/instances; accepted T and repair lineage
+retain the outstanding successor and predecessor-deletion evidence. The checked
+`AuthorityView` rejects inconsistent combined records. Canonical Primary,
+epoch and membership are not erased during reconfiguration, failure or teardown.
+
+The native adapter retains immutable proposals and original correlated RPC
+ownership. The reconciler commits changed authority and essential receipts
+before granting native commands/ACKs, including loss, repair and individual Node
+deletion. Unchanged exact retries do not cause redundant CAS writes. Owner
+changes fence old-backend native/failure effects; they do not negotiate takeover.
+Standalone FM execution uses local acceptance of the same shared policy.
+
+Original mutable children carry `operator.kuberic.io/writer-holder`,
+`writer-instance` and `writer-generation` annotations. Client Services also
+carry `publication-epoch`, updated from committed C even when the same Primary
+selector remains valid. Normal effects and `Blocked` reject different/newer
+child writers or publication newer than the observed parent.
+
+An explicit `FenceProjection` plan can CAS only an exact original child's
+writer metadata to its committed newer holder, preserving selectors, immutable
+configuration and foreign finalizers. This does not claim ownership or admit a
+native session. Already queued old-version writes conflict after that child's
+barrier; before the barrier, old projections can remain visible. These are
+per-child barriers, not an atomic transaction across Kubernetes objects.
+
+The backend pins the first observed owner per KubericSet UID across reconciler
+facade recreation. That local effect-rights pin is not recovery authority.
+An unadmitted replacement may still withdraw routing diagnostically under its
+initial observed scope, but cannot borrow a later holder or newer child
+publication. There is no automatic owner claim or native takeover path.
+
+Each fresh allocation provisions an owned selectorless `<name>-fm` IPv4
+ClusterIP Service on TCP port 19000. Its UID/address pair is initially absent
+and is committed together before the FM EndpointSlice or any original Node
+configuration is published. Bound Service loss/replacement blocks; it does not
+allocate a replacement endpoint. The original FM identity and peer topology
+remain unchanged.
+
+The EndpointSlice points at the reserved concrete operator listener and carries
+the committed Service UID and holder/instance/generation. Reconciliation checks
+that exact projection and rejects additional unowned slices. Stale parent/child
+revisions cannot publish or withdraw another owner's projection. Discovery
+remains until native deletion, positive physical cleanup and FM joining complete,
+and is explicitly deleted before the parent finalizer is released.
+
+The native library and `ProcessFm::with_listener` accept an explicit
+`ListenerBinding::Forwarded` with a reserved local socket and the exact immutable
+advertised address. Direct bindings still require address equality; forwarding
+must preserve original Node source IPs/native bytes and does not relax native
+identity checks. Production uses `ProcessFm::with_discovery_listener_owner`
+to pair the separately reserved Pod-IP socket with the committed Service
+advertisement. Stable discovery does not enable native restart or takeover.
 
 The crate's reusable library exports `KubericSet`, `evaluate`, `Reconciler`,
 native FM ownership and cleanup contracts. Planning, reconciliation, runtime
@@ -17,8 +79,8 @@ This is not a production-ready or highly available operator. Install only one
 instance per namespace. The generated Deployment has one replica and uses
 `Recreate`, not rolling replacement or leader failover. Control traffic remains
 unauthenticated and unencrypted; use a trusted isolated network that permits
-direct traffic between workload and operator Pod IPs, including dynamically
-allocated FM TCP ports.
+FM discovery Service traffic and traffic between workload and operator Pod IPs,
+including dynamically allocated backend FM TCP ports.
 
 ## Build and install
 
@@ -77,8 +139,14 @@ UID.
 
 The operator attaches `operator.kuberic.io/cleanup-report` before publishing
 node configuration and retains each Pod until its actual container termination
-message has been validated and cached by the original backend. It removes only
-its own report finalizer. Missing, foreign, restarted or failed evidence blocks
+message has been validated and cached by a read-only original-backend observer.
+The reconciler commits the Pod UID to `status.teardown.cleanupConfirmed` before
+an explicit UID/resourceVersion-fenced effect removes only its own report
+finalizer. `status.teardown.nativeDeleted` records the original Node IDs at the
+all-native-deletion completion barrier, before requesting Pod deletion.
+Both sets are initialized with teardown acceptance and retained through parent
+finalization; neither can replace positive original-owner evidence. Missing,
+foreign, restarted or failed evidence blocks
 the parent, withdraws routing and retains the parent teardown finalizer.
 Pod absence, annotations, channel loss and native deletion acknowledgements
 cannot manufacture physical cleanup evidence.
@@ -89,10 +157,16 @@ They are diagnostic output, not restart-recoverable authority.
 
 ## Restart and shutdown contract
 
-Native ownership and cleanup receipts are intentionally in memory. A new
+Versioned C/T/repair authority and compact teardown receipts are persisted.
+Exact native descriptions, transport/process ownership and full cleanup reports
+remain in memory; persisted authority alone cannot reconstruct native progress
+or closure. A new
 operator process **never adopts an existing allocation**, even if its status
-and termination messages look complete. It marks that KubericSet blocked,
-removes client publication and retains cleanup finalizers. A new process may
+and termination messages look complete. Within its pinned initial owner scope,
+it attempts to mark that KubericSet blocked and withdraw client publication,
+while retaining cleanup finalizers. Missing/incompatible child fences or a
+newer owner/publication cause explicit refusal rather than borrowing that
+authority; routing can remain visible. A new process may
 allocate a genuinely fresh KubericSet; it cannot recover an old one.
 
 SIGTERM/SIGINT stops reconciliation and attempts to invalidate locally owned
@@ -116,8 +190,9 @@ matched native loss of a fully admitted Primary application. It drives shared
 native reconfiguration with committed history and a fresh configuration epoch,
 and waits for final quorum/configuration completion before publishing the new
 Primary. During `reconfiguring`, the operator withdraws Service routing; on
-completion it selects the new Primary's exact original Pod UID and records
-`status.primaryNodeId`. It never rewrites the frozen allocation or restarts Pods.
+completion it first commits `status.primaryNodeId` and `configurationEpoch`,
+then selects the new Primary's exact original Pod UID. It never rewrites the
+frozen allocation or restarts Pods.
 
 This is unplanned application-process failover, not the planned handoff below or
 Node/Pod/network-partition recovery. Further loss in the reduced cohort remains
@@ -217,9 +292,18 @@ receipt before submitting another target. `configurationEpoch` is the latest
 native-completed membership; the receipt's `previousConfigurationEpoch` and
 `configurationEpoch` identify the accepted handoff, not restart authority.
 
-The operator first disables the client Service and clears endpoint publication,
-then asks its original FM to retain the handoff. It reports `switching` with
-the last native-completed `primaryNodeId`. Native phase-0 demotion revokes the
+The operator first disables the client Service and clears endpoint publication.
+Its original FM prepares an immutable native proposal without accepting or
+sending it; the reconciler commits the exact `status.switchover` intent by
+UID/resourceVersion CAS before a separate reconciliation accepts native
+execution. Conflicts reobserve, and ambiguous acceptance writes directly read
+the same parent to confirm the exact committed intent. The original session
+retains the exact proposal across these delays; persisted status cannot
+reconstruct it after owner loss.
+
+The set reports `switching` with the last native-completed `primaryNodeId`.
+Actual final native completion is committed in the handoff receipt and
+completed Primary/epoch before changed client routing. Native phase-0 demotion revokes the
 old writer; routing withdrawal alone is not writer fencing. Fube owns peer
 continuation, actual progress/quorum/history selection, catch-up and every
 Secondary activation. Only the exact successful final native completion from

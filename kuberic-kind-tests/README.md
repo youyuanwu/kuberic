@@ -22,8 +22,9 @@ just delete-kind-cluster
 
 `kind-test` installs the generated current CRD, builds fresh binaries and loads
 the image once per test executable. No manual application prebuild is required.
-Nested Cargo builds use `target/kind-fixtures`, separate from the outer test
-runner's lock. Only staged executables and sample manifests enter Docker's
+Nested Cargo builds use `target/kind-fixtures`, or `$CARGO_TARGET_DIR/kind-fixtures`
+when an explicit target directory is set, separate from the outer test
+runner's lock. Image staging uses that same target root. Only staged executables and sample manifests enter Docker's
 build context. Each scenario gets its own namespace, service account, Role,
 RoleBinding and non-restarting driver Job. Successful namespaces are deleted.
 The default kubeconfig, existing clusters and mismatched ownership receipts
@@ -57,16 +58,23 @@ operator Deployment/RBAC. Their Job only creates/deletes KubericSets, sends
 application requests and observes results; its Role cannot mutate workload
 resources or parent status, except for the switchover scenario's explicit
 `kubericsets/status` patch permission. The operator owns reconciliation and native FM
-listeners. The host independently matches its final native-join/cleanup events
+listeners. The deployed driver checks the committed discovery Service UID/IP,
+its selectorless routing and the owner-tagged EndpointSlice's distinct concrete
+listener, and requires discovery resources absent after parent finalization.
+For admitted bootstrap it also checks the client Service's writer
+holder/instance/generation and native-completed publication epoch.
+The host independently matches its final native-join/cleanup events
 to the exact cohort observed by the driver.
 
 The deterministic staggered-shutdown journey instead runs the library
-`Reconciler` and original in-memory `ProcessFm` inside its Job, so it can pause
+`Reconciler` and original reconciler-controlled `ProcessFm` inside its Job, so it can pause
 effects at a precise teardown boundary without production scheduling hooks.
 Workload Pods run
 the actual fube runner and `hosting-local-app` stateful/data-replicator package.
-Native FM/RA and replica links use concrete Pod IPs, not translated host ports
-or Service VIPs. Only application traffic uses the primary ClusterIP Service.
+Original Node/RA and replica links use concrete Pod IPs, not translated host
+ports. Node-to-FM discovery uses the owned stable ClusterIP Service and
+owner-fenced EndpointSlice to the operator's separately bound Pod-IP listener.
+Application traffic uses the primary ClusterIP Service.
 The archived control-plane/worker layout is retained; the shorter kubelet sync
 period keeps initial ConfigMap projection skew within the runner startup budget.
 
@@ -144,7 +152,8 @@ forwards kubelet SIGTERM, checks successful exit, reaping, no surviving original
 application PID, final runner cleanup and resource joins, and rejects forced
 cleanup. It writes that exact deployment/node/Pod-UID report to the container
 termination message. The operator's `operator.kuberic.io/cleanup-report` Pod finalizer retains the message until the
-backend validates and caches it; only then is that finalizer released.
+backend validates and caches it and the reconciler commits its compact receipt;
+only a subsequent UID/resourceVersion-fenced effect releases that finalizer.
 Missing reports, replacement UIDs, killed containers or incomplete cleanup
 fail explicitly. Pod absence and native deletion replies never fabricate receipts.
 Each wrapper forwards kubelet SIGTERM immediately to its own original runner;
@@ -155,7 +164,11 @@ The lifecycle owner separately requires native deletion and FM joining; the
 driver and host independently check that owned resources disappeared.
 
 This is qualification of the experimental operator, not production readiness.
-Original backend authority lasts only for the lifecycle owner's process. It
+Paused former-owner/child-CAS races are exercised against the mock API;
+deployed journeys do not claim native owner takeover or cross-session recovery.
+Versioned C/T/repair authority and compact receipts are persisted, but original
+native descriptions, full evidence and execution ownership still require the
+lifecycle owner's process. The retained authority
 does not add Node/Pod-loss failover, persistence, reconnect, restart adoption or upgrades.
 Control traffic remains unauthenticated and unencrypted; use only the isolated,
 trusted test cluster.

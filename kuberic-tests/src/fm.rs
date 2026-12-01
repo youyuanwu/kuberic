@@ -1,10 +1,73 @@
-use std::time::Duration;
+use std::{net::SocketAddrV4, time::Duration};
 
 use fube_node::control::wire;
 use fube_ra::protocol::*;
 use fubst::serde::ObjectArray;
 use furpc::Message;
 use kuberic_fm::{Config, Fm, Identity, Placement, ServiceConfig, State};
+
+pub async fn forwarded_listener() -> (
+    kuberic_fm::ListenerBinding,
+    SocketAddrV4,
+    tokio::task::JoinHandle<()>,
+) {
+    forwarded_listener_at("127.0.0.10:0".parse().unwrap()).await
+}
+
+pub async fn discovery_listener() -> (
+    kuberic_fm::ListenerBinding,
+    SocketAddrV4,
+    tokio::task::JoinHandle<()>,
+) {
+    let bytes = *uuid::Uuid::new_v4().as_bytes();
+    forwarded_listener_at(SocketAddrV4::new(
+        std::net::Ipv4Addr::new(127, 99, bytes[0], bytes[1]),
+        kuberic_operator::discovery::PORT,
+    ))
+    .await
+}
+
+async fn forwarded_listener_at(
+    address: SocketAddrV4,
+) -> (
+    kuberic_fm::ListenerBinding,
+    SocketAddrV4,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let std::net::SocketAddr::V4(bound) = listener.local_addr().unwrap() else {
+        unreachable!()
+    };
+    let discovery = tokio::net::TcpListener::bind(address).await.unwrap();
+    let std::net::SocketAddr::V4(advertised) = discovery.local_addr().unwrap() else {
+        unreachable!()
+    };
+    let proxy = tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        for _ in 0..3 {
+            let (mut original, source) = discovery.accept().await.unwrap();
+            connections.spawn(async move {
+                let socket = tokio::net::TcpSocket::new_v4().unwrap();
+                socket.bind((source.ip(), 0).into()).unwrap();
+                let mut backend = socket.connect(bound.into()).await.unwrap();
+                tokio::io::copy_bidirectional(&mut original, &mut backend)
+                    .await
+                    .unwrap();
+            });
+        }
+        while let Some(connection) = connections.join_next().await {
+            connection.unwrap();
+        }
+    });
+    (
+        kuberic_fm::ListenerBinding::Forwarded {
+            listener,
+            advertised_address: advertised,
+        },
+        advertised,
+        proxy,
+    )
+}
 
 pub fn config() -> Config {
     Config {

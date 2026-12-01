@@ -14,7 +14,10 @@ pub(crate) fn process_nodes<'a>(
     cohort: &FrozenCohort,
 ) -> Result<Option<&'a [NodeCleanup]>> {
     ensure!(
-        observation.process_allocation.as_ref() == Some(&cohort.allocation),
+        observation
+            .process_allocation
+            .as_ref()
+            .is_some_and(|reserved| cohort.allocation.matches_reservation(reserved)),
         "original process allocation is unavailable"
     );
     let Some(processes) = &observation.processes else {
@@ -179,18 +182,11 @@ fn resources(
 }
 
 fn disabled(observation: &Observation) -> Result<Option<Plan>> {
-    let Some(service) = &observation.service else {
+    if observation.service.is_none() {
         return Ok(None);
-    };
+    }
     let selector = resources::disabled_selector(&observation.set)?;
-    if service
-        .spec
-        .as_ref()
-        .context("owned Service has no spec")?
-        .selector
-        .as_ref()
-        != Some(&selector)
-    {
+    if !crate::projection::routing_matches(observation, &selector)? {
         return Ok(Some(Plan::Route(selector)));
     }
     Ok(None)
@@ -229,7 +225,16 @@ pub(crate) fn evaluate(observation: &Observation, settings: &Settings) -> Result
             || observation
                 .service
                 .as_ref()
-                .is_some_and(|service| owned(&service.metadata, set));
+                .is_some_and(|service| owned(&service.metadata, set))
+            || observation
+                .fm_service
+                .as_ref()
+                .is_some_and(|service| owned(&service.metadata, set))
+            || observation
+                .fm_endpoints
+                .as_ref()
+                .is_some_and(|endpoints| owned(&endpoints.metadata, set))
+            || observation.fm_foreign_endpoints;
         let native_owner = observation.fm.as_ref().is_some_and(|report| {
             Some(&report.cohort.allocation.resource_uid) == set.metadata.uid.as_ref()
         });
@@ -254,6 +259,10 @@ pub(crate) fn evaluate(observation: &Observation, settings: &Settings) -> Result
     }
     if status.teardown.is_none()
         && (status.bootstrap_wait.is_some()
+            || status
+                .switchover
+                .as_ref()
+                .is_some_and(|intent| !intent.completed)
             || !observation
                 .fm
                 .as_ref()
@@ -304,7 +313,22 @@ pub(crate) fn evaluate(observation: &Observation, settings: &Settings) -> Result
         status.teardown.is_none() && status.bootstrap_wait.is_none(),
     )?;
     admitted(observation, &cohort.allocation)?;
+    let cleanup = status.teardown.as_ref().is_some_and(|teardown| {
+        matches!(
+            teardown.stage,
+            TeardownStage::Resources | TeardownStage::Complete
+        )
+    });
+    crate::discovery::validate(observation, cleanup)?;
+    if !cleanup {
+        if let Some(plan) = crate::discovery::plan(observation)? {
+            return Ok(plan);
+        }
+    }
     let report = native(observation, &cohort)?;
+    if let Some(plan) = crate::plan::native_work_plan(observation)? {
+        return Ok(plan);
+    }
     let nodes = process_nodes(observation, &cohort)?;
     let Some(teardown) = &status.teardown else {
         ensure!(finalizer, "owned teardown finalizer disappeared");
@@ -339,6 +363,38 @@ pub(crate) fn evaluate(observation: &Observation, settings: &Settings) -> Result
     ensure!(
         teardown.cohort == cohort && component(&teardown.service_uid),
         "retained teardown changed the original frozen cohort"
+    );
+    let original_nodes = cohort
+        .allocation
+        .nodes
+        .iter()
+        .map(|node| node.node_id.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    let original_pods = cohort
+        .bindings
+        .iter()
+        .map(|binding| binding.pod_uid.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    ensure!(
+        teardown.native_deleted.is_subset(&original_nodes)
+            && teardown.cleanup_confirmed.is_subset(&original_pods)
+            && (teardown.stage == TeardownStage::NativeDeletion
+                || teardown.native_deleted == original_nodes)
+            && (matches!(
+                teardown.stage,
+                TeardownStage::NativeDeletion | TeardownStage::Pods
+            ) || teardown.cleanup_confirmed == original_pods),
+        "teardown receipts changed or omitted the original cleanup scope"
+    );
+    ensure!(
+        teardown.cleanup_confirmed.iter().all(|uid| {
+            nodes.is_some_and(|nodes| {
+                nodes.iter().any(|node| {
+                    &node.pod_uid == uid && matches!(node.outcome, CleanupState::Complete(_))
+                })
+            })
+        }),
+        "persisted cleanup receipt has no positive original backend evidence"
     );
     validate_window(
         observation.now_unix_ms,
@@ -386,6 +442,34 @@ pub(crate) fn evaluate(observation: &Observation, settings: &Settings) -> Result
                 "retained native deletion receipt lost original authority"
             );
             for (index, pod) in observation.pods.iter().enumerate() {
+                let uid = &cohort.bindings[index].pod_uid;
+                let complete = nodes.is_some_and(|nodes| {
+                    nodes.iter().any(|node| {
+                        &node.pod_uid == uid && matches!(node.outcome, CleanupState::Complete(_))
+                    })
+                });
+                if complete && !teardown.cleanup_confirmed.contains(uid) {
+                    let mut next = status.clone();
+                    next.teardown
+                        .as_mut()
+                        .context("missing accepted teardown")?
+                        .cleanup_confirmed
+                        .insert(uid.clone());
+                    return Ok(Plan::Status(Box::new(next)));
+                }
+                if let Some(pod) = pod {
+                    let held = pod
+                        .finalizers()
+                        .iter()
+                        .any(|value| value == crate::processes::FINALIZER);
+                    ensure!(
+                        held || teardown.cleanup_confirmed.contains(uid),
+                        "original cleanup retention disappeared before receipt acceptance"
+                    );
+                    if held && teardown.cleanup_confirmed.contains(uid) {
+                        return Ok(Plan::ReleaseCleanupReport(index));
+                    }
+                }
                 if pod
                     .as_ref()
                     .is_some_and(|pod| pod.metadata.deletion_timestamp.is_none())
@@ -443,6 +527,28 @@ pub(crate) fn evaluate(observation: &Observation, settings: &Settings) -> Result
                 );
                 return Ok(if service.metadata.deletion_timestamp.is_none() {
                     Plan::DeleteService
+                } else {
+                    Plan::Wait
+                });
+            }
+            if let Some(endpoints) = &observation.fm_endpoints {
+                ensure!(
+                    teardown.stage != TeardownStage::Complete,
+                    "FM EndpointSlice reappeared after teardown"
+                );
+                return Ok(if endpoints.metadata.deletion_timestamp.is_none() {
+                    Plan::DeleteFmEndpointSlice
+                } else {
+                    Plan::Wait
+                });
+            }
+            if let Some(service) = &observation.fm_service {
+                ensure!(
+                    teardown.stage != TeardownStage::Complete,
+                    "FM Service reappeared after teardown"
+                );
+                return Ok(if service.metadata.deletion_timestamp.is_none() {
+                    Plan::DeleteFmService
                 } else {
                     Plan::Wait
                 });

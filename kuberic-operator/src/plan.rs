@@ -2,13 +2,15 @@ use std::{collections::BTreeMap, path::Path};
 
 use anyhow::{ensure, Context, Result};
 use k8s_openapi::api::core::v1::{ConfigMap, Pod, PodSpec, Service};
+use k8s_openapi::api::discovery::v1::EndpointSlice;
 use kube::{api::ObjectMeta, ResourceExt};
 use kuberic_fm::Phase;
 
 use crate::{
+    authority::AuthorityView,
     resources::{self, DEPLOYMENT, NODE_ID, POD_UID, SET_UID, SPEC},
-    Allocation, Binding, ControllerPhase, FmObservation, FrozenCohort, KubericSet,
-    KubericSetStatus, NodeAllocation, ProcessObservation, Settings, TeardownStage,
+    Allocation, Binding, CommittedSwitchover, ControllerPhase, FmObservation, FrozenCohort,
+    KubericSet, KubericSetStatus, NodeAllocation, ProcessObservation, Settings, TeardownStage,
 };
 
 #[derive(Clone, Debug)]
@@ -17,11 +19,17 @@ pub struct Observation {
     pub pods: Vec<Option<Pod>>,
     pub config_maps: Vec<Option<ConfigMap>>,
     pub service: Option<Service>,
+    pub fm_service: Option<Box<Service>>,
+    pub fm_endpoints: Option<Box<EndpointSlice>>,
+    pub fm_foreign_endpoints: bool,
+    pub fm_listener: Option<std::net::SocketAddrV4>,
     pub fm: Option<FmObservation>,
     pub processes: Option<ProcessObservation>,
     pub fm_allocation: Option<Allocation>,
     pub process_allocation: Option<Allocation>,
     pub now_unix_ms: u64,
+    pub fm_holder_id: String,
+    pub owner_scope: Option<crate::NativeOwner>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,13 +37,18 @@ pub enum Plan {
     AddFinalizer,
     RemoveFinalizer,
     Allocate,
+    FenceProjection(crate::ProjectionTarget),
     CreateConfigMap(usize),
     CreateService,
+    CreateFmService,
+    CreateFmEndpointSlice,
     CreatePod(usize),
     LabelPod(usize),
     Freeze(Vec<Binding>),
     StartFm(FrozenCohort),
     ConfigureNode(usize),
+    RetainCleanupReport(usize),
+    ReleaseCleanupReport(usize),
     Route(BTreeMap<String, String>),
     Status(Box<KubericSetStatus>),
     AwaitBootstrap,
@@ -50,10 +63,14 @@ pub enum Plan {
         target_node_id: String,
         previous_configuration_epoch: i64,
     },
+    ExecuteSwitchover(CommittedSwitchover),
+    Native(Box<kuberic_fm::NativeProposal>),
     JoinFm(FrozenCohort),
     DeletePod(usize),
     DeleteConfigMap(usize),
     DeleteService,
+    DeleteFmService,
+    DeleteFmEndpointSlice,
     Wait,
     Blocked(String),
 }
@@ -74,8 +91,15 @@ fn allocation_template(set: &KubericSet, settings: &Settings) -> Result<Allocati
         "KubericSet name must have at most 40 characters"
     );
     ensure!(component(&name), "invalid KubericSet name");
-    let fm = settings.fm.native()?;
-    let mut node_id = u128::from_le_bytes(fm.identity.native().map_err(anyhow::Error::msg)?.id);
+    ensure!(
+        settings.fm.discovery()?.is_none(),
+        "bootstrap seeds cannot prebind an FM discovery Service"
+    );
+    let fm = kuberic_fm::Identity {
+        id: settings.fm.id.clone(),
+        instance: settings.fm.instance,
+    };
+    let mut node_id = u128::from_le_bytes(fm.native().map_err(anyhow::Error::msg)?.id);
     let allocation = Allocation {
         resource_uid: set.uid().context("KubericSet has no UID")?,
         resource_name: name.clone(),
@@ -146,7 +170,7 @@ pub(crate) fn validate_allocation(
                         .generation
                         .context("KubericSet has no generation")?)
                 && allocation.spec == set.spec
-                && allocation.fm == settings.fm,
+                && allocation.fm.same_seed(&settings.fm),
             "resource spec/generation or native FM authority changed; replacement and rolling upgrade are unsupported"
         );
     }
@@ -184,8 +208,15 @@ pub(crate) fn validate_allocation(
             "allocation changed original node slots"
         );
     }
+    allocation.fm.discovery()?;
+    let mut validation = allocation.clone();
+    if validation.fm.address.is_none() {
+        // The preflight cohort already uses synthetic Pod bindings; no endpoint is persisted.
+        validation.fm.address = Some("127.0.0.1:19000".into());
+        validation.fm.service_uid = Some("validation".into());
+    }
     let cohort = FrozenCohort {
-        allocation: allocation.clone(),
+        allocation: validation,
         bindings: (0..3)
             .map(|index| Binding {
                 pod_uid: format!("validation-{index}"),
@@ -204,11 +235,17 @@ pub(crate) fn validate_allocation(
 
 pub(crate) fn admitted(observation: &Observation, allocation: &Allocation) -> Result<()> {
     ensure!(
-        observation.fm_allocation.as_ref() == Some(allocation),
+        observation
+            .fm_allocation
+            .as_ref()
+            .is_some_and(|reserved| allocation.matches_reservation(reserved)),
         "native FM backend has no original allocation admission; status cannot restore it"
     );
     ensure!(
-        observation.process_allocation.as_ref() == Some(allocation),
+        observation
+            .process_allocation
+            .as_ref()
+            .is_some_and(|reserved| allocation.matches_reservation(reserved)),
         "process backend has no original allocation admission; cleanup ownership is unknown"
     );
     Ok(())
@@ -316,6 +353,16 @@ fn evaluate_inner(observation: &Observation, settings: &Settings) -> Result<Plan
         observation.pods.len() == 3 && observation.config_maps.len() == 3,
         "incomplete resource observation"
     );
+    if set
+        .status
+        .as_ref()
+        .is_some_and(|status| status.allocation.is_some() || status.native_authority.is_some())
+    {
+        AuthorityView::new(set)?;
+        if let Some(plan) = crate::projection::plan(observation)? {
+            return Ok(plan);
+        }
+    }
     if set.metadata.deletion_timestamp.is_some() {
         return crate::teardown::evaluate(observation, settings);
     }
@@ -363,6 +410,9 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
             observation.pods.iter().all(Option::is_none)
                 && observation.config_maps.iter().all(Option::is_none)
                 && observation.service.is_none()
+                && observation.fm_service.is_none()
+                && observation.fm_endpoints.is_none()
+                && !observation.fm_foreign_endpoints
                 && observation.fm.is_none(),
             "existing resources or FM session have no accepted allocation; adoption is unsupported"
         );
@@ -386,6 +436,14 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
     };
     validate_allocation(set, allocation, settings, !deleting)?;
     admitted(observation, allocation)?;
+    let authority = AuthorityView::new(set)?;
+    ensure!(
+        set.status
+            .as_ref()
+            .and_then(|status| status.native_authority.as_ref())
+            .is_some_and(|native| native.owner.holder_id == observation.fm_holder_id),
+        "original native owner fence is unavailable; takeover is unsupported"
+    );
     let status = set.status.as_ref().context("missing accepted status")?;
     let cohort = status.cohort();
     if let Some(cohort) = &cohort {
@@ -495,6 +553,9 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
             );
         }
     }
+    if let Some(plan) = crate::discovery::plan(observation)? {
+        return Ok(plan);
+    }
     if let Some(index) = observation.config_maps.iter().position(Option::is_none) {
         return Ok(Plan::CreateConfigMap(index));
     }
@@ -541,7 +602,34 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
         .fm_config()?;
         return Ok(Plan::Freeze(bindings));
     };
+    for (index, pod) in observation.pods.iter().enumerate() {
+        let pod = pod.as_ref().context("missing original Pod")?;
+        if !pod
+            .finalizers()
+            .iter()
+            .any(|value| value == crate::processes::FINALIZER)
+        {
+            let map = observation.config_maps[index]
+                .as_ref()
+                .context("missing original ConfigMap")?;
+            ensure!(
+                pod.metadata.deletion_timestamp.is_none()
+                    && map.immutable != Some(true)
+                    && map.data.as_ref().is_none_or(BTreeMap::is_empty),
+                "original cleanup retention disappeared after node configuration publication"
+            );
+            return Ok(Plan::RetainCleanupReport(index));
+        }
+    }
     let Some(report) = &observation.fm else {
+        ensure!(
+            authority.projection().completed.is_none()
+                && matches!(
+                    authority.projection().accepted,
+                    Some(kuberic_fm::AcceptedIntent::Bootstrap)
+                ),
+            "completed authority cannot initialize a fresh native session"
+        );
         return Ok(Plan::StartFm(cohort));
     };
     for (index, map) in observation.config_maps.iter().enumerate() {
@@ -558,6 +646,55 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
             "frozen node configuration changed"
         );
         return Ok(Plan::ConfigureNode(index));
+    }
+    if let Some(plan) = native_work_plan(observation)? {
+        return Ok(plan);
+    }
+    if let Some(intent) = status
+        .switchover
+        .as_ref()
+        .filter(|intent| !intent.completed)
+    {
+        let authority = AuthorityView::handoff(set, report)?;
+        let observed = report
+            .status
+            .switchover
+            .as_ref()
+            .map(crate::SwitchoverStatus::from);
+        if let Some(observed) = observed
+            .as_ref()
+            .filter(|observed| observed.configuration_epoch == intent.configuration_epoch)
+        {
+            let mut pending = observed.clone();
+            pending.completed = false;
+            ensure!(
+                &pending == intent,
+                "native handoff differs from accepted parent authority"
+            );
+            if observed.completed {
+                ensure!(
+                    report.status.configuration_epoch == Some(intent.configuration_epoch)
+                        && report.status.primary_node_id == intent.target_node_id
+                        && report.status.phase == Phase::Serving,
+                    "native handoff completion contradicts its final configuration"
+                );
+                anyhow::bail!("native handoff completion lost its retained acceptance proposal");
+            }
+        } else {
+            ensure!(
+                report.status.phase == Phase::Serving
+                    && report.status.configuration_epoch
+                        == Some(intent.previous_configuration_epoch)
+                    && report.status.primary_node_id == intent.source_node_id
+                    && observed.as_ref().is_none_or(|previous| {
+                        previous.completed
+                            && previous.configuration_epoch < intent.configuration_epoch
+                    })
+                    && !report.joined,
+                "accepted handoff has no matching original native baseline"
+            );
+            return Ok(Plan::ExecuteSwitchover(authority.effect()?));
+        }
     }
     if let Some(swap) = &report.status.switchover {
         if let Some(accepted) = &status.switchover {
@@ -611,13 +748,7 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
             "switchover requires Serving membership and an original Secondary target"
         );
         let disabled = resources::disabled_selector(set)?;
-        if observation
-            .service
-            .as_ref()
-            .and_then(|service| service.spec.as_ref())
-            .and_then(|spec| spec.selector.as_ref())
-            != Some(&disabled)
-        {
+        if !crate::projection::routing_matches(observation, &disabled)? {
             return Ok(Plan::Route(disabled));
         }
         if status.phase != ControllerPhase::Switching || status.service_endpoint.is_some() {
@@ -653,6 +784,10 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
                 .is_some_and(|endpoint| !endpoint.is_empty()),
         "serving FM report has no native service endpoint"
     );
+    ensure!(
+        report.status.completed_configuration.as_ref() == authority.projection().completed.as_ref(),
+        "native completed membership has no matched committed authority"
+    );
     let publish = serving && !deleting;
     let primary = report.primary_index()?;
     let selector = if publish {
@@ -665,13 +800,7 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
     } else {
         resources::disabled_selector(set)?
     };
-    if observation
-        .service
-        .as_ref()
-        .and_then(|service| service.spec.as_ref())
-        .and_then(|spec| spec.selector.as_ref())
-        != Some(&selector)
-    {
+    if !crate::projection::routing_matches(observation, &selector)? {
         return Ok(Plan::Route(selector));
     }
     let mut next = status.clone();
@@ -689,26 +818,48 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
         }
     };
     next.service_endpoint = report.status.service_endpoint.clone().filter(|_| publish);
-    next.primary_node_id = (publish || report.status.phase == Phase::Switching)
-        .then(|| report.status.primary_node_id.clone());
-    next.configuration_epoch = report.status.configuration_epoch;
-    next.switchover = report
-        .status
-        .switchover
-        .as_ref()
-        .map(|swap| crate::crd::SwitchoverStatus {
-            source_node_id: swap.source_node_id.clone(),
-            target_node_id: swap.target_node_id.clone(),
-            previous_configuration_epoch: swap.previous_configuration_epoch,
-            configuration_epoch: swap.configuration_epoch,
-            completed: swap.completed,
-        });
-    if report.status.phase != Phase::Switching {
-        next.target_primary_node_id = publish.then(|| report.status.primary_node_id.clone());
-    }
     next.reason = None;
     if &next != status {
         return Ok(Plan::Status(Box::new(next)));
     }
     Ok(Plan::Wait)
+}
+
+pub(crate) fn native_work_plan(observation: &Observation) -> Result<Option<Plan>> {
+    let Some(report) = &observation.fm else {
+        return Ok(None);
+    };
+    let Some(proposal) = &report.native_work else {
+        return Ok(None);
+    };
+    ensure!(
+        report.status.error.is_none() && !report.joined,
+        "original native work owner is unavailable"
+    );
+    let authority = AuthorityView::new(&observation.set)?;
+    if let Some(status) = authority.native_status(proposal)? {
+        return Ok(Some(Plan::Status(Box::new(status))));
+    }
+    let canonical = authority.projection();
+    let must_withdraw = observation.set.metadata.deletion_timestamp.is_some()
+        || matches!(
+            canonical.accepted,
+            Some(kuberic_fm::AcceptedIntent::Switchover { .. })
+        )
+        || (matches!(
+            canonical.accepted,
+            Some(kuberic_fm::AcceptedIntent::Loss { .. })
+        ) && canonical.repair.as_ref().is_some_and(|repair| {
+            canonical
+                .completed
+                .as_ref()
+                .is_some_and(|completed| repair.node_id == completed.primary_node_id)
+        }));
+    if must_withdraw {
+        let disabled = resources::disabled_selector(&observation.set)?;
+        if !crate::projection::routing_matches(observation, &disabled)? {
+            return Ok(Some(Plan::Route(disabled)));
+        }
+    }
+    Ok(Some(Plan::Native(Box::new(proposal.clone()))))
 }

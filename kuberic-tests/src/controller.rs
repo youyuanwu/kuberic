@@ -1,7 +1,7 @@
 pub mod api;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     sync::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc,
@@ -19,9 +19,9 @@ use kube::{
 };
 use kuberic_fm::{Outbound, State};
 use kuberic_operator::{
-    resources, Allocation, BackendAdmission, CleanupState, ControllerPhase, FmApi, FmAuthority,
-    FmObservation, FrozenCohort, KubericSet, KubericSetSpec, NodeCleanup, ProcessApi,
-    ProcessObservation, Reconciler, ServiceTemplate, Settings,
+    resources, Allocation, BackendAdmission, CleanupState, CommittedSwitchover, ControllerPhase,
+    FmApi, FmAuthority, FmObservation, FrozenCohort, KubericSet, KubericSetSpec, NodeCleanup,
+    ProcessApi, ProcessObservation, Reconciler, ServiceTemplate, Settings, SwitchoverStatus,
 };
 use tokio::sync::Mutex;
 
@@ -55,7 +55,8 @@ pub fn settings() -> Settings {
         fm: FmAuthority {
             id: "f".into(),
             instance: 1,
-            address: "127.0.0.1:19001".into(),
+            address: None,
+            service_uid: None,
             generation: 1,
         },
         node_port: 19002,
@@ -69,15 +70,35 @@ struct ScriptedSession {
     joined: bool,
     now: Duration,
     configured: Option<ConfigurationReply>,
+    prepared_switchovers: Vec<kuberic_fm::SwitchoverProposal>,
+    pending: Option<kuberic_fm::NativeProposal>,
+    pending_reply: bool,
+    incoming: VecDeque<(usize, furpc::Message, bool)>,
+    commands: VecDeque<Outbound>,
+    responses: VecDeque<furpc::Message>,
+    serial: u64,
 }
 
-#[derive(Default)]
 pub struct ScriptedFm {
     admission: BackendAdmission,
     session: Mutex<Option<ScriptedSession>>,
     pub starts: AtomicUsize,
     pub shutdowns: AtomicUsize,
     pub joins: AtomicUsize,
+    holder_id: uuid::Uuid,
+}
+
+impl Default for ScriptedFm {
+    fn default() -> Self {
+        Self {
+            admission: BackendAdmission::default(),
+            session: Mutex::new(None),
+            starts: AtomicUsize::new(0),
+            shutdowns: AtomicUsize::new(0),
+            joins: AtomicUsize::new(0),
+            holder_id: uuid::Uuid::new_v4(),
+        }
+    }
 }
 
 impl ScriptedFm {
@@ -87,7 +108,9 @@ impl ScriptedFm {
 
     pub async fn bootstrap(&self) {
         let mut session = self.session.lock().await;
-        let ScriptedSession { cohort, state, .. } = session.as_mut().expect("accepted FM session");
+        let ScriptedSession {
+            cohort, incoming, ..
+        } = session.as_mut().expect("accepted FM session");
         let config = cohort.fm_config().unwrap();
         for node in 0..3 {
             let up = NodeUp::fresh_stateless(
@@ -97,27 +120,29 @@ impl ScriptedFm {
                 FabricVersionInstance::native_default(),
             )
             .unwrap();
-            state.observe(node, &node_up_message(&up).unwrap()).unwrap();
-            state
-                .observe(
-                    node,
-                    &replica_up_message(
-                        &ReplicaUp {
-                            last: true,
-                            ..ReplicaUp::default()
-                        },
-                        Owner::Fm,
-                    )
-                    .unwrap(),
+            incoming.push_back((node, node_up_message(&up).unwrap(), false));
+            incoming.push_back((
+                node,
+                replica_up_message(
+                    &ReplicaUp {
+                        last: true,
+                        ..ReplicaUp::default()
+                    },
+                    Owner::Fm,
                 )
-                .unwrap();
+                .unwrap(),
+                false,
+            ));
         }
     }
 
     pub async fn command(&self) -> Outbound {
         let mut session = self.session.lock().await;
         let session = session.as_mut().unwrap();
-        session.state.reconcile(session.now).unwrap().pop().unwrap()
+        session
+            .commands
+            .pop_front()
+            .expect("native command was not accepted by the reconciler")
     }
 
     pub async fn retry(&self) -> Outbound {
@@ -146,21 +171,55 @@ impl ScriptedFm {
                     .unwrap()
             })
             .unwrap_or(outbound.node);
-        session.state.observe(source, &reply).unwrap();
+        session.incoming.push_back((source, reply.clone(), false));
         if fube_node::control::wire::action(&outbound.message).unwrap() == "DoReconfiguration" {
             session.configured = Some(decode_do_reconfiguration_reply(&reply).unwrap().0);
         }
     }
 
-    pub async fn deliver(&self, node: usize, message: &furpc::Message) -> Option<furpc::Message> {
+    pub async fn deliver(&self, node: usize, message: &furpc::Message) {
         self.session
             .lock()
             .await
             .as_mut()
             .unwrap()
-            .state
-            .observe(node, message)
+            .incoming
+            .push_back((node, message.clone(), true));
+    }
+
+    pub async fn response(&self) -> Option<furpc::Message> {
+        self.session
+            .lock()
+            .await
+            .as_mut()
             .unwrap()
+            .responses
+            .pop_front()
+    }
+
+    pub async fn accepted_authority(&self) -> kuberic_fm::AuthorityProjection {
+        self.session
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .state
+            .authority_projection()
+    }
+
+    pub async fn queued_commands(&self) -> usize {
+        self.session.lock().await.as_ref().unwrap().commands.len()
+    }
+
+    pub async fn loss_message(&self, node: usize) -> furpc::Message {
+        let session = self.session.lock().await;
+        let session = session.as_ref().unwrap();
+        let report = crate::fm::current_app_host_loss(
+            &session.cohort.fm_config().unwrap(),
+            session.configured.as_ref().unwrap(),
+            node,
+        );
+        replica_up_message(&report, Owner::Fm).unwrap()
     }
 
     pub async fn lose_primary(&self) {
@@ -176,9 +235,8 @@ impl ScriptedFm {
         let report =
             crate::fm::current_app_host_loss(&config, session.configured.as_ref().unwrap(), node);
         session
-            .state
-            .observe(node, &replica_up_message(&report, Owner::Fm).unwrap())
-            .unwrap();
+            .incoming
+            .push_back((node, replica_up_message(&report, Owner::Fm).unwrap(), false));
     }
 
     pub async fn lose_application(&self, node: usize) {
@@ -188,9 +246,8 @@ impl ScriptedFm {
         let report =
             crate::fm::current_app_host_loss(&config, session.configured.as_ref().unwrap(), node);
         session
-            .state
-            .observe(node, &replica_up_message(&report, Owner::Fm).unwrap())
-            .unwrap();
+            .incoming
+            .push_back((node, replica_up_message(&report, Owner::Fm).unwrap(), false));
     }
 
     pub async fn disconnect(&self, node: usize) {
@@ -203,25 +260,24 @@ impl ScriptedFm {
             .disconnected(node)
             .unwrap();
     }
-
-    pub async fn restore(&self) {
-        for _ in 0..3 {
-            let command = self.command().await;
-            self.complete(&command).await;
-        }
-    }
-
-    pub async fn create(&self) {
-        self.bootstrap().await;
-        for _ in 0..4 {
-            let command = self.command().await;
-            self.complete(&command).await;
-        }
-    }
 }
 
 #[async_trait]
 impl FmApi for ScriptedFm {
+    async fn owner_scope(
+        &self,
+        uid: &str,
+        observed: Option<&kuberic_operator::NativeOwner>,
+    ) -> Option<kuberic_operator::NativeOwner> {
+        self.admission.owner_scope(uid, observed).await
+    }
+
+    fn holder_id(&self) -> String {
+        self.holder_id.to_string()
+    }
+    async fn listener_address(&self) -> Result<Option<std::net::SocketAddrV4>> {
+        Ok(Some("127.0.0.1:19001".parse()?))
+    }
     async fn reserve(&self, allocation: &Allocation) -> Result<()> {
         self.admission.reserve(allocation).await
     }
@@ -229,16 +285,68 @@ impl FmApi for ScriptedFm {
         Ok(self.admission.allocation().await)
     }
     async fn observe(&self) -> Result<Option<FmObservation>> {
-        Ok(self
-            .session
-            .lock()
-            .await
-            .as_ref()
-            .map(|session| FmObservation {
-                cohort: session.cohort.clone(),
-                status: session.state.status(),
-                joined: session.joined,
-            }))
+        let mut session = self.session.lock().await;
+        let Some(session) = session.as_mut() else {
+            return Ok(None);
+        };
+        if session.pending.is_none() && session.state.phase() != kuberic_fm::Phase::ControlUnknown {
+            session.serial = session
+                .serial
+                .checked_add(1)
+                .context("scripted work sequence exhausted")?;
+            if let Some((node, message, reply)) = session.incoming.pop_front() {
+                match session.state.propose_native_observation(
+                    session.serial,
+                    node,
+                    &message,
+                    session.now,
+                ) {
+                    Ok(proposal) => {
+                        session.pending = Some(proposal);
+                        session.pending_reply = reply;
+                    }
+                    Err(error) => session.state.fail(format!("{error:#}")),
+                }
+            } else if session.commands.is_empty() {
+                session.pending = session
+                    .state
+                    .propose_native_operation(session.serial, session.now)?;
+                session.pending_reply = false;
+            }
+        }
+        Ok(Some(FmObservation {
+            cohort: session.cohort.clone(),
+            status: session
+                .pending
+                .as_ref()
+                .map(|proposal| proposal.status().clone())
+                .unwrap_or_else(|| session.state.status()),
+            joined: session.joined,
+            native_work: session.pending.clone(),
+        }))
+    }
+    async fn accept_native(&self, proposal: &kuberic_fm::NativeProposal) -> Result<()> {
+        let mut session = self.session.lock().await;
+        let session = session
+            .as_mut()
+            .context("missing original scripted session")?;
+        ensure!(
+            session.pending.as_ref() == Some(proposal),
+            kuberic_operator::StaleObservation::Premise
+        );
+        let (commands, response) = session
+            .state
+            .accept_native_proposal(proposal.clone(), session.now)?;
+        session.commands.extend(commands);
+        session
+            .commands
+            .extend(session.state.poll_operation(session.now)?);
+        if session.pending_reply {
+            session.responses.extend(response);
+        }
+        session.pending = None;
+        session.pending_reply = false;
+        Ok(())
     }
     async fn start(&self, cohort: &FrozenCohort) -> Result<()> {
         self.admission.require(&cohort.allocation).await?;
@@ -253,6 +361,13 @@ impl FmApi for ScriptedFm {
             joined: false,
             now: Duration::ZERO,
             configured: None,
+            prepared_switchovers: Vec::new(),
+            pending: None,
+            pending_reply: false,
+            incoming: VecDeque::new(),
+            commands: VecDeque::new(),
+            responses: VecDeque::new(),
+            serial: 0,
         });
         self.starts.fetch_add(1, Ordering::SeqCst);
         Ok(())
@@ -273,18 +388,55 @@ impl FmApi for ScriptedFm {
         }
         Ok(())
     }
-    async fn switchover(
+    async fn propose_switchover(
         &self,
         cohort: &FrozenCohort,
         target_node_id: &str,
         previous_configuration_epoch: i64,
-    ) -> Result<()> {
+    ) -> Result<kuberic_fm::Switchover> {
         let mut session = self.session.lock().await;
         let session = session.as_mut().context("missing scripted FM")?;
         ensure!(session.cohort == *cohort, "different scripted switchover");
-        session
+        ensure!(
+            session.pending.is_none() && session.incoming.is_empty(),
+            kuberic_operator::StaleObservation::Premise
+        );
+        let proposal = session
             .state
-            .request_switchover(target_node_id, previous_configuration_epoch, session.now)
+            .propose_switchover(target_node_id, previous_configuration_epoch)?
+            .context("scripted handoff is already accepted")?;
+        if let Some(previous) = session.prepared_switchovers.iter().find(|previous| {
+            previous.intent().target_node_id == target_node_id
+                && previous.intent().previous_configuration_epoch == previous_configuration_epoch
+        }) {
+            ensure!(previous == &proposal, "changed scripted handoff evidence");
+            return Ok(previous.intent().clone());
+        }
+        let intent = proposal.intent().clone();
+        session.prepared_switchovers.retain(|previous| {
+            previous.intent().previous_configuration_epoch == previous_configuration_epoch
+        });
+        session.prepared_switchovers.push(proposal);
+        Ok(intent)
+    }
+    async fn accept_switchover(&self, committed: &CommittedSwitchover) -> Result<()> {
+        let mut session = self.session.lock().await;
+        let session = session.as_mut().context("missing scripted FM")?;
+        ensure!(
+            session.pending.is_none(),
+            kuberic_operator::StaleObservation::Premise
+        );
+        ensure!(
+            &session.cohort == committed.cohort(),
+            "different scripted handoff"
+        );
+        let proposal = session
+            .prepared_switchovers
+            .iter()
+            .find(|proposal| SwitchoverStatus::from(proposal.intent()) == *committed.intent())
+            .context("missing exact scripted handoff proposal")?
+            .clone();
+        session.state.accept_switchover(proposal, session.now)
     }
     async fn join(&self, cohort: &FrozenCohort) -> Result<()> {
         let mut session = self.session.lock().await;
@@ -342,7 +494,13 @@ impl ProcessApi for ProcessEvidence {
         Ok(self.admission.allocation().await)
     }
     async fn observe(&self, cohort: &FrozenCohort) -> Result<Option<ProcessObservation>> {
-        if self.admission.allocation().await.as_ref() != Some(&cohort.allocation) {
+        if !self
+            .admission
+            .allocation()
+            .await
+            .as_ref()
+            .is_some_and(|reserved| cohort.allocation.matches_reservation(reserved))
+        {
             return Ok(None);
         }
         let mut observation = self.observation.lock().await;
@@ -448,6 +606,54 @@ pub struct Fixture {
 }
 
 impl Fixture {
+    pub async fn projection_successor(&self) -> (Arc<ScriptedFm>, Reconciler, KubericSet) {
+        let fm = Arc::new(ScriptedFm::new());
+        let mut next = self.set().await;
+        let owner = &mut next
+            .status
+            .as_mut()
+            .unwrap()
+            .native_authority
+            .as_mut()
+            .unwrap()
+            .owner;
+        owner.holder_id = fm.holder_id();
+        owner.instance += 1;
+        owner.generation += 1;
+        let committed = Api::<KubericSet>::namespaced(self.client.clone(), NAMESPACE)
+            .replace_status(NAME, &PostParams::default(), &next)
+            .await
+            .unwrap();
+        let clock = self.clock.clone();
+        let controller = Reconciler::new(
+            self.client.clone(),
+            settings(),
+            fm.clone(),
+            self.processes.clone(),
+        )
+        .unwrap()
+        .with_clock(move || Ok(clock.load(Ordering::SeqCst)));
+        (fm, controller, committed)
+    }
+
+    pub async fn fence_successor(&self, controller: &Reconciler) {
+        for _ in 0..16 {
+            let observation = controller.observe(NAME).await.unwrap();
+            let plan = kuberic_operator::evaluate(&observation, &settings());
+            if matches!(plan, kuberic_operator::Plan::FenceProjection(_)) {
+                controller.apply(&observation, plan).await.unwrap();
+            } else {
+                assert!(
+                    matches!(&plan, kuberic_operator::Plan::Blocked(reason)
+                        if reason.contains("native FM backend has no original allocation admission")),
+                    "metadata barriers must converge without granting native admission: {plan:?}"
+                );
+                return;
+            }
+        }
+        panic!("child metadata barriers did not converge");
+    }
+
     pub async fn new() -> Self {
         let api = api::MockApi::default();
         let client = api.client(NAMESPACE);
@@ -528,12 +734,38 @@ impl Fixture {
 
     pub async fn serving(&self) {
         self.provision().await;
-        self.fm.create().await;
+        self.create_native().await;
         self.drive().await;
         assert_eq!(
             self.set().await.status.unwrap().phase,
             ControllerPhase::Serving
         );
+    }
+
+    pub async fn command(&self) -> Outbound {
+        self.drive().await;
+        self.fm.command().await
+    }
+
+    pub async fn create_native(&self) {
+        self.fm.bootstrap().await;
+        for _ in 0..4 {
+            let command = self.command().await;
+            self.fm.complete(&command).await;
+        }
+    }
+
+    pub async fn restore(&self) {
+        for _ in 0..3 {
+            let command = self.command().await;
+            self.fm.complete(&command).await;
+        }
+    }
+
+    pub async fn deliver(&self, node: usize, message: &furpc::Message) -> Option<furpc::Message> {
+        self.fm.deliver(node, message).await;
+        self.drive().await;
+        self.fm.response().await
     }
 }
 

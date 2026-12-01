@@ -9,7 +9,7 @@ use fube_ra::protocol::{
 use fubst::serde::Guid;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceConfig {
     pub application: String,
@@ -81,7 +81,7 @@ fn shutdown_ms() -> u64 {
     30_000
 }
 
-fn address(value: SocketAddrV4) -> Result<()> {
+pub(crate) fn address(value: SocketAddrV4) -> Result<()> {
     ensure!(
         value.port() != 0
             && !value.ip().is_unspecified()

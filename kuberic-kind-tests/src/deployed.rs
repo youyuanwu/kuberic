@@ -84,6 +84,40 @@ pub async fn run(scenario: Scenario) -> Result<()> {
         .as_ref()
         .and_then(|status| status.cohort())
         .context("missing accepted original cohort")?;
+    let fm_name = kuberic_operator::discovery::name(&name);
+    let discovery = services.get(&fm_name).await?;
+    let projection = Api::<k8s_openapi::api::discovery::v1::EndpointSlice>::namespaced(
+        client.clone(),
+        &namespace,
+    )
+    .get(&fm_name)
+    .await?;
+    let advertised = cohort.allocation.fm.native()?.address;
+    let owner = &started
+        .status
+        .as_ref()
+        .and_then(|status| status.native_authority.as_ref())
+        .context("missing discovery owner")?
+        .owner;
+    ensure!(
+        discovery.uid() == cohort.allocation.fm.service_uid
+            && discovery.spec.as_ref().is_some_and(|spec| {
+                spec.selector.is_none()
+                    && spec.cluster_ip.as_deref() == Some(advertised.ip().to_string().as_str())
+            })
+            && projection.endpoints.len() == 1
+            && projection.endpoints[0].addresses.len() == 1
+            && projection.endpoints[0].addresses[0] != advertised.ip().to_string()
+            && projection
+                .annotations()
+                .get(kuberic_operator::discovery::HOLDER)
+                == Some(&owner.holder_id)
+            && projection
+                .annotations()
+                .get(kuberic_operator::discovery::SERVICE_UID)
+                == cohort.allocation.fm.service_uid.as_ref(),
+        "native bootstrap did not use the committed stable FM discovery and separate listener"
+    );
     if !early {
         ensure!(
             started
@@ -94,6 +128,21 @@ pub async fn run(scenario: Scenario) -> Result<()> {
             "Serving omitted the native endpoint"
         );
         let service = services.get(&resources::write_service_name(&name)).await?;
+        ensure!(
+            service.annotations().get(resources::WRITER_HOLDER) == Some(&owner.holder_id)
+                && service.annotations().get(resources::WRITER_INSTANCE)
+                    == Some(&owner.instance.to_string())
+                && service.annotations().get(resources::WRITER_GENERATION)
+                    == Some(&owner.generation.to_string())
+                && service.annotations().get(resources::PUBLICATION_EPOCH)
+                    == started
+                        .status
+                        .as_ref()
+                        .and_then(|status| status.configuration_epoch)
+                        .map(|epoch| epoch.to_string())
+                        .as_ref(),
+            "client Service publication lost its committed writer or native configuration identity"
+        );
         ensure!(
             service
                 .spec
@@ -375,12 +424,19 @@ pub async fn run(scenario: Scenario) -> Result<()> {
             .await?
             .items
             .is_empty()
-            && Api::<ConfigMap>::namespaced(client, &namespace)
+            && Api::<ConfigMap>::namespaced(client.clone(), &namespace)
                 .list(&selector)
                 .await?
                 .items
                 .is_empty()
-            && services.list(&selector).await?.items.is_empty(),
+            && services.list(&selector).await?.items.is_empty()
+            && Api::<k8s_openapi::api::discovery::v1::EndpointSlice>::namespaced(
+                client, &namespace
+            )
+            .list(&selector)
+            .await?
+            .items
+            .is_empty(),
         "owned resources remain after parent finalization"
     );
     println!(

@@ -1,6 +1,10 @@
 # Restart-safe operator and FM ownership
 
-**Status: proposed, not implemented.** This addresses GAP-01 in the
+**Status: restart recovery remains proposed.** Fresh lifetimes now persist
+versioned C/T/repair authority and use reconciler-controlled native acceptance.
+Stable FM discovery and explicit advertised/bound listener separation are
+implemented for fresh lifetimes, together with mutable child writer barriers.
+Cross-session native recovery remains unimplemented. This addresses GAP-01 in the
 [feature-parity tracker](feature-parity.md). Current deployments remain subject
 to the [existing restart contract](../kuberic-operator/README.md#restart-and-shutdown-contract).
 This document adds no recovery capability and requests no immediate runtime
@@ -24,8 +28,9 @@ its storage engine, implement a second replicated database, or treat every
 operator restart as an empty-store FM rebuild.
 
 Use one pure FM decision core behind the Kubernetes reconciler, with separate
-native and Kubernetes effect adapters. Do not wrap the current autonomous
-`ProcessFm` in persistence callbacks and retain a second decision loop.
+native and Kubernetes effect adapters. The fresh Kubernetes `ProcessFm` now
+retains exact proposals/RPC obligations until the reconciler grants execution;
+it is not an autonomous FM wrapped in persistence callbacks.
 
 The target remains one volatile partition, fixed target/minimum 3/2, and the
 same original Pods and Node/RA/RAP/Hosting/application owners. Operator-only
@@ -91,9 +96,11 @@ preemptively.
 
 ### 3.2 Retain a fact only if it cannot be safely reconstructed
 
-The [persisted-state contract](operator-restart-state.md) defines proposed
+The [persisted-state contract](operator-restart-state.md) defines
 field names/types, ownership, commit points, reconstruction/removal rules and
-a complete disposition of the current FM `State` fields. It is not implemented.
+a complete disposition of the current FM `State` fields. Its versioned
+authority/CAS boundary is implemented for fresh original-owner lifetimes;
+its discovery, takeover and reconstruction contract is not.
 The table below summarizes its semantic minimum; avoid duplicating fields
 already retained by allocation or exact-UID-bound immutable configuration.
 
@@ -274,8 +281,9 @@ replica dead or authorize data loss.
 
 ### 4.3 One decision core, explicit effect adapters
 
-The recovery-enabled Kubernetes path replaces the autonomous `ProcessFm`
-facade with the following ownership boundaries:
+The fresh Kubernetes path now replaces autonomous `ProcessFm` acceptance
+with the following ownership boundaries. Recovery extends them with supported
+native handover and observation:
 
 | Component | Responsibility and restriction |
 |---|---|
@@ -308,8 +316,12 @@ Resource effects include installing report retention, releasing it after a
 committed receipt, publishing configuration and updating routing. Observation
 and pre-effect revalidation cannot mutate these resources. Backend-local
 `reserve`/allocation/cohort caches are not recovery authorization; validate
-against the committed view and exact live resources instead. Any local cache
-is disposable and must not require the old process to have admitted the set.
+against the committed view and exact live resources instead. Those admission
+caches are disposable and must not require the old process to have admitted
+the set. Session-local frozen descriptions, outcomes and correlated request
+ownership still need retention until their obligations resolve; losing them
+requires qualified native reconstruction/replay or an explicit blocked cut,
+not success reconstructed from arbitrary new inventory.
 
 ## 5. Control ownership and stable native transport
 
@@ -389,14 +401,14 @@ final replica reconfiguration.
 
 ### 5.2 Give the lifetime a stable FM endpoint
 
-For newly recovery-enabled lifetimes, advertise a per-KubericSet selectorless
-ClusterIP Service rather than the current operator Pod IP. Retain its
-UID/address for that lifetime. Give its single TCP port the name `fm-control`;
+Fresh lifetimes now advertise a per-KubericSet selectorless
+ClusterIP Service rather than the operator Pod IP. Retain its
+UID/address for that lifetime. Its single TCP port has the name `fm`;
 all per-set Services may use the same Service port because their IPs differ.
 
 Use one deterministically named, controller-managed EndpointSlice per Service.
 Bind it to the exact Service UID and mark its owning KubericSet UID/term. Its
-single endpoint is the active operator Pod IP, and its `fm-control` port is
+single endpoint is the active operator Pod IP, and its `fm` port is
 that owner's reserved concrete listener port. Different sets can therefore
 use different local ports without changing their advertised Service addresses.
 The deployment/RBAC must permit namespace-scoped EndpointSlice management and
@@ -519,6 +531,36 @@ reconciled, not interpreted as permission to undo a completed handoff.
 Updating an FM-discovery Service and publishing the client Primary are separate
 effects with separate readiness predicates.
 
+The fresh implementation now stamps original mutable children with
+`writer-holder`, `writer-instance` and `writer-generation` annotations under
+`operator.kuberic.io`. A client Service's `publication-epoch` is a projection of
+C, not another authority field; it advances even when its selector is unchanged.
+Generic writer fences are distinct from the FM EndpointSlice's target/native
+FM fields: a metadata barrier alone cannot repoint or admit that native target.
+
+`Plan::FenceProjection` performs only the exact existing child's metadata CAS,
+preserving routing, configuration data and retention. It requires the committed
+holder and a strictly older compatible writer term. Missing, foreign or newer
+fences are not imported. Other effects, including `Blocked`, first require
+matching writer fences and cannot roll back a newer publication epoch.
+Original child UID/resourceVersion checks remain mandatory.
+
+Each FM backend pins its first observed owner per parent UID, including when
+it has no native admission. That pin survives reconciler-facade recreation and
+prevents a diagnostic worker from borrowing a later owner's fresh revisions.
+It is a local effect-rights fence, not durable recovery authority. Unsupported
+restart still permits bounded diagnostic withdrawal under the initial observed
+scope; it never installs a different holder or constructs a native session.
+Native owner claiming/negotiation remains future work and cannot advance this
+scope merely by re-reading status.
+
+Paused-write mock regressions establish child barriers after the old worker's
+last observation and require queued routing, failure-withdrawal and retention
+release writes to conflict. They simulate only Kubernetes ownership changes;
+the real-process and selected deployed journeys continue using the original
+native owner. The pre-barrier visibility and native-session limitations above
+still apply.
+
 ## 7. Restart during teardown
 
 Keep the existing distinction between native deletion and physical cleanup.
@@ -526,7 +568,7 @@ The Node supervisor still owns/reaps the actual child and produces the
 incarnation-bound termination report; the replacement operator does not adopt
 a PID or infer a receipt from Pod absence.
 
-Replace the mutating `PodProcesses::observe` pattern with a read-only evidence
+The fresh-only operator now uses a read-only `PodProcesses::observe` evidence
 observer and explicit reconciler-owned retention effects:
 
 ```text
@@ -536,9 +578,14 @@ read-only observer validates original Pod termination report
     -> later tolerate Pod absence using the durable receipt
 ```
 
-Today the validated receipt is cached in memory before removing the Pod
-finalizer. Without a durable intermediate step, a crash can lose the only
-retained evidence after the Pod disappears.
+The validated full report remains cached in the original backend, while
+`status.teardown.cleanupConfirmed` is committed before releasing the Pod report
+finalizer. `nativeDeleted` is committed at the all-native-deletion barrier
+before Pod deletion. Both receipt sets are initialized with teardown acceptance
+and checked against exact original scope and positive backend evidence.
+This closes the fresh-session receipt ordering gap, not cross-session recovery:
+the complete versioned authority, native closure reconstruction and owner-term
+fences below remain proposed.
 
 Installing report retention is also an explicit fenced resource effect,
 required before permitting Pod deletion. An observer cannot add a finalizer
@@ -617,6 +664,10 @@ from existing receipts; it adds no persisted cleanup stage.
 
 ## 9. Required upstream fube contracts
 
+The [move-forward proposal](move-forward-proposal.md) sequences Kuberic-owned
+FM policy and durable reconciliation, treating these upstream contracts as
+explicit recovery gates rather than adopting fube's local FM manager.
+
 The pinned fube baseline is
 `8cccf93fff74615b29b1d99a176870245257505d`. It already has live-session
 generation/LFUM machinery, but its
@@ -680,14 +731,38 @@ store adapter cannot supply them on fube's behalf.
 
 Recommended increments:
 
-1. **Minimal authority and convergence:** add only the missing C/T, owner and
-   non-derivable fence/receipt fields to KubericSet. Extract the pure FM
-   decision core and validated `AuthorityView`; replace the autonomous
-   Kubernetes `ProcessFm` path rather than adding persistence callbacks.
-   Make watch/native-event/requeue reconciliation derive execution modes and
-   progress through a single-object CAS gate, with read-only observers and
-   explicit fenced effects. No separate FM-state CRD or general journal.
-   Keep current restart refusal until native recovery exists.
+The [Step 1 fresh-session FM refactor](move-forward-proposal.md#step-1-refactor-the-existing-fm-policy)
+is complete for the existing volatile 3/2 profile: shared immutable planning,
+explicit in-memory acceptance and separate native effects preserve current
+refusal behavior. This does not complete durable authority or restart recovery.
+
+The [Step 2 authority integration](move-forward-proposal.md#step-2-make-the-kubernetes-reconciler-the-sole-fm-authority-writer)
+now initializes versioned authority at allocation and commits exact C/T/repair
+and essential receipts before dependent native commands/ACKs and publication.
+The expanded `AuthorityView` checks the combined original scope, owner,
+membership and lifecycle records. The native adapter retains exact proposals
+and original channels until the reconciler grants execution; targeted callbacks
+wake that same Controller queue. Same-Primary Secondary repair retains valid
+routing, while withdrawal/failure/teardown preserve canonical C.
+
+Original-session descriptions, ownership and full cleanup evidence remain
+required. No native State is serialized or reconstructed. The generated
+structural schema and intent CEL conditions were checked against an owned
+Kubernetes API. The stable-discovery slice passed all seven owned KinD journeys.
+The child-writer slice revalidated deployed repeated handoff/crash composition
+and staggered cleanup, plus the real-process controller journeys at two threads.
+These qualify original-owner execution, not cross-session recovery.
+Operator restart and native takeover remain unsupported.
+
+1. **Finish minimal authority and convergence:** retain the implemented
+   single-object CAS/proposal boundary, stable discovery and implemented child
+   writer CAS barriers. The owned FM Service UID
+   and assigned address are committed together before its owner-fenced
+   EndpointSlice and original native configurations. Native `ListenerBinding`
+   separates that advertisement from the original reserved Pod-IP socket.
+   Do not turn local session caches into recovery authority or add a separate
+   FM-state CRD/general journal. Keep current restart refusal until native
+   recovery exists.
 2. **Upstream native handover:** FM-only reconnect and fenced ownership with
    all original Nodes alive. Add the supported fube contract before enabling
    it in Kuberic.

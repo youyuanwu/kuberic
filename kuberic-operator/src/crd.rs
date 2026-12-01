@@ -1,6 +1,9 @@
-use std::{collections::BTreeMap, net::SocketAddrV4};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::SocketAddrV4,
+};
 
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use kube::CustomResource;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -58,18 +61,48 @@ pub struct KubericSetSpec {
 pub struct FmAuthority {
     pub id: String,
     pub instance: u64,
-    pub address: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_uid: Option<String>,
     pub generation: i64,
 }
 
 impl FmAuthority {
+    pub(crate) fn discovery(&self) -> Result<Option<SocketAddrV4>> {
+        match (&self.address, &self.service_uid) {
+            (None, None) => Ok(None),
+            (Some(address), Some(uid)) => {
+                let address: SocketAddrV4 = address.parse()?;
+                ensure!(
+                    crate::plan::component(uid)
+                        && address.port() != 0
+                        && !address.ip().is_unspecified()
+                        && !address.ip().is_multicast()
+                        && !address.ip().is_broadcast(),
+                    "invalid bound FM discovery identity or address"
+                );
+                Ok(Some(address))
+            }
+            _ => anyhow::bail!("partially bound FM discovery authority"),
+        }
+    }
+
+    pub(crate) fn same_seed(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.instance == other.instance
+            && self.generation == other.generation
+    }
+
     pub fn native(&self) -> Result<kuberic_fm::Fm> {
         Ok(kuberic_fm::Fm {
             identity: kuberic_fm::Identity {
                 id: self.id.clone(),
                 instance: self.instance,
             },
-            address: self.address.parse::<SocketAddrV4>()?,
+            address: self
+                .discovery()?
+                .context("FM discovery has not been bound")?,
             generation: self.generation,
         })
     }
@@ -96,6 +129,20 @@ pub struct Allocation {
     pub fm: FmAuthority,
     pub spec: KubericSetSpec,
     pub nodes: Vec<NodeAllocation>,
+}
+
+impl Allocation {
+    /// Only the original unbound reservation may acquire its committed discovery binding.
+    pub fn matches_reservation(&self, reserved: &Self) -> bool {
+        if reserved.fm.address.is_none() && reserved.fm.service_uid.is_none() {
+            let mut bound = reserved.clone();
+            bound.fm.address.clone_from(&self.fm.address);
+            bound.fm.service_uid.clone_from(&self.fm.service_uid);
+            bound == *self
+        } else {
+            reserved == self
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -186,6 +233,10 @@ pub struct Teardown {
     pub started_unix_ms: u64,
     pub deadline_unix_ms: u64,
     pub stage: TeardownStage,
+    #[serde(default)]
+    pub native_deleted: BTreeSet<String>,
+    #[serde(default)]
+    pub cleanup_confirmed: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -203,6 +254,184 @@ pub struct SwitchoverStatus {
     pub previous_configuration_epoch: i64,
     pub configuration_epoch: i64,
     pub completed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NativeOwner {
+    pub holder_id: String,
+    pub instance: u64,
+    pub generation: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NativeReplicaIdentity {
+    pub replica_id: i64,
+    pub replica_instance: i64,
+}
+
+impl From<&kuberic_fm::ReplicaIdentity> for NativeReplicaIdentity {
+    fn from(identity: &kuberic_fm::ReplicaIdentity) -> Self {
+        Self {
+            replica_id: identity.replica_id,
+            replica_instance: identity.replica_instance,
+        }
+    }
+}
+
+impl From<&NativeReplicaIdentity> for kuberic_fm::ReplicaIdentity {
+    fn from(identity: &NativeReplicaIdentity) -> Self {
+        Self {
+            replica_id: identity.replica_id,
+            replica_instance: identity.replica_instance,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum AcceptedNativeIntent {
+    Bootstrap,
+    Switchover,
+    Loss {
+        configuration_epoch: i64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        candidate_node_id: Option<String>,
+    },
+    AdmitRepair {
+        configuration_epoch: i64,
+    },
+}
+
+impl JsonSchema for AcceptedNativeIntent {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "AcceptedNativeIntent".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        // Kubernetes structural schemas cannot merge different discriminator constants.
+        schemars::json_schema!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind"],
+            "properties": {
+                "kind": {"type": "string", "enum": ["bootstrap", "switchover", "loss", "admitRepair"]},
+                "configurationEpoch": {"type": "integer", "format": "int64", "minimum": 1},
+                "candidateNodeId": {"type": "string"}
+            },
+            "x-kubernetes-validations": [
+                {
+                    "rule": "(self.kind == 'loss' || self.kind == 'admitRepair') == has(self.configurationEpoch)",
+                    "message": "configurationEpoch is required only for loss and repair admission"
+                },
+                {
+                    "rule": "!has(self.candidateNodeId) || self.kind == 'loss'",
+                    "message": "candidateNodeId is valid only for loss"
+                }
+            ]
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NativePredecessor {
+    pub replica_id: i64,
+    pub replica_instance: i64,
+    pub configuration_epoch: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NativeRepairIntent {
+    pub node_id: String,
+    pub predecessor: NativePredecessor,
+    pub successor: Option<NativeReplicaIdentity>,
+    pub predecessor_deleted: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NativeAuthorityV1 {
+    pub schema_version: u32,
+    pub owner: NativeOwner,
+    pub members: BTreeMap<String, NativeReplicaIdentity>,
+    pub accepted: Option<AcceptedNativeIntent>,
+    pub repair: Option<NativeRepairIntent>,
+}
+
+impl NativeAuthorityV1 {
+    pub(crate) fn initial(holder_id: String, allocation: &Allocation) -> Self {
+        Self {
+            schema_version: 1,
+            owner: NativeOwner {
+                holder_id,
+                instance: allocation.fm.instance,
+                generation: allocation.fm.generation,
+            },
+            members: BTreeMap::new(),
+            accepted: Some(AcceptedNativeIntent::Bootstrap),
+            repair: None,
+        }
+    }
+
+    pub(crate) fn update(&mut self, projection: &kuberic_fm::AuthorityProjection) {
+        self.members = projection
+            .completed
+            .as_ref()
+            .map(|completed| {
+                completed
+                    .members
+                    .iter()
+                    .map(|(node, identity)| (node.clone(), identity.into()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.accepted = projection.accepted.as_ref().map(|intent| match intent {
+            kuberic_fm::AcceptedIntent::Bootstrap => AcceptedNativeIntent::Bootstrap,
+            kuberic_fm::AcceptedIntent::Switchover { .. } => AcceptedNativeIntent::Switchover,
+            kuberic_fm::AcceptedIntent::Loss {
+                configuration_epoch,
+                candidate_node_id,
+            } => AcceptedNativeIntent::Loss {
+                configuration_epoch: *configuration_epoch,
+                candidate_node_id: candidate_node_id.clone(),
+            },
+            kuberic_fm::AcceptedIntent::AdmitRepair {
+                configuration_epoch,
+            } => AcceptedNativeIntent::AdmitRepair {
+                configuration_epoch: *configuration_epoch,
+            },
+        });
+        self.repair = projection.repair.as_ref().map(|repair| NativeRepairIntent {
+            node_id: repair.node_id.clone(),
+            predecessor: NativePredecessor {
+                replica_id: repair.predecessor.identity.replica_id,
+                replica_instance: repair.predecessor.identity.replica_instance,
+                configuration_epoch: repair.predecessor.configuration_epoch,
+            },
+            successor: repair.successor.as_ref().map(Into::into),
+            predecessor_deleted: repair.predecessor_deleted,
+        });
+    }
+}
+
+impl From<&kuberic_fm::Switchover> for SwitchoverStatus {
+    fn from(intent: &kuberic_fm::Switchover) -> Self {
+        Self {
+            source_node_id: intent.source_node_id.clone(),
+            target_node_id: intent.target_node_id.clone(),
+            previous_configuration_epoch: intent.previous_configuration_epoch,
+            configuration_epoch: intent.configuration_epoch,
+            completed: intent.completed,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -225,6 +454,8 @@ pub struct KubericSetStatus {
     pub bootstrap_wait: Option<BootstrapWait>,
     #[serde(default)]
     pub teardown: Option<Teardown>,
+    #[serde(default)]
+    pub native_authority: Option<NativeAuthorityV1>,
 }
 
 impl KubericSetStatus {

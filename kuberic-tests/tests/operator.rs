@@ -62,9 +62,22 @@ async fn runtime_retains_independent_uid_owners_and_reserved_native_listeners() 
     assert_ne!(first.fm, second.fm);
     assert_ne!(first.deployment, second.deployment);
     for allocation in [&first, &second] {
-        assert!(tokio::net::TcpListener::bind(&allocation.fm.address)
-            .await
-            .is_err());
+        let endpoint = Api::<k8s_openapi::api::discovery::v1::EndpointSlice>::namespaced(
+            fixture.client.clone(),
+            NAMESPACE,
+        )
+        .get(&kuberic_operator::discovery::name(
+            &allocation.resource_name,
+        ))
+        .await
+        .unwrap();
+        let listener = format!(
+            "{}:{}",
+            endpoint.endpoints[0].addresses[0],
+            endpoint.ports.as_ref().unwrap()[0].port.unwrap()
+        );
+        assert_ne!(allocation.fm.address.as_deref(), Some(listener.as_str()));
+        assert!(tokio::net::TcpListener::bind(listener).await.is_err());
         operator
             .reconcile(&sets.get(&allocation.resource_name).await.unwrap())
             .await
@@ -185,6 +198,37 @@ async fn stopping_the_original_runtime_blocks_without_deleting_its_nodes() {
 }
 
 #[tokio::test]
+async fn missing_cleanup_retention_after_publication_blocks_without_reinstalling_it() {
+    let fixture = Fixture::new().await;
+    fixture.serving().await;
+    let pods: Api<Pod> = Api::namespaced(fixture.client.clone(), NAMESPACE);
+    let mut pod = fixture.pods().await.remove(0);
+    pod.metadata
+        .finalizers
+        .as_mut()
+        .unwrap()
+        .retain(|value| value != FINALIZER);
+    let changed = pods
+        .replace(&pod.name_any(), &PostParams::default(), &pod)
+        .await
+        .unwrap();
+    let outcome = fixture.controller.reconcile(NAME).await.unwrap();
+    assert!(outcome
+        .blocked
+        .as_deref()
+        .unwrap()
+        .contains("retention disappeared"));
+    assert_eq!(pods.get(&pod.name_any()).await.unwrap(), changed);
+    assert!(fixture
+        .set()
+        .await
+        .finalizers()
+        .iter()
+        .any(|value| value == resources::FINALIZER));
+    fixture.api.check();
+}
+
+#[tokio::test]
 async fn deployed_receipts_are_original_cached_evidence_and_failures_withdraw_routing() {
     let fixture = Fixture::new().await;
     fixture.serving().await;
@@ -231,13 +275,19 @@ async fn deployed_receipts_are_original_cached_evidence_and_failures_withdraw_ro
     pods.replace_status(&first.pod_name, &PostParams::default(), &pod)
         .await
         .unwrap();
+    let before_observation = pods.get(&first.pod_name).await.unwrap();
     let observed = processes.observe(&cohort).await.unwrap().unwrap();
     assert!(matches!(
         observed.nodes[0].outcome,
         CleanupState::Complete(_)
     ));
     let mut pod = pods.get(&first.pod_name).await.unwrap();
-    assert_eq!(pod.finalizers(), ["testing.kuberic.io/foreign"]);
+    assert_eq!(pod, before_observation);
+    assert!(pod.finalizers().iter().any(|value| value == FINALIZER));
+    assert!(pod
+        .finalizers()
+        .iter()
+        .any(|value| value == "testing.kuberic.io/foreign"));
     pod.metadata.finalizers = None;
     let pod = pods
         .replace(&first.pod_name, &PostParams::default(), &pod)
