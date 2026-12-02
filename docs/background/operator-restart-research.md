@@ -344,7 +344,7 @@ intake, outbound clients and startup-inventory exchanges, together with typed
 runtime/Hosting IPC. Kuberic's wire fixtures use the typed NodeUp bootstrap call
 in place of the removed raw request API.
 
-The current pin `8cccf93fff74615b29b1d99a176870245257505d` adds typed native
+The earlier pin `8cccf93fff74615b29b1d99a176870245257505d` adds typed native
 roles/states and other scalar domains, shared logical-target/session facilities,
 and explicit manual local-cluster Node restart/rebuild and cold quorum-loss
 recovery controls. Kuberic uses the native role/state types without changing
@@ -354,6 +354,14 @@ The local cluster's explicit potential-data-loss acceptance is not enabled by
 Kuberic. Relative fube references resolve to this checkout. R1-R6 remain
 external-profile integration requirements, not claims that every supporting
 primitive is absent.
+
+The later main baseline `9e4100dc7dfb5cb02f4d27420158c56c1fabc680` adds
+[native-shaped FM records and transactional memory/SQLite stores](../../fube/crates/tools/fube-cluster/README.md#store-interface),
+plus [planned FM-only restart](../../fube/crates/tools/fube-cluster/README.md#planned-fm-only-restart)
+after original execution/protocol quiescence. It reopens the existing store and
+reconciles original Nodes at the persisted generation. This is a local-cluster
+profile, not general FM crash recovery or Kuberic's external-controller
+handover. Kuberic retains its Kubernetes authority store and restart gates.
 
 ## Alternatives not selected
 

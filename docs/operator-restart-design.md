@@ -862,7 +862,7 @@ FM policy and durable reconciliation, treating these upstream contracts as
 explicit recovery gates rather than adopting fube's local FM manager.
 
 The pinned fube baseline is
-`4847e5b2cc417526b54077ef2b2fe1d625c64dd0`. It replaces the earlier RA-local
+`d21c8d95dcb46a0c104a54c503646b4d663caad5`. It replaces the earlier RA-local
 successor primitive with the extension boundary in section 5.1. Native
 generation/LFUM machinery remains separate from Kuberic's admission policy.
 Its [documented scope](../fube/docs/cluster/ExternalFmContainerNode.md#ordinary-fm-lfum-status)
@@ -873,10 +873,14 @@ still reject reconnect and FM restart.
 This baseline includes the local cluster's extracted
 [`fube-fm` process](../fube/crates/tools/fube-cluster/README.md#fm-process-boundary).
 Its private management IPC separates FM intent/native Channels from Node
-process supervision, but the FM remains in-memory and tied to same-host launch
-metadata/receipts. It is not the externally listening FM used by Kuberic and
-does not establish the cross-session recovery contracts below. The extraction
-does not replace this design's pure decision core and Kubernetes CAS boundary.
+process supervision. The local manager now has native-shaped FM records,
+transactional memory/SQLite stores and an explicit
+[planned FM-only restart](../fube/crates/tools/fube-cluster/README.md#planned-fm-only-restart)
+after quiescence, reconciling original Nodes at the persisted generation.
+That same-host, receipt-bound manager is not the externally listening FM used
+by Kuberic. Kuberic does not adopt its FM store or enable its restart controls
+by updating this dependency; its pure decision core, Kubernetes CAS boundary
+and cross-session contracts below remain unchanged.
 
 Native control now uses the shared `furpc` session adapter; the former
 `fube-transport` crate is retired. This baseline also provides typed FM/Node
