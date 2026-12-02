@@ -424,6 +424,13 @@ proposal ordering, quorum/history analysis, replica epochs or native completion.
 Fube owns the generic integration and native lifecycle/protocol, not a built-in
 Kuberic successor state machine.
 
+Preserve explicit FM-versus-peer provenance through queued reconfiguration
+and dispatch, even when both roles share a Node identity. Peer membership
+cannot exempt FM-origin work from the deferred policy check. Common ordinary
+FM source/domain/receive-floor and host-policy checks share one locked RA
+helper; transport/header shape and profile/lifecycle checks remain outside it.
+Keep native stale outcomes and equal-or-higher generation semantics.
+
 The unextended native path must not require Kuberic grants. Its host still
 supplies the native authority/provenance boundary; removing RA-local grant
 policy is not a permissive fallback for arbitrary remote FM adoption.
@@ -862,7 +869,7 @@ FM policy and durable reconciliation, treating these upstream contracts as
 explicit recovery gates rather than adopting fube's local FM manager.
 
 The pinned fube baseline is
-`d21c8d95dcb46a0c104a54c503646b4d663caad5`. It replaces the earlier RA-local
+`d7f9e4cbf4bebc59565e8ac80db62cb9a557f961`. It replaces the earlier RA-local
 successor primitive with the extension boundary in section 5.1. Native
 generation/LFUM machinery remains separate from Kuberic's admission policy.
 Its [documented scope](../fube/docs/cluster/ExternalFmContainerNode.md#ordinary-fm-lfum-status)
