@@ -2,9 +2,10 @@
 
 **Status: Step 1 complete; Step 2's versioned authority/native CAS, stable
 discovery and child projection barriers are implemented for the current fresh
-volatile 3/2 profile.** Step 3 has begun with a shared RA/Node successor-grant
-primitive; the external-runner recovery contract, Steps 4-5 and native
-restart/takeover remain gated.
+volatile 3/2 profile.** Step 3 now has a generic extension trait with
+Kuberic-owned admission policy and SF-native RA generation processing.
+The external-Node recovery contract, Steps 4-5 and native restart/takeover
+remain gated.
 This is the
 implementation direction for the
 [operator restart design](operator-restart-design.md) and
@@ -25,8 +26,10 @@ separate PC/CC quorum checks.
 
 Follow CNPG's instance-side Kubernetes observation for proposed owner handover:
 a Kuberic-owned Node adapter reads/watches the exact KubericSet and supplies
-validated authorization through a local fube hook. Kubernetes remains the
-authority; TCP carries native exchanges. Do not add a grant file, grant
+validated authorization through its implementation of a generic fube extension
+trait. Keep native SF generation semantics in RA and owner/session admission
+policy in Kuberic. Kubernetes remains the authority; TCP carries native
+exchanges. Do not add a grant file, grant
 ConfigMap, PV/PVC or Node-local durable store, or a Kubernetes dependency in
 fube.
 
@@ -112,7 +115,8 @@ decision loop. Watches/requeues trigger direct parent validation before local
 authorization; they do not carry a durable grant. Derive the predecessor from
 the surviving native session and the successor from committed owner fields.
 The [restart design](operator-restart-design.md#node-side-authorization-from-kubernetes)
-defines API failure, stale observation and pending-grant boundaries.
+defines the extension boundary, API failure, stale observation and pending
+attempt handling; these are not an RA-local successor state machine.
 
 ## 4. Authority and lifecycle rules
 
@@ -451,20 +455,23 @@ application-crash repair, routing and teardown behavior.
 
 ### Step 3: establish the minimum fube recovery capabilities
 
-**Shared admission primitive implemented; runner recovery still gated.** Fube's
-RA/Node API accepts an explicitly owner-authorized exact predecessor/successor
-FM instance and generation. Native generation negotiation switches source and
-receive admission atomically, rejects predecessor traffic even with a newer
-header, preserves running commits and obtains fresh LFUM without reopening
-replicas. Pending original LFUM owners cannot be abandoned by this grant.
+**Extension refactor implemented; recovery remains gated.** Shared RA/Node
+exposes `FmAuthority` and serialized `with_generation_state` integration.
+Kuberic implements owner/candidate/round and bounded pending-attempt policy.
+RA retains native maximum proposals, matching updates, receive lower-bound,
+queued rechecks and LFUM/send processing, without an RA-local successor grant.
+The first Kuberic recovery cut requests a fresh generation/LFUM barrier as
+profile policy; normal SF FM failover can reload its persisted generation.
 
-Shared RA tests cover nonempty stable 3/2 inventory and queued/in-flight work.
-A native-wire empty-Node test keeps the old socket open while a separately
-supplied candidate Link negotiates, rejects queued old traffic and completes
-correlated LFUM on the successor. This is not a qualified original-process
-handover. The standalone runner still has no candidate-session listener,
-authorization policy or recovery opt-in; Kuberic's restart refusal is unchanged.
-See the [upstream primitive's exact scope](../fube/docs/cluster/MinimalFmCluster.md#owner-authorized-fm-successor-primitive).
+Native RA tests separate generation semantics from host-authority decisions.
+Kuberic tests own exact grant restrictions and original-upload completion
+across source handover. The native-wire empty-Node fixture keeps the old socket
+and LFUM request alive while replacing the trusted host source, then rejects
+stale traffic and completes requests on their original Links. Frozen uploads
+are never retargeted to a different source. This is not a qualified
+original-process handover. The standalone runner still has no candidate
+listener or recovery opt-in; Kuberic's restart refusal is unchanged.
+See the [upstream extension's exact scope](../fube/docs/cluster/MinimalFmCluster.md#fm-authority-extension).
 
 **Selected integration: direct Kubernetes observation, not grant files.** The
 `kuberic_node::observer::NodeAuthority` pins the original cohort/Pod UID,
@@ -479,8 +486,9 @@ session/process composition and `kuberic_node::authority` delivery boundary.
 It uses fube Node/RA/RAP/Hosting, ingress and transport libraries directly, not
 the standalone `fube-node-runner`. The node crate also builds
 `kuberic-node-host`, retaining the existing supervisor and positive cleanup-report
-boundary. No upstream runner hook is needed; shared native successor fencing
-remains in fube.
+boundary. No upstream runner-specific owner hook is needed. The generic
+extension seam remains in fube, its implementation/pending policy belongs to
+Kuberic, and native generation processing remains in fube RA.
 
 The mockable interface, bounded request channel, deadlines and retry policy
 belong to Kuberic. `observer::run_host` composes the independent API observer
@@ -521,8 +529,9 @@ smaller milestone.
 | R5/R6: closure and replay | Exact deletion/cleanup obligations and bounded duplicate/stale handling without historical-success fabrication |
 
 Reuse existing generation, LFUM, logical-target and native replay machinery.
-Extend shared Node/session admission only where the external profile lacks the
-required contract. Existing disconnected local shutdown is a foundation, not
+Retain the SF-native RA/extension boundary and extend generic
+Node/session integration only where the external profile lacks the required
+contract. Existing disconnected local shutdown is a foundation, not
 proof that all composed closure cuts are qualified.
 
 The authority-delivery policy is the Node adapter's direct validation of
@@ -539,10 +548,11 @@ protected replicator/provider method change is required for this failure model.
 Step 3 can proceed alongside Steps 1-2, but its absence must not block the
 controller refactor or be concealed by a success-shaped fallback.
 
-**Exit for each advertised cut:** Kuberic's Node adapter establishes the exact
-API-to-local-authorization boundary; fube real-process tests establish required
-handover, exact evidence, stale-owner fencing and transport-drain contracts on
-the specified surviving original owners. API/watch failure cannot grant new
+**Exit for each advertised cut:** Kuberic's trait implementation establishes the
+exact API-to-local-authorization boundary, including deferred source/session
+admission, while RA retains SF-native semantics. Real-process tests establish
+required handover, exact evidence, stale-owner fencing and transport-drain
+contracts on the specified surviving original owners. API/watch failure cannot grant new
 authority or reset a native fence. No Node readiness or authorization bitmap
 is persisted. Step 4 does not wait for Step 5's full interruption matrix.
 Transport reacquisition and LFUM ACKs alone do not

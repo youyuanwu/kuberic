@@ -1,15 +1,130 @@
-//! Kuberic-owned delivery and test boundary for the live native owner hook.
+//! Kuberic-owned authority policy and delivery over native admission extensions.
 
 use std::{future::Future, time::Duration};
 
 use fube_node::local::Node;
+use fube_ra::entity as ra;
 pub use fube_ra::{entity::FmSession, protocol::NodeInstance};
+use std::sync::Mutex;
 use tokio::{
     sync::{mpsc, oneshot},
     time::Instant,
 };
 
 type Result<T> = std::result::Result<T, String>;
+
+pub(crate) struct Authority {
+    state: Mutex<State>,
+}
+
+struct State {
+    source: NodeInstance,
+    pending: Option<FmSession>,
+}
+
+impl Authority {
+    pub(crate) fn new(source: NodeInstance) -> Self {
+        Self {
+            state: Mutex::new(State {
+                source,
+                pending: None,
+            }),
+        }
+    }
+
+    fn authorize(
+        &self,
+        expected: &FmSession,
+        successor: FmSession,
+        generations: &ra::GenerationState,
+    ) -> ra::Result<()> {
+        let mut state = self.state.lock().expect("authority state");
+        if expected.source != state.source || expected.generation != generations.receive {
+            return Err(ra::Failure::Admission(
+                "FM successor requires the exact predecessor",
+            ));
+        }
+        if let Some(authorized) = &state.pending {
+            return if authorized == &successor {
+                Ok(())
+            } else {
+                Err(ra::Failure::Admission(
+                    "a different FM successor is already authorized",
+                ))
+            };
+        }
+        if expected.source.id == [0; 16]
+            || expected.source.instance == 0
+            || expected.generation.owner != expected.source.id
+            || successor.source.id != expected.source.id
+            || successor.source.instance <= expected.source.instance
+            || successor.generation.owner != expected.source.id
+            || successor.generation.generation <= 0
+            || !generations.proposed.older_than(&successor.generation)
+            || !generations.receive.older_than(&successor.generation)
+        {
+            return Err(ra::Failure::Admission(
+                "FM successor must advance the configured incarnation and generation",
+            ));
+        }
+        state.pending = Some(successor);
+        Ok(())
+    }
+}
+
+impl ra::FmAuthority for Authority {
+    fn source(&self) -> NodeInstance {
+        self.state.lock().expect("authority state").source.clone()
+    }
+
+    fn admit(
+        &self,
+        source: &NodeInstance,
+        header: &fube_ra::protocol::GenerationHeader,
+        message: ra::FmMessage,
+        generations: &ra::GenerationState,
+    ) -> ra::Result<()> {
+        let state = self.state.lock().expect("authority state");
+        let allowed = match message {
+            ra::FmMessage::GenerationProposal | ra::FmMessage::GenerationUpdate => {
+                state.pending.as_ref().map_or_else(
+                    || source == &state.source && header.number == generations.receive,
+                    |pending| source == &pending.source && header.number == pending.generation,
+                )
+            }
+            ra::FmMessage::Control => {
+                source == &state.source && header.number == generations.receive
+            }
+            ra::FmMessage::LfumUploadReply => source == &state.source,
+        };
+        if allowed && !header.for_fm_replica {
+            Ok(())
+        } else {
+            Err(ra::Failure::Admission(
+                "FM traffic requires the exact locally authorized source and round",
+            ))
+        }
+    }
+
+    fn generation_updated(
+        &self,
+        source: &NodeInstance,
+        header: &fube_ra::protocol::GenerationHeader,
+    ) {
+        let mut state = self.state.lock().expect("authority state");
+        if state
+            .pending
+            .as_ref()
+            .is_some_and(|pending| &pending.source == source && pending.generation == header.number)
+        {
+            state.source = state
+                .pending
+                .take()
+                .expect("matching pending authority")
+                .source;
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snapshot {
@@ -135,7 +250,7 @@ impl Request {
 }
 
 impl Requests {
-    pub(crate) fn advance(&mut self, node: &Node, identity: &NodeInstance) {
+    pub(crate) fn advance(&mut self, node: &Node, identity: &NodeInstance, authority: &Authority) {
         if let Ok(request) = self.requests.try_recv() {
             request.serve(
                 || Snapshot {
@@ -143,8 +258,10 @@ impl Requests {
                     fm: node.fm_session(),
                 },
                 |expected, successor| {
-                    node.authorize_fm_successor(&expected, successor)
-                        .map_err(crate::err)
+                    node.with_generation_state(|generations| {
+                        authority.authorize(&expected, successor, generations)
+                    })
+                    .map_err(crate::err)
                 },
             );
         }
@@ -242,14 +359,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn host_delivery_preserves_live_native_identity_and_exact_pending_grant_checks() {
+    async fn host_delivery_preserves_live_identity_and_kuberic_pending_policy() {
         let initial = snapshot();
+        let authority = Arc::new(Authority::new(initial.fm.source.clone()));
         let store = Arc::new(
             Store::new(Box::new(MemoryBackend::new()), Settings::default())
                 .await
                 .unwrap(),
         );
-        let mut node = Node::new(
+        let mut node = Node::new_with_fm_authority(
             Activation::new(Options::new(std::env::temp_dir())).unwrap(),
             store.clone(),
             ra::Admission {
@@ -262,14 +380,20 @@ mod tests {
                 fabric_upgrading: false,
             },
             ra::Settings::default(),
+            authority.clone(),
         )
         .unwrap();
-        async fn drive(requests: &mut Requests, node: &Node, identity: &NodeInstance) {
+        async fn drive(
+            requests: &mut Requests,
+            node: &Node,
+            identity: &NodeInstance,
+            authority: &Authority,
+        ) {
             tokio::time::timeout(Duration::from_secs(3), async {
                 while requests.requests.is_empty() {
                     tokio::task::yield_now().await;
                 }
-                requests.advance(node, identity);
+                requests.advance(node, identity, authority);
             })
             .await
             .unwrap();
@@ -277,7 +401,7 @@ mod tests {
         let (client, mut requests) = channel(Duration::from_secs(3)).unwrap();
         let (observed, ()) = tokio::join!(
             client.snapshot(),
-            drive(&mut requests, &node, &initial.node),
+            drive(&mut requests, &node, &initial.node, &authority),
         );
         assert_eq!(observed.unwrap(), initial);
         let mut successor = initial.fm.clone();
@@ -286,7 +410,7 @@ mod tests {
         for _ in 0..2 {
             let (result, ()) = tokio::join!(
                 client.authorize(initial.fm.clone(), successor.clone()),
-                drive(&mut requests, &node, &initial.node),
+                drive(&mut requests, &node, &initial.node, &authority),
             );
             result.unwrap();
         }
@@ -295,18 +419,174 @@ mod tests {
         wrong.source.instance += 1;
         let (result, ()) = tokio::join!(
             client.authorize(wrong, successor.clone()),
-            drive(&mut requests, &node, &initial.node),
+            drive(&mut requests, &node, &initial.node, &authority),
         );
         assert!(result.unwrap_err().contains("exact predecessor"));
         successor.source.instance += 1;
         successor.generation.generation += 1;
         let (result, ()) = tokio::join!(
             client.authorize(initial.fm.clone(), successor),
-            drive(&mut requests, &node, &initial.node),
+            drive(&mut requests, &node, &initial.node, &authority),
         );
         assert!(result.unwrap_err().contains("already authorized"));
         assert!(node.terminate().unwrap());
+        assert!(node
+            .with_generation_state(|generations| {
+                authority.authorize(&initial.fm, initial.fm.clone(), generations)
+            })
+            .is_err());
         node.close_executor(Duration::from_secs(3)).await.unwrap();
+        assert!(store.close().await.unwrap().is_clean());
+    }
+
+    #[tokio::test]
+    async fn extension_owns_exact_grants_and_retires_original_uploads_after_handover() {
+        use fube_ra::protocol::{GenerationHeader, GenerationUpdate};
+        let initial = snapshot();
+        let authority = Arc::new(Authority::new(initial.fm.source.clone()));
+        let store = Store::new(Box::new(MemoryBackend::new()), Settings::default())
+            .await
+            .unwrap();
+        let executor = ra::Executor::new_with_fm_authority(
+            Arc::new(store.clone()),
+            ra::Admission {
+                local_node: initial.node.clone(),
+                fm_source: initial.fm.source.clone(),
+                generation: initial.fm.generation.clone(),
+                owner_ready: true,
+                node_open: true,
+                node_activated: true,
+                fabric_upgrading: false,
+            },
+            ra::Settings::default(),
+            authority.clone(),
+        )
+        .unwrap();
+        let header = |session: &FmSession| GenerationHeader {
+            number: session.generation.clone(),
+            for_fm_replica: false,
+        };
+        let mut successor = initial.fm.clone();
+        successor.source.instance += 1;
+        successor.generation.generation += 1;
+        assert!(executor
+            .process_generation_proposal(&successor.source, &header(&successor))
+            .is_err());
+        for (instance, generation) in [(0, 2), (1, 2), (2, 1), (2, 0)] {
+            let mut invalid = successor.clone();
+            invalid.source.instance = instance;
+            invalid.generation.generation = generation;
+            assert!(executor
+                .with_generation_state(|generations| {
+                    authority.authorize(&initial.fm, invalid, generations)
+                })
+                .is_err());
+        }
+        for source in [false, true] {
+            let mut invalid = successor.clone();
+            if source {
+                invalid.source.id = [9; 16];
+            } else {
+                invalid.generation.owner = [9; 16];
+            }
+            assert!(executor
+                .with_generation_state(|generations| {
+                    authority.authorize(&initial.fm, invalid, generations)
+                })
+                .is_err());
+        }
+        executor
+            .process_generation_update(
+                &initial.fm.source,
+                &GenerationUpdate::default(),
+                &header(&initial.fm),
+            )
+            .unwrap();
+        let old_upload = executor.take_lfum_inventory().unwrap().unwrap();
+        for _ in 0..2 {
+            executor
+                .with_generation_state(|generations| {
+                    authority.authorize(&initial.fm, successor.clone(), generations)
+                })
+                .unwrap();
+        }
+        assert_eq!(executor.fm_session(), initial.fm);
+        assert!(executor
+            .process_generation_proposal(&initial.fm.source, &header(&successor))
+            .is_err());
+        let mut wrong_round = successor.clone();
+        wrong_round.generation.generation += 1;
+        assert!(executor
+            .process_generation_proposal(&successor.source, &header(&wrong_round))
+            .is_err());
+        let control = |session: &FmSession| ra::Command::ServiceTypeReply {
+            body: Box::default(),
+            source: session.source.clone(),
+            generation: header(session),
+        };
+        for session in [
+            successor.clone(),
+            FmSession {
+                source: initial.fm.source.clone(),
+                generation: successor.generation.clone(),
+            },
+        ] {
+            assert!(matches!(
+                executor
+                    .submit(control(&session))
+                    .unwrap()
+                    .wait(Duration::from_secs(3))
+                    .await,
+                Err(ra::Failure::Admission(_))
+            ));
+        }
+        executor
+            .process_generation_proposal(&successor.source, &header(&successor))
+            .unwrap();
+        executor
+            .process_generation_update(
+                &successor.source,
+                &GenerationUpdate::default(),
+                &header(&successor),
+            )
+            .unwrap();
+        assert_eq!(executor.fm_session(), successor);
+        assert_eq!(executor.generation_state().send, initial.fm.generation);
+        assert_eq!(executor.pending_lfum_uploads(), 2);
+        assert!(!executor
+            .complete_lfum_upload(old_upload.upload, &initial.fm.source, &header(&initial.fm))
+            .unwrap());
+        assert_eq!(executor.pending_lfum_uploads(), 1);
+        assert!(matches!(
+            executor
+                .submit(control(&FmSession {
+                    source: initial.fm.source.clone(),
+                    generation: successor.generation.clone(),
+                }))
+                .unwrap()
+                .wait(Duration::from_secs(3))
+                .await,
+            Err(ra::Failure::Admission(_))
+        ));
+        assert!(executor
+            .process_generation_proposal(&initial.fm.source, &header(&wrong_round))
+            .is_err());
+        let new_upload = executor.take_lfum_inventory().unwrap().unwrap();
+        assert!(executor
+            .complete_lfum_upload(new_upload.upload, &successor.source, &header(&successor))
+            .unwrap());
+        assert_eq!(executor.pending_lfum_uploads(), 0);
+        assert_eq!(executor.generation_state().send, successor.generation);
+        assert_eq!(
+            executor
+                .submit(control(&successor))
+                .unwrap()
+                .wait(Duration::from_secs(3))
+                .await
+                .unwrap(),
+            ra::Disposition::Applied
+        );
+        executor.close(Duration::from_secs(3)).await.unwrap();
         assert!(store.close().await.unwrap().is_clean());
     }
 }

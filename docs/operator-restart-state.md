@@ -27,7 +27,10 @@ overwrite an already accepted transition.
 
 A Kuberic-owned Node adapter reads/watches that
 same object with read-only Kubernetes credentials and explicitly supplies its
-validated owner to fube's local admission hook. It does not elect an FM, write
+validated authority through a generic fube extension trait implemented by
+Kuberic. Fube RA keeps SF-native semantics; Kuberic owns the admission policy,
+not RA generation state. The observer and extension boundary are implemented;
+native recovery remains gated. The adapter does not elect an FM, write
 status or receive authority from a TCP connection. This follows CNPG's
 instance-side API observation, not its PostgreSQL promotion policy. The operator
 manages exact-parent read-only access and its fenced cleanup for every KubericSet.
@@ -185,34 +188,42 @@ not permission to replace it.
 |---|---|---|---|
 | `schemaVersion` | Pins validation and deterministic native-command recipes | First native effect | Immutable; incompatible versions block |
 | `owner.holderId` | Identifies this controller process, not merely its Pod | Node-side authorization and native ownership negotiation | New UUID per process; same-Pod restart is a new holder |
-| `owner.instance` | Monotonic native FM instance and explicit Kuberic owner term | Advertising or locally authorizing/admitting the new owner | CAS increment on takeover; never reset or reuse |
-| `owner.generation` | Native ordinary-FM generation candidate/admission floor | Locally authorizing or sending a proposal/update relying on that value | Reconcile negotiation without rollback; no per-Node ACK bitmap |
+| `owner.instance` | Monotonic Kuberic owner term, mapped to a control-source instance by the extension for this profile | Advertising or locally authorizing/admitting the new owner | CAS increment on takeover; never reset or reuse; not a native RA election counter |
+| `owner.generation` | Native ordinary-FM generation counter candidate/floor, independent of the owner term | Locally authorizing or sending a proposal/update relying on that value | Advance for this profile's native-control handover/authorized rounds, not cleanup-only ownership; no per-Node ACK bitmap |
 | `members` | Exact active replica IDs/instances, including completed repairs | Publication or work depending on completed C | Change only with validated final native configuration; preserve until superseded by completed C |
 | `accepted` | The one accepted successor T which may already have native effects | First dependent command/ACK | Keep unchanged on retry; clear only with its validated completion or a specifically supported superseding acceptance |
 | `repair` | Identifies the failed predecessor after it leaves C, plus its one allocated successor | Loss-report ACK, predecessor deletion or successor creation, as applicable | Retain until C contains the admitted successor; no lifetime retired-replica list |
 | `predecessorDeleted` | Exact normal-deletion receipt which may disappear when the native host is replaced | Successor creation | Monotonic false-to-true; bound to the retained predecessor; clear only with the whole finished repair |
 
-For this profile, `owner.instance` deliberately doubles as the Kuberic owner
-term; do not persist a second equal counter. The native generation remains
-independent. This mapping requires fube to support authorized instance
-takeover; it does not follow merely from similar integer types.
+For this profile, `owner.instance` is the Kuberic owner term and is mapped to
+the FM control-source instance by Kuberic's extension implementation; do not
+persist a second equal counter. Construct the native generation pair from
+`owner.generation` and the immutable logical FM ID in `allocation.fm.id`.
+This is the external-FM profile's mapping, not a native RA requirement that
+generation owner equal current sender or that FM failover always advance
+generation. Native generation ordering/negotiation remains unchanged.
+
+The first supported native-control handover deliberately advances generation
+for its fencing/LFUM barrier; generation-preserving reconnect remains gated.
+Normal SF FM can reload persisted state/generation under a new Primary.
+Cleanup-only owner claims do not advance or negotiate native generation.
 
 The [Node-side authorization design](operator-restart-design.md#node-side-authorization-from-kubernetes)
 adds no second durable grant schema. Persist the existing owner fields before
 their local authorization/native effects; keep C/T, repair and receipt ordering
 unchanged. The Node adapter validates the exact parent UID and original
-bindings through the API, derives the requested successor from committed
-owner authority, and obtains its predecessor from the live original Node's
-`FmSession`. Do not persist a per-Node predecessor list or infer it by
-subtracting from the latest owner term.
+bindings through the API, derives its candidate/round from committed owner
+authority, and obtains its predecessor from its live admitted session plus
+actual native generation state. Do not persist a per-Node predecessor list
+or infer it by subtracting from the latest owner term.
 
 Derive native-control eligibility from the same checked authority/receipts;
-cleanup-only owner claims do not create native grants.
+cleanup-only owner claims do not authorize a native control session.
 
 | Location | Recovery state |
 |---|---|
 | KubericSet in Kubernetes | Canonical lifetime, owner, C/T, repair and essential receipts already defined here |
-| Surviving original Node memory | Admitted native FM session/fence, bounded pending authorization and native runtime/request ownership |
+| Surviving original Node memory | Kuberic extension's admitted session, owner high-water and bounded pending attempt; separate SF-native generation state and runtime/request ownership |
 | Grant files, grant ConfigMaps, PV/PVC or Node-local durable store | Not required or introduced |
 
 Watches wake validation; cached events are not grants. Directly validate
@@ -227,10 +238,14 @@ of those original owners remains a different, unsupported failure cut.
 
 Local authorization is not proof of native admission or completion. Re-observe
 actual fences and inventory after operator restart instead of persisting an
-authorization/ACK bitmap. A pending grant cannot be silently replaced when
-the Kubernetes owner changes: require a qualified native supersession/replay
-contract or block that cut. The current shared fube primitive alone does not
-provide this integration or remove its pending-grant/LFUM restrictions.
+authorization/ACK bitmap. A pending attempt cannot be silently replaced when
+the Kubernetes owner changes: require qualified Kuberic extension
+supersession/replay and actual native evidence, or block that cut. Pending
+grants, same-logical-ID/newer-instance rules and prior-upload drain restrictions
+are not native RA generation invariants. The extension refactor keeps pending
+policy in Kuberic. Each native LFUM snapshot/request retains its original
+source/generation; a correlated stale reply retires only that owner, without
+advancing send or discarding a newer request.
 
 There is no persisted controller retry clock or catch-all error latch.
 Connection loss, an in-progress upload and an ordinary retry are re-observed
@@ -514,7 +529,7 @@ upload notifications and native retries do not each create a persisted step.
 |---|---|---|
 | Fresh allocation | Accepted lifetime, versioned initial owner and bootstrap intent; discovery UID/address pair may be absent | Converge permitted original resources only; lost write reply reuses the same UID/allocation |
 | Exact resource binding | Original Pod/ConfigMap bindings and the discovery Service UID/address, with its pair committed together | Once all required bindings exist, ensure original native configuration publication; partial publication is not proof of fresh native state |
-| Owner takeover | Fresh holder/instance; proposed generation only where native recovery is needed | Receipt-complete teardown takes cleanup-only; otherwise Node adapters validate this authority through Kubernetes, authorize locally, and negotiate/connect before new configuration |
+| Owner takeover | Fresh holder/instance; a fresh generation for this profile's native-control handover, unchanged for cleanup-only | Node extension implementations validate committed authority; native-control recovery requires the standard generation/LFUM fence before new configuration |
 | Native command attempt/retry | No new progress write; the accepted C/T already justifies it | Rate-limit locally; a completed send is not a native result |
 | Initial admission | C epoch/Primary/members and removal of bootstrap intent | Publish only after the actual final 3/2 completion and live validation |
 | Handoff acceptance | Frozen `switchover` receipt and `accepted.kind=switchover` | Withdraw routing, then send the one accepted native configuration |
@@ -548,7 +563,7 @@ still gate FM restart/reconnect.
 
 | ID | Required native fact or behavior | If unavailable |
 |---|---|---|
-| R1 | Owner-supplied local authorization and FM-instance/generation takeover, including pending-grant replay/supersession and handover while the old TCP session remains open, retaining original Node/RA/RAP/Hosting/application owners | No native-control restart recovery; cleanup-only exception below |
+| R1 | Generic authority/admission extension trait and control-session replacement retaining SF-native RA semantics and original owners; Kuberic supplies candidate/round policy, pending-attempt supersession/replay and stale-source rejection even while old TCP remains open | No native-control restart recovery; cleanup-only exception below |
 | R2 | Nonempty, exact-incarnation discovery plus configuration/lifecycle observations across the new control session | Do not pretend empty bootstrap or Kubernetes Ready reconstructs native state |
 | R3 | Query/replay actual create/build and final reconfiguration outcomes for retained C/T and allocated replica, distinguishing pending, success and native failure | Block that interruption cut; inventory presence is not completion, and terminal failure is not a generic retry |
 | R4 | Recover the frozen/native-approved replica descriptions needed for strict command retry and completion validation, including endpoint/LSN handling | Do not synthesize descriptions or weaken equality checks to omit more fields |
@@ -561,9 +576,11 @@ the native owner can repeat its correlated upload. An ACK that would discard
 the last needed fact must first be folded into C/T or a compact receipt.
 
 Kuberic supplies the Kubernetes authority observer and least-privilege API
-access; fube supplies a Kubernetes-independent local admission/runner hook and
-the native session contract. Direct API observation, a greater generation or
-an accepted socket alone cannot satisfy R1/R2.
+access and implements the authority/admission extension; fube supplies the
+Kubernetes-independent trait, generic session integration and native protocol.
+Neither exact-successor grants nor Kubernetes owner fields belong in native
+RA generation state. Direct API observation, a greater generation or an
+accepted socket alone cannot satisfy R1/R2.
 
 Existing exact-replay deques may remain in memory. Lower epochs cannot grant
 authority, but a lower epoch alone is not proof that a message was once

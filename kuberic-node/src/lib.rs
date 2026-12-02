@@ -95,11 +95,24 @@ struct Host {
     bootstrapped: bool,
     error: Option<String>,
     targets: Targets,
+    authority: Option<Arc<authority::Authority>>,
 }
 
 impl Host {
     fn new(config: Config) -> Result<Self> {
         config.validate()?;
+        let authority = config
+            .authority
+            .as_ref()
+            .map(|_| {
+                config
+                    .fm
+                    .identity
+                    .native()
+                    .map(authority::Authority::new)
+                    .map(Arc::new)
+            })
+            .transpose()?;
         let ingress = config.ingress()?;
         let mut routes = vec![Target::new(
             config.fm.identity.native()?,
@@ -155,6 +168,7 @@ impl Host {
             bootstrapped: false,
             error: None,
             targets,
+            authority,
         };
         owner.status("starting", None)?;
         Ok(owner)
@@ -371,7 +385,11 @@ impl Host {
                 .await
                 .map_err(err)?,
         ));
-        let node = Node::new(
+        let fm_authority: Arc<dyn ra::FmAuthority> = match &self.authority {
+            Some(authority) => authority.clone(),
+            None => Arc::new(self.config.fm.identity.native()?),
+        };
+        let node = Node::new_with_fm_authority(
             activation(&self.config)?,
             self.store.as_ref().expect("original memory store").clone(),
             ra::Admission {
@@ -391,6 +409,7 @@ impl Host {
                 max_service_types: 1,
                 ..ra::Settings::default()
             },
+            fm_authority,
         )
         .map_err(err)?;
         self.node = Some(node);
@@ -435,7 +454,7 @@ impl Host {
             tokio::select! {
                 biased;
                 reply = self.upload.receive() => {
-                    self.upload.complete(node, &self.config.fm.identity.native()?, reply, Instant::now())?;
+                    self.upload.complete(node, reply, Instant::now())?;
                 }
                 _ = std::future::ready(()) => {}
             }
@@ -738,6 +757,11 @@ pub async fn run(
     stop: impl Future<Output = Result<()>>,
     mut authority: Option<authority::Requests>,
 ) -> Result<Outcome> {
+    if authority.is_some() && config.authority.is_none() {
+        return Err(
+            "local authority requests require a bound KubericSet authority consumer".into(),
+        );
+    }
     let mut owner = Host::new(config)?;
     let identity = owner.config.node.identity.native()?;
     tokio::pin!(stop);
@@ -757,7 +781,11 @@ pub async fn run(
                 }
                 _ = tokio::time::sleep(Duration::from_millis(2)) => {
                     if let Some(authority) = &mut authority {
-                        authority.advance(owner.node.as_ref().expect("started original Node"), &identity);
+                        authority.advance(
+                            owner.node.as_ref().expect("started original Node"),
+                            &identity,
+                            owner.authority.as_ref().expect("validated authority consumer"),
+                        );
                     }
                     if let Err(error) = owner.step(false).await { owner.fail(error); }
                     if Instant::now() >= status_at {

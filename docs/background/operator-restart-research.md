@@ -176,12 +176,40 @@ A matching LFUM reply advances send generation; it does not finish RAP
 reconfiguration, grant a replica role, or prove that an old application writer
 stopped.
 
-SF also has replicated-service Primary ownership and Federation infrastructure.
-Copying a `GenerationHeader` check into Kuberic is not a replacement for that
-control-owner authority.
+FM authority comes from replicated-service Primary ownership: becoming Primary
+opens the FM and losing that role closes it. FMM-backed service resolution and
+Federation provide its current hosting NodeInstance/location. These are
+separate from RA's generation protocol. A normal FM Primary can reload the
+persisted generation; leadership change does not necessarily advance it.
+
+`GenerationNumber` orders a counter/owner-Node-ID pair, not a controller term
+or process incarnation. RA retains the maximum proposal, accepts an update
+matching that proposal, and advances send only on an LFUM reply matching
+current receive. `NodeUpAck` has its own generation initialization path.
+Entity messages recheck the receive-generation lower bound under the entity
+lock after queueing. FM and FMM have separate generation states. Ordinary FM
+updates also have a special FM-service-epoch path which can force-abort an
+obsolete local FM replica before allowing generation advancement.
+
+The native generation state has no exact-successor grant, fixed-logical-FM-ID
+with strictly newer sender-instance rule, or global prior-LFUM-drain condition.
+This does not make an arbitrary TCP sender authoritative: native ownership
+and Federation infrastructure are separate dependencies, not security supplied
+by the generation check.
+
+Kuberic must replace the missing authority integration through a generic fube
+extension trait, implemented in Kuberic. UID/owner validation, exact
+candidate/round restrictions, stale-source admission and pending attempts
+belong to that implementation. They must not become native RA generation
+fields or change proposal/update rules. Kuberic may conservatively require a
+fresh generation/LFUM barrier for its bounded recovery profile without
+claiming SF requires one on every FM ownership change.
 
 Sources: [receive lower-bound check][sf-generation-check],
-[proposal/update/send rules][sf-generation-rules], [FM Primary lifecycle][sf-factory].
+[proposal/update/send rules][sf-generation-rules], [queued recheck][sf-generation-recheck],
+[generation comparison][sf-generation-number], [FM-service epoch handling][sf-generation-fm-epoch],
+[FM Primary lifecycle][sf-factory], [FM location][sf-fm-location],
+[FMM-backed FM resolution][sf-fm-resolution] and [store loading][sf-load].
 
 ## CNPG compact intent and reconstructed progress
 
@@ -431,6 +459,11 @@ revisions recorded above.
 [sf-fmm]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/fm/FailoverManager.cpp#L51-L90
 [sf-generation-check]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/ra/GenerationStateManager.cpp#L23-L40
 [sf-generation-rules]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/ra/GenerationStateManager.cpp#L245-L355
+[sf-generation-recheck]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/ra/MessageContext.h#L99-L148
+[sf-generation-number]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/GenerationNumber.cpp#L12-L61
+[sf-generation-fm-epoch]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/ra/GenerationStateManager.cpp#L132-L232
+[sf-fm-location]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/FederationWrapper.cpp#L30-L142
+[sf-fm-resolution]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/ServiceResolver.cpp#L114-L150
 [cnpg-status]: https://github.com/cloudnative-pg/cloudnative-pg/blob/8f824a4aa60050ab0b85c48fdb4d32452ef4e3db/api/v1/cluster_types.go#L895-L1005
 [cnpg-timestamps]: https://github.com/cloudnative-pg/cloudnative-pg/blob/8f824a4aa60050ab0b85c48fdb4d32452ef4e3db/api/v1/cluster_types.go#L1059-L1072
 [cnpg-target]: https://github.com/cloudnative-pg/cloudnative-pg/blob/8f824a4aa60050ab0b85c48fdb4d32452ef4e3db/internal/controller/cluster_status.go#L752-L761
