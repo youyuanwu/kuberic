@@ -115,26 +115,28 @@ fn build_binaries() -> Result<Binaries> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .context("missing workspace root")?;
-    let node = override_binary("FUBE_NODE_EXE")?;
+    let node = override_binary("KUBERIC_NODE_EXE")?;
     let app = override_binary("FUBE_NODE_APP")?;
     let fm = override_binary("KUBERIC_FM_EXE")?;
     let mut targets = Vec::new();
-    if node.is_none() {
-        targets.push(("fube-node-runner", "fube-node"));
-    }
     if app.is_none() {
         targets.push(("hosting-local-app", "hosting-local-app"));
     }
     let mut artifacts = build(root, "fube/Cargo.toml", &targets)?;
-    if fm.is_none() {
-        artifacts.extend(build(root, "Cargo.toml", &[("kuberic-fm", "kuberic-fm")])?);
+    let mut owned = Vec::new();
+    if node.is_none() {
+        owned.push(("kuberic-node", "kuberic-node-host"));
     }
+    if fm.is_none() {
+        owned.push(("kuberic-fm", "kuberic-fm"));
+    }
+    artifacts.extend(build(root, "Cargo.toml", &owned)?);
     let mut resolve = |path: Option<PathBuf>, name: &str| {
         path.or_else(|| artifacts.remove(name))
             .with_context(|| format!("missing fixture binary {name}"))
     };
     Ok(Binaries {
-        node: resolve(node, "fube-node")?,
+        node: resolve(node, "kuberic-node-host")?,
         app: resolve(app, "hosting-local-app")?,
         fm: resolve(fm, "kuberic-fm")?,
     })
@@ -205,7 +207,7 @@ pub fn terminate(child: &OwnedApp) {
         .success());
 }
 
-pub fn crash_application(config: &fube_node_runner::Config) -> u64 {
+pub fn crash_application(config: &kuberic_node::Config) -> u64 {
     let status: Value =
         serde_json::from_slice(&fs::read(config.run_directory.join("status.json")).unwrap())
             .unwrap();

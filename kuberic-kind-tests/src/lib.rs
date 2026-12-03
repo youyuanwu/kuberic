@@ -9,6 +9,7 @@ pub mod host;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scenario {
     Bootstrap,
+    NodeAuthority,
     DeleteDuringBootstrap,
     StaggeredShutdown,
     PrimaryAppFailover,
@@ -21,6 +22,7 @@ impl Scenario {
     pub fn name(self) -> &'static str {
         match self {
             Self::Bootstrap => "bootstrap",
+            Self::NodeAuthority => "node-authority",
             Self::DeleteDuringBootstrap => "delete-during-bootstrap",
             Self::StaggeredShutdown => "staggered-shutdown",
             Self::PrimaryAppFailover => "primary-app-failover",

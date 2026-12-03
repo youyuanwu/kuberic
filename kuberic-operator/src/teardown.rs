@@ -235,6 +235,13 @@ pub(crate) fn evaluate(observation: &Observation, settings: &Settings) -> Result
                 .as_ref()
                 .is_some_and(|endpoints| owned(&endpoints.metadata, set))
             || observation.fm_foreign_endpoints;
+        let owned_resource = owned_resource
+            || observation.node_access.present().any(|kind| {
+                observation
+                    .node_access
+                    .metadata(kind)
+                    .is_some_and(|metadata| owned(metadata, set))
+            });
         let native_owner = observation.fm.as_ref().is_some_and(|report| {
             Some(&report.cohort.allocation.resource_uid) == set.metadata.uid.as_ref()
         });
@@ -320,6 +327,7 @@ pub(crate) fn evaluate(observation: &Observation, settings: &Settings) -> Result
         )
     });
     crate::discovery::validate(observation, cleanup)?;
+    crate::access::validate(observation, cleanup)?;
     if !cleanup {
         if let Some(plan) = crate::discovery::plan(observation)? {
             return Ok(plan);
@@ -507,6 +515,23 @@ pub(crate) fn evaluate(observation: &Observation, settings: &Settings) -> Result
                     .all(|node| matches!(node.outcome, CleanupState::Complete(_)))),
                 "original backend process cleanup evidence is unavailable or incomplete"
             );
+            for kind in [
+                crate::access::AccessKind::RoleBinding,
+                crate::access::AccessKind::Role,
+                crate::access::AccessKind::ServiceAccount,
+            ] {
+                if let Some(metadata) = observation.node_access.metadata(kind) {
+                    ensure!(
+                        teardown.stage != TeardownStage::Complete,
+                        "Node API access reappeared after teardown completion"
+                    );
+                    return Ok(if metadata.deletion_timestamp.is_none() {
+                        Plan::DeleteNodeAccess(kind)
+                    } else {
+                        Plan::Wait
+                    });
+                }
+            }
             for (index, map) in observation.config_maps.iter().enumerate() {
                 if let Some(map) = map {
                     ensure!(

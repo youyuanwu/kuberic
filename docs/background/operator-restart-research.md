@@ -176,12 +176,40 @@ A matching LFUM reply advances send generation; it does not finish RAP
 reconfiguration, grant a replica role, or prove that an old application writer
 stopped.
 
-SF also has replicated-service Primary ownership and Federation infrastructure.
-Copying a `GenerationHeader` check into Kuberic is not a replacement for that
-control-owner authority.
+FM authority comes from replicated-service Primary ownership: becoming Primary
+opens the FM and losing that role closes it. FMM-backed service resolution and
+Federation provide its current hosting NodeInstance/location. These are
+separate from RA's generation protocol. A normal FM Primary can reload the
+persisted generation; leadership change does not necessarily advance it.
+
+`GenerationNumber` orders a counter/owner-Node-ID pair, not a controller term
+or process incarnation. RA retains the maximum proposal, accepts an update
+matching that proposal, and advances send only on an LFUM reply matching
+current receive. `NodeUpAck` has its own generation initialization path.
+Entity messages recheck the receive-generation lower bound under the entity
+lock after queueing. FM and FMM have separate generation states. Ordinary FM
+updates also have a special FM-service-epoch path which can force-abort an
+obsolete local FM replica before allowing generation advancement.
+
+The native generation state has no exact-successor grant, fixed-logical-FM-ID
+with strictly newer sender-instance rule, or global prior-LFUM-drain condition.
+This does not make an arbitrary TCP sender authoritative: native ownership
+and Federation infrastructure are separate dependencies, not security supplied
+by the generation check.
+
+Kuberic must replace the missing authority integration through a generic fube
+extension trait, implemented in Kuberic. UID/owner validation, exact
+candidate/round restrictions, stale-source admission and pending attempts
+belong to that implementation. They must not become native RA generation
+fields or change proposal/update rules. Kuberic may conservatively require a
+fresh generation/LFUM barrier for its bounded recovery profile without
+claiming SF requires one on every FM ownership change.
 
 Sources: [receive lower-bound check][sf-generation-check],
-[proposal/update/send rules][sf-generation-rules], [FM Primary lifecycle][sf-factory].
+[proposal/update/send rules][sf-generation-rules], [queued recheck][sf-generation-recheck],
+[generation comparison][sf-generation-number], [FM-service epoch handling][sf-generation-fm-epoch],
+[FM Primary lifecycle][sf-factory], [FM location][sf-fm-location],
+[FMM-backed FM resolution][sf-fm-resolution] and [store loading][sf-load].
 
 ## CNPG compact intent and reconstructed progress
 
@@ -230,6 +258,38 @@ network-isolation fencing to other instance machinery.
 Sources: [primary acquisition][cnpg-primary], [primary Lease resource][cnpg-lease],
 [Lease behavior][cnpg-lease-runtime], [failover quorum][cnpg-quorum].
 
+### Instance-side observation supplies the control boundary
+
+The instance manager constructs its own Kubernetes client/controller manager.
+Its Cluster cache is restricted to the configured namespace and name, and a
+controller watches that Cluster. The generated Pod Role permits `get`, `list`
+and `watch` on the named Cluster; its primary Lease access is also name-scoped.
+For normal primary selection, the operator patches `status.targetPrimary`,
+the target instance observes it, acquires the primary Lease and checks its
+actual PostgreSQL role before promotion. It records `currentPrimary` afterward.
+The former primary observes a different target and requests its own shutdown.
+This path does not require authorizing a replacement operator's TCP connection
+or delivering a separate operator-successor grant file.
+
+Sources: [scoped instance client][cnpg-instance-client],
+[Cluster watch][cnpg-instance-watch], [instance RBAC][cnpg-instance-rbac],
+[target update][cnpg-target], [instance promotion][cnpg-primary],
+[former-primary handling][cnpg-old-primary].
+
+The selected Kuberic adaptation is a Kubernetes-aware Node-side authority
+consumer outside fube, with direct parent validation before its explicit local
+authorization effect. Keep KubericSet owner/C/T as the sole durable authority;
+do not add a grant file, grant ConfigMap or PV. This does not copy CNPG's
+PostgreSQL promotion, primary Lease or shutdown rules into RA. CNPG instances
+can also patch Cluster status; Kuberic deliberately retains the reconciler as
+the sole authority writer and gives its Node adapter read-only API access.
+CNPG also has its operator manage the instance ServiceAccount, Role and
+RoleBinding ([creation/reconciliation calls](https://github.com/cloudnative-pg/cloudnative-pg/blob/8f824a4aa60050ab0b85c48fdb4d32452ef4e3db/internal/controller/cluster_create.go#L77-L90)).
+Kuberic follows that per-parent provisioning pattern for every KubericSet,
+while deliberately omitting CNPG's status and Lease permissions.
+API observation cannot replace native session/generation fencing, actual
+completion, or the remaining external-FM recovery contracts.
+
 Borrow the reconciliation architecture, not PostgreSQL's role/election rules.
 For example, CNPG can reset an absent target from live Pod observations; that
 does not authorize Kuberic to abandon an already-issued SF configuration.
@@ -244,7 +304,7 @@ This describes the pre-recovery implementation, not the proposed durable
 schema. The existing KubericSet is an appropriate place for minimum authority,
 but its fields and write ordering are not yet a safe recovery contract:
 
-- [CRD status](../../kuberic-operator/src/crd.rs#L208-L233) contains allocation,
+- [CRD status](../../kuberic-api/src/crd.rs) contains allocation,
   bindings and observed phase/endpoint/configuration/switchover information.
   Active membership, fresh repair incarnations, pending commands and replay
   fences also live in [FM memory](../../kuberic-fm/src/state.rs).
@@ -284,7 +344,7 @@ intake, outbound clients and startup-inventory exchanges, together with typed
 runtime/Hosting IPC. Kuberic's wire fixtures use the typed NodeUp bootstrap call
 in place of the removed raw request API.
 
-The current pin `8cccf93fff74615b29b1d99a176870245257505d` adds typed native
+The earlier pin `8cccf93fff74615b29b1d99a176870245257505d` adds typed native
 roles/states and other scalar domains, shared logical-target/session facilities,
 and explicit manual local-cluster Node restart/rebuild and cold quorum-loss
 recovery controls. Kuberic uses the native role/state types without changing
@@ -294,6 +354,14 @@ The local cluster's explicit potential-data-loss acceptance is not enabled by
 Kuberic. Relative fube references resolve to this checkout. R1-R6 remain
 external-profile integration requirements, not claims that every supporting
 primitive is absent.
+
+The later main baseline `9e4100dc7dfb5cb02f4d27420158c56c1fabc680` adds
+[native-shaped FM records and transactional memory/SQLite stores](../../fube/crates/tools/fube-cluster/README.md#store-interface),
+plus [planned FM-only restart](../../fube/crates/tools/fube-cluster/README.md#planned-fm-only-restart)
+after original execution/protocol quiescence. It reopens the existing store and
+reconciles original Nodes at the persisted generation. This is a local-cluster
+profile, not general FM crash recovery or Kuberic's external-controller
+handover. Kuberic retains its Kubernetes authority store and restart gates.
 
 ## Alternatives not selected
 
@@ -399,6 +467,11 @@ revisions recorded above.
 [sf-fmm]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/fm/FailoverManager.cpp#L51-L90
 [sf-generation-check]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/ra/GenerationStateManager.cpp#L23-L40
 [sf-generation-rules]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/ra/GenerationStateManager.cpp#L245-L355
+[sf-generation-recheck]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/ra/MessageContext.h#L99-L148
+[sf-generation-number]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/GenerationNumber.cpp#L12-L61
+[sf-generation-fm-epoch]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/ra/GenerationStateManager.cpp#L132-L232
+[sf-fm-location]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/FederationWrapper.cpp#L30-L142
+[sf-fm-resolution]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/ServiceResolver.cpp#L114-L150
 [cnpg-status]: https://github.com/cloudnative-pg/cloudnative-pg/blob/8f824a4aa60050ab0b85c48fdb4d32452ef4e3db/api/v1/cluster_types.go#L895-L1005
 [cnpg-timestamps]: https://github.com/cloudnative-pg/cloudnative-pg/blob/8f824a4aa60050ab0b85c48fdb4d32452ef4e3db/api/v1/cluster_types.go#L1059-L1072
 [cnpg-target]: https://github.com/cloudnative-pg/cloudnative-pg/blob/8f824a4aa60050ab0b85c48fdb4d32452ef4e3db/internal/controller/cluster_status.go#L752-L761
@@ -409,6 +482,9 @@ revisions recorded above.
 [cnpg-query]: https://github.com/cloudnative-pg/cloudnative-pg/blob/8f824a4aa60050ab0b85c48fdb4d32452ef4e3db/internal/controller/cluster_controller.go#L454-L485
 [cnpg-watch]: https://github.com/cloudnative-pg/cloudnative-pg/blob/8f824a4aa60050ab0b85c48fdb4d32452ef4e3db/internal/controller/cluster_controller.go#L1317-L1349
 [cnpg-instance-watch]: https://github.com/cloudnative-pg/cloudnative-pg/blob/8f824a4aa60050ab0b85c48fdb4d32452ef4e3db/internal/cmd/manager/instance/run/cmd.go#L261-L280
+[cnpg-instance-client]: https://github.com/cloudnative-pg/cloudnative-pg/blob/8f824a4aa60050ab0b85c48fdb4d32452ef4e3db/internal/cmd/manager/instance/run/cmd.go#L178-L199
+[cnpg-instance-rbac]: https://github.com/cloudnative-pg/cloudnative-pg/blob/8f824a4aa60050ab0b85c48fdb4d32452ef4e3db/pkg/specs/roles.go#L78-L112
+[cnpg-old-primary]: https://github.com/cloudnative-pg/cloudnative-pg/blob/8f824a4aa60050ab0b85c48fdb4d32452ef4e3db/internal/management/controller/instance_controller.go#L614-L644
 [cnpg-wait]: https://github.com/cloudnative-pg/cloudnative-pg/blob/8f824a4aa60050ab0b85c48fdb4d32452ef4e3db/internal/controller/cluster_controller.go#L408-L427
 [cnpg-time]: https://github.com/cloudnative-pg/cloudnative-pg/blob/8f824a4aa60050ab0b85c48fdb4d32452ef4e3db/internal/controller/replicas.go#L433-L461
 [cnpg-patch]: https://github.com/cloudnative-pg/cloudnative-pg/blob/8f824a4aa60050ab0b85c48fdb4d32452ef4e3db/pkg/resources/status/patch.go#L34-L80

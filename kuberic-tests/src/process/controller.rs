@@ -22,7 +22,7 @@ pub struct Supervisor {
     executable: PathBuf,
     package: PathBuf,
     pub nodes: BTreeMap<String, OwnedApp>,
-    pub configs: BTreeMap<String, fube_node_runner::Config>,
+    pub configs: BTreeMap<String, kuberic_node::Config>,
     terminating: BTreeSet<String>,
     pub finished: BTreeSet<String>,
     evidence: Arc<support::ProcessEvidence>,
@@ -151,7 +151,7 @@ impl Supervisor {
                 continue;
             };
             assert_eq!(map.immutable, Some(true));
-            let mut config: fube_node_runner::Config = serde_json::from_str(json).unwrap();
+            let mut config: kuberic_node::Config = serde_json::from_str(json).unwrap();
             config.validate().unwrap();
             assert_eq!(config.run_directory.file_name().unwrap(), uid.as_str());
             assert_eq!(
@@ -171,6 +171,9 @@ impl Supervisor {
                 .to_path_buf();
             config.run_directory = self.root.path().join("run").join(relative);
             config.package = self.package.clone();
+            // Kubernetes stays in-process in this fixture; the child drives only
+            // native execution. Watch and real-Pod tests cover API observation.
+            config.authority = None;
             config.validate().unwrap();
             fs::create_dir_all(config.run_directory.parent().unwrap()).unwrap();
             let path = self.root.path().join(format!("{uid}.json"));
@@ -191,7 +194,7 @@ impl Supervisor {
 
 fn cleanup_receipt(
     child: &mut OwnedApp,
-    config: &fube_node_runner::Config,
+    config: &kuberic_node::Config,
     exit: std::process::ExitStatus,
 ) -> Result<CleanupReceipt> {
     let cleanup = child.cleanup()?;

@@ -18,6 +18,7 @@ pub struct Observation {
     pub set: KubericSet,
     pub pods: Vec<Option<Pod>>,
     pub config_maps: Vec<Option<ConfigMap>>,
+    pub node_access: Box<crate::access::AccessObservation>,
     pub service: Option<Service>,
     pub fm_service: Option<Box<Service>>,
     pub fm_endpoints: Option<Box<EndpointSlice>>,
@@ -43,6 +44,7 @@ pub enum Plan {
     CreateFmService,
     CreateFmEndpointSlice,
     CreatePod(usize),
+    CreateNodeAccess(crate::access::AccessKind),
     LabelPod(usize),
     Freeze(Vec<Binding>),
     StartFm(FrozenCohort),
@@ -68,6 +70,7 @@ pub enum Plan {
     JoinFm(FrozenCohort),
     DeletePod(usize),
     DeleteConfigMap(usize),
+    DeleteNodeAccess(crate::access::AccessKind),
     DeleteService,
     DeleteFmService,
     DeleteFmEndpointSlice,
@@ -75,14 +78,7 @@ pub enum Plan {
     Blocked(String),
 }
 
-pub(crate) fn component(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 63
-        && !matches!(value, "." | "..")
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_'))
-}
+pub(crate) use kuberic_api::component;
 
 fn allocation_template(set: &KubericSet, settings: &Settings) -> Result<Allocation> {
     let name = set.name_any();
@@ -273,6 +269,8 @@ pub(crate) fn owned(metadata: &ObjectMeta, set: &KubericSet) -> bool {
 
 pub(crate) fn pod_spec_matches(actual: &PodSpec, expected: &PodSpec) -> bool {
     actual.restart_policy == expected.restart_policy
+        && actual.automount_service_account_token == expected.automount_service_account_token
+        && actual.service_account_name == expected.service_account_name
         && actual.containers.len() == expected.containers.len()
         && actual
             .containers
@@ -292,18 +290,29 @@ pub(crate) fn pod_spec_matches(actual: &PodSpec, expected: &PodSpec) -> bool {
                     && expected.iter().all(|expected| {
                         actual.iter().any(|actual| {
                             actual.name == expected.name
-                                && match (&expected.config_map, &expected.empty_dir) {
-                                    (Some(expected), None) => {
+                                && match (
+                                    &expected.config_map,
+                                    &expected.empty_dir,
+                                    &expected.projected,
+                                ) {
+                                    (Some(expected), None, None) => {
                                         actual.empty_dir.is_none()
+                                            && actual.projected.is_none()
                                             && actual.config_map.as_ref().is_some_and(|actual| {
                                                 actual.name == expected.name
                                                     && actual.items == expected.items
                                                     && actual.optional != Some(true)
                                             })
                                     }
-                                    (None, Some(expected)) => {
+                                    (None, Some(expected), None) => {
                                         actual.config_map.is_none()
+                                            && actual.projected.is_none()
                                             && actual.empty_dir.as_ref() == Some(expected)
+                                    }
+                                    (None, None, Some(expected)) => {
+                                        actual.config_map.is_none()
+                                            && actual.empty_dir.is_none()
+                                            && actual.projected.as_ref() == Some(expected)
                                     }
                                     _ => false,
                                 }
@@ -412,6 +421,7 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
                 && observation.service.is_none()
                 && observation.fm_service.is_none()
                 && observation.fm_endpoints.is_none()
+                && observation.node_access.present().next().is_none()
                 && !observation.fm_foreign_endpoints
                 && observation.fm.is_none(),
             "existing resources or FM session have no accepted allocation; adoption is unsupported"
@@ -554,6 +564,9 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
         }
     }
     if let Some(plan) = crate::discovery::plan(observation)? {
+        return Ok(plan);
+    }
+    if let Some(plan) = crate::access::provision(observation)? {
         return Ok(plan);
     }
     if let Some(index) = observation.config_maps.iter().position(Option::is_none) {

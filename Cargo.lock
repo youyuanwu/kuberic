@@ -580,24 +580,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fube-node-runner"
-version = "0.1.0"
-dependencies = [
- "clap",
- "fube-hosting",
- "fube-local-host",
- "fube-node",
- "fube-ra",
- "fube-ra-store",
- "fubst",
- "furpc",
- "serde",
- "serde_json",
- "tokio",
- "uuid",
-]
-
-[[package]]
 name = "fube-ra"
 version = "0.1.0"
 dependencies = [
@@ -1199,13 +1181,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "kuberic-api"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "k8s-openapi",
+ "kube",
+ "kuberic-fm",
+ "schemars",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "kuberic-fm"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
  "fube-node",
- "fube-node-runner",
  "fube-ra",
  "fubst",
  "furpc",
@@ -1233,6 +1228,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "kuberic-node"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "fube-hosting",
+ "fube-local-host",
+ "fube-node",
+ "fube-ra",
+ "fube-ra-store",
+ "fubst",
+ "furpc",
+ "futures-util",
+ "k8s-openapi",
+ "kube",
+ "kube-runtime",
+ "kuberic-api",
+ "kuberic-fm",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "kuberic-operator"
 version = "0.1.0"
 dependencies = [
@@ -1240,12 +1262,14 @@ dependencies = [
  "async-trait",
  "clap",
  "fube-local-host",
- "fube-node-runner",
  "futures-util",
  "k8s-openapi",
  "kube",
  "kube-runtime",
+ "kuberic-api",
  "kuberic-fm",
+ "kuberic-node",
+ "libc",
  "rustls",
  "schemars",
  "serde",
@@ -1263,7 +1287,6 @@ dependencies = [
  "form_urlencoded",
  "fube-local-host",
  "fube-node",
- "fube-node-runner",
  "fube-ra",
  "fubst",
  "furpc",
@@ -1271,6 +1294,7 @@ dependencies = [
  "k8s-openapi",
  "kube",
  "kuberic-fm",
+ "kuberic-node",
  "kuberic-operator",
  "serde",
  "serde_json",

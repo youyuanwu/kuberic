@@ -16,6 +16,7 @@ pub enum ProjectionTarget {
     ConfigMap(usize),
     FmService,
     FmEndpointSlice,
+    NodeAccess(crate::access::AccessKind),
 }
 
 impl ProjectionTarget {
@@ -58,6 +59,10 @@ impl ProjectionTarget {
                     .context("missing FM EndpointSlice")?
                     .metadata
             }
+            Self::NodeAccess(kind) => observation
+                .node_access
+                .metadata(kind)
+                .context("missing Node access resource")?,
         })
     }
 }
@@ -83,6 +88,12 @@ fn targets(observation: &Observation) -> Vec<ProjectionTarget> {
     if observation.fm_endpoints.is_some() {
         targets.push(ProjectionTarget::FmEndpointSlice);
     }
+    targets.extend(
+        observation
+            .node_access
+            .present()
+            .map(ProjectionTarget::NodeAccess),
+    );
     targets
 }
 
@@ -228,7 +239,7 @@ fn original(target: ProjectionTarget, metadata: &ObjectMeta, set: &KubericSet) -
             .as_ref()
             .map(|teardown| &teardown.service_uid),
         ProjectionTarget::FmService => allocation.fm.service_uid.as_ref(),
-        ProjectionTarget::FmEndpointSlice => None,
+        ProjectionTarget::FmEndpointSlice | ProjectionTarget::NodeAccess(_) => None,
     };
     ensure!(
         expected.is_none_or(|uid| metadata.uid.as_ref() == Some(uid)),

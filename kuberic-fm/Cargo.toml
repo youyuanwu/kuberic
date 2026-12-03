@@ -12,7 +12,6 @@ publish = false
 anyhow.workspace = true
 clap.workspace = true
 fube-node.workspace = true
-fube-node-runner.workspace = true
 fube-ra.workspace = true
 furpc.workspace = true
 fubst.workspace = true

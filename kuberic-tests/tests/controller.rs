@@ -213,7 +213,7 @@ async fn discovery_binding_cas_precedes_projection_and_native_configuration() {
         Some(&uid)
     );
     for map in observed.config_maps.iter().flatten() {
-        let config: fube_node_runner::Config =
+        let config: kuberic_node::Config =
             serde_json::from_str(&map.data.as_ref().unwrap()["node.json"]).unwrap();
         assert_eq!(Some(config.fm.address.to_string()), bound.fm.address);
     }
@@ -1216,7 +1216,7 @@ async fn bootstrap_observes_pods_but_native_replies_alone_authorize_routing() {
             .await
             .unwrap();
         assert_eq!(map.immutable, Some(true));
-        let config: fube_node_runner::Config =
+        let config: kuberic_node::Config =
             serde_json::from_str(&map.data.unwrap()["node.json"]).unwrap();
         config.validate().unwrap();
         assert_eq!(

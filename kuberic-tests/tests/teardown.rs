@@ -3,7 +3,8 @@ use kuberic_tests::controller as support;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use k8s_openapi::api::core::v1::{ConfigMap, Pod, Service};
+use k8s_openapi::api::core::v1::{ConfigMap, Pod, Service, ServiceAccount};
+use k8s_openapi::api::rbac::v1::{Role, RoleBinding};
 use kube::{
     api::{DeleteParams, PostParams, Preconditions},
     Api, ResourceExt,
@@ -583,6 +584,26 @@ async fn drive_to(controller: &kuberic_operator::Reconciler, predicate: impl Fn(
 async fn assert_gone(fixture: &Fixture, cohort: &FrozenCohort) {
     let sets: Api<KubericSet> = Api::namespaced(fixture.client.clone(), NAMESPACE);
     assert!(sets.get_opt(NAME).await.unwrap().is_none());
+    let name = kuberic_operator::access::name(NAME);
+    assert!(
+        Api::<ServiceAccount>::namespaced(fixture.client.clone(), NAMESPACE)
+            .get_opt(&name)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(Api::<Role>::namespaced(fixture.client.clone(), NAMESPACE)
+        .get_opt(&name)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(
+        Api::<RoleBinding>::namespaced(fixture.client.clone(), NAMESPACE)
+            .get_opt(&name)
+            .await
+            .unwrap()
+            .is_none()
+    );
     for node in &cohort.allocation.nodes {
         assert!(Api::<Pod>::namespaced(fixture.client.clone(), NAMESPACE)
             .get_opt(&node.pod_name)
@@ -682,11 +703,10 @@ async fn teardown_requires_native_deletion_then_owned_joins_before_resource_rele
         .finalizers()
         .iter()
         .any(|value| value == FINALIZER));
-    assert!(fixture
-        .api
-        .deletes()
-        .iter()
-        .all(|(kind, ..)| !matches!(kind, Kind::ConfigMap | Kind::Service)));
+    assert!(fixture.api.deletes().iter().all(|(kind, ..)| !matches!(
+        kind,
+        Kind::ConfigMap | Kind::Service | Kind::ServiceAccount | Kind::Role | Kind::RoleBinding
+    )));
     for index in 0..3 {
         fixture
             .processes

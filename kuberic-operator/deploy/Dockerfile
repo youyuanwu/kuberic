@@ -4,8 +4,7 @@ RUN apt-get update \
     && ln -s /usr/bin/tini /sbin/tini \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /opt/fube
-COPY kuberic-operator kuberic-node fube-node-real /opt/kuberic/
-RUN ln -s /opt/kuberic/kuberic-node /opt/fube/fube-node \
-    && ln -s /opt/kuberic/fube-node-real /opt/fube/fube-node-real
+COPY kuberic-operator kuberic-node kuberic-node-host /opt/kuberic/
+RUN ln -s /opt/kuberic/kuberic-node /opt/fube/fube-node
 ENTRYPOINT ["/sbin/tini", "-g", "--", "/opt/kuberic/kuberic-operator"]
 CMD ["run"]

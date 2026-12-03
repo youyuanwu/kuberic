@@ -76,7 +76,7 @@ documentation at the same time.
   implied.
   Evidence: [archived sizing/controller path](../archive/docs/features/kuberic/in-process-testing.md#scenario-ownership),
   [archived SQLite lifecycle scope](../archive/docs/features/sqlite/design.md#lifecycle-and-reconfiguration),
-  [current CRD restriction](../kuberic-operator/src/crd.rs#L45-L47).
+  [current CRD restriction](../kuberic-api/src/crd.rs).
 
 - [ ] **GAP-06: Durable application integrations.** Archived Kuberic included
   durable KVStore2, SQLite WAL replication and a PostgreSQL-native custom

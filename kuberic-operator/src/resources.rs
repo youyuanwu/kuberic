@@ -20,7 +20,7 @@ pub const DEPLOYMENT: &str = "operator.kuberic.io/deployment";
 pub const SPEC: &str = "operator.kuberic.io/frozen-spec";
 pub const CONTROLLER: &str = "kuberic-controller";
 pub const FINALIZER: &str = "operator.kuberic.io/owned-teardown";
-pub const RUN_ROOT: &str = "/run/fube";
+pub use kuberic_node::RUN_ROOT;
 
 pub fn write_service_name(name: &str) -> String {
     format!("{name}-write")
@@ -90,7 +90,7 @@ pub fn pod(set: &KubericSet, allocation: &Allocation, node: usize) -> Result<Pod
         .get_or_insert_default()
         .insert(NODE_ID.into(), assigned.node_id.clone());
     let parent = PathBuf::from(RUN_ROOT).join(&allocation.deployment);
-    Ok(Pod {
+    let mut pod = Pod {
         metadata,
         spec: Some(PodSpec {
             automount_service_account_token: Some(false),
@@ -145,7 +145,12 @@ pub fn pod(set: &KubericSet, allocation: &Allocation, node: usize) -> Result<Pod
             ..PodSpec::default()
         }),
         ..Pod::default()
-    })
+    };
+    crate::access::configure_pod(
+        pod.spec.as_mut().context("missing Node Pod spec")?,
+        &set.name_any(),
+    )?;
+    Ok(pod)
 }
 
 pub fn service(set: &KubericSet, allocation: &Allocation) -> Result<Service> {
@@ -174,44 +179,6 @@ pub fn service(set: &KubericSet, allocation: &Allocation) -> Result<Service> {
     })
 }
 
-pub fn runner_config(cohort: &FrozenCohort, index: usize) -> Result<fube_node_runner::Config> {
-    let fm = cohort.fm_config()?;
-    let allocation = &cohort.allocation;
-    let node = fm.nodes.get(index).context("foreign node index")?;
-    let binding = &cohort.bindings[index];
-    let mut parameters = allocation.spec.parameters.clone();
-    parameters.insert("TargetReplicaSetSize".into(), "3".into());
-    parameters.insert("MinReplicaSetSize".into(), "2".into());
-    let config = fube_node_runner::Config {
-        schema_version: 1,
-        deployment: allocation.deployment.clone(),
-        name: allocation.nodes[index].pod_name.clone(),
-        node: node.clone(),
-        fm: fm.fm,
-        peers: fm
-            .nodes
-            .iter()
-            .enumerate()
-            .filter(|(peer, _)| *peer != index)
-            .map(|(_, peer)| peer.clone())
-            .collect(),
-        partition: allocation.partition.clone(),
-        target: 3,
-        minimum: 2,
-        package: PathBuf::from(&allocation.spec.package_path),
-        application: allocation.spec.service.application.clone(),
-        package_version_instance: allocation.spec.service.package_version_instance,
-        parameters: parameters
-            .into_iter()
-            .map(|(name, value)| (name, value.replace("{node_ip}", &binding.ip)))
-            .collect(),
-        run_directory: PathBuf::from(RUN_ROOT)
-            .join(&allocation.deployment)
-            .join(&binding.pod_uid),
-        startup_timeout_ms: 30_000,
-        shutdown_timeout_ms: 20_000,
-        remote_replica_progress_query_wait_ms: 30_000,
-    };
-    config.validate().map_err(anyhow::Error::msg)?;
-    Ok(config)
+pub fn runner_config(cohort: &FrozenCohort, index: usize) -> Result<kuberic_node::Config> {
+    kuberic_node::Config::for_cohort(cohort, index)
 }

@@ -31,6 +31,8 @@ enum Operation {
         hold_copy: bool,
         #[arg(long, conflicts_with_all = ["early_delete", "staggered_shutdown", "primary_app_failover", "secondary_app_repair", "hold_copy"])]
         switchover: bool,
+        #[arg(long, conflicts_with_all = ["early_delete", "staggered_shutdown", "primary_app_failover", "secondary_app_repair", "hold_copy", "switchover"])]
+        node_authority: bool,
     },
     CrashPrimaryApp {
         #[arg(long)]
@@ -45,6 +47,12 @@ enum Operation {
         node_index: usize,
     },
     InspectNode {
+        #[arg(long)]
+        cohort: String,
+        #[arg(long)]
+        node_index: usize,
+    },
+    ProbeNodeAuthority {
         #[arg(long)]
         cohort: String,
         #[arg(long)]
@@ -87,8 +95,11 @@ async fn main() -> Result<()> {
             secondary_app_repair,
             hold_copy,
             switchover,
+            node_authority,
         } => {
-            let scenario = if switchover {
+            let scenario = if node_authority {
+                Scenario::NodeAuthority
+            } else if switchover {
                 Scenario::Switchover
             } else if early_delete {
                 Scenario::DeleteDuringBootstrap
@@ -115,6 +126,12 @@ async fn main() -> Result<()> {
             println!(
                 "{}",
                 driver::inspect_node(&serde_json::from_str(&cohort)?, node_index)?
+            );
+        }
+        Operation::ProbeNodeAuthority { cohort, node_index } => {
+            println!(
+                "{}",
+                driver::probe_node_authority(&serde_json::from_str(&cohort)?, node_index).await?
             );
         }
         Operation::CopyBarrier {

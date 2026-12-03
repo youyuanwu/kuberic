@@ -8,16 +8,22 @@ repository.workspace = true
 description = "Reusable Kubernetes reconciliation, namespace operator, and owned node supervisor for Kuberic"
 publish = false
 
+[[bin]]
+name = "kuberic-node"
+path = "src/bin/kuberic-node.rs"
+doc = false
+
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
 clap.workspace = true
 fube-local-host.workspace = true
-fube-node-runner.workspace = true
+kuberic-node.workspace = true
 futures-util.workspace = true
 k8s-openapi.workspace = true
 kube.workspace = true
 kube-runtime.workspace = true
+kuberic-api.workspace = true
 kuberic-fm.workspace = true
 rustls.workspace = true
 schemars.workspace = true
@@ -25,3 +31,6 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+libc.workspace = true

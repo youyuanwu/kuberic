@@ -1,13 +1,14 @@
 use std::{collections::BTreeSet, fs, io::Read, net::SocketAddrV4, path::Path};
 
 use anyhow::{ensure, Context, Result};
-use fube_node_runner::{Fm, Identity, Placement};
 use fube_ra::protocol::{
     ApplicationId, GenerationHeader, GenerationNumber, PackageId, PartitionId, Service,
     ServiceType, VersionInstance,
 };
 use fubst::serde::Guid;
+mod types;
 use serde::{Deserialize, Serialize};
+pub use types::{Fm, Identity, Placement};
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
