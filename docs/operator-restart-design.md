@@ -868,8 +868,8 @@ The [move-forward proposal](move-forward-proposal.md) sequences Kuberic-owned
 FM policy and durable reconciliation, treating these upstream contracts as
 explicit recovery gates rather than adopting fube's local FM manager.
 
-The pinned fube baseline is
-`d7f9e4cbf4bebc59565e8ac80db62cb9a557f961`. It replaces the earlier RA-local
+The pinned fube `main` baseline is
+`42cd315227b50c21495d48f3ef7485031c293ad0`. It replaces the earlier RA-local
 successor primitive with the extension boundary in section 5.1. Native
 generation/LFUM machinery remains separate from Kuberic's admission policy.
 Its [documented scope](../fube/docs/cluster/ExternalFmContainerNode.md#ordinary-fm-lfum-status)
