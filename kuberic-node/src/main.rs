@@ -34,6 +34,8 @@ async fn run(config: Config) -> Result<kuberic_node::Outcome> {
                 ));
             }
         }
+        // Keep the explicitly configured ring backend, which lacks post-quantum support.
+        #[allow(deprecated)]
         rustls::crypto::ring::default_provider()
             .install_default()
             .map_err(|_| "Node API TLS provider was already installed".to_owned())?;

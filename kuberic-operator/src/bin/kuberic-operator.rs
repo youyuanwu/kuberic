@@ -55,6 +55,8 @@ async fn main() -> Result<()> {
             teardown_timeout_ms,
             requeue_ms,
         } => {
+            // Keep the explicitly configured ring backend, which lacks post-quantum support.
+            #[allow(deprecated)]
             rustls::crypto::ring::default_provider()
                 .install_default()
                 .map_err(|_| anyhow::anyhow!("operator TLS provider was already installed"))?;
