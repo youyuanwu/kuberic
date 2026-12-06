@@ -22,70 +22,72 @@ pub fn ring_provider() -> CryptoProvider {
     CryptoProvider {
         cipher_suites: rustls::crypto::ring::DEFAULT_CIPHER_SUITES.to_vec(),
         kx_groups: rustls::crypto::ring::DEFAULT_KX_GROUPS.to_vec(),
-        signature_verification_algorithms: WebPkiSupportedAlgorithms {
-            all: &[
-                verification::ECDSA_P256_SHA256,
-                verification::ECDSA_P256_SHA384,
-                verification::ECDSA_P384_SHA256,
-                verification::ECDSA_P384_SHA384,
-                verification::ED25519,
-                verification::RSA_PSS_2048_8192_SHA256_LEGACY_KEY,
-                verification::RSA_PSS_2048_8192_SHA384_LEGACY_KEY,
-                verification::RSA_PSS_2048_8192_SHA512_LEGACY_KEY,
-                verification::RSA_PKCS1_2048_8192_SHA256,
-                verification::RSA_PKCS1_2048_8192_SHA384,
-                verification::RSA_PKCS1_2048_8192_SHA512,
-                verification::RSA_PKCS1_2048_8192_SHA256_ABSENT_PARAMS,
-                verification::RSA_PKCS1_2048_8192_SHA384_ABSENT_PARAMS,
-                verification::RSA_PKCS1_2048_8192_SHA512_ABSENT_PARAMS,
-            ],
-            mapping: &[
-                // TLS 1.3 uses the first algorithm; TLS 1.2 also permits the other curve.
-                (
-                    SignatureScheme::ECDSA_NISTP384_SHA384,
-                    &[
-                        verification::ECDSA_P384_SHA384,
-                        verification::ECDSA_P256_SHA384,
-                    ],
-                ),
-                (
-                    SignatureScheme::ECDSA_NISTP256_SHA256,
-                    &[
-                        verification::ECDSA_P256_SHA256,
-                        verification::ECDSA_P384_SHA256,
-                    ],
-                ),
-                (SignatureScheme::ED25519, &[verification::ED25519]),
-                (
-                    SignatureScheme::RSA_PSS_SHA512,
-                    &[verification::RSA_PSS_2048_8192_SHA512_LEGACY_KEY],
-                ),
-                (
-                    SignatureScheme::RSA_PSS_SHA384,
-                    &[verification::RSA_PSS_2048_8192_SHA384_LEGACY_KEY],
-                ),
-                (
-                    SignatureScheme::RSA_PSS_SHA256,
-                    &[verification::RSA_PSS_2048_8192_SHA256_LEGACY_KEY],
-                ),
-                (
-                    SignatureScheme::RSA_PKCS1_SHA512,
-                    &[verification::RSA_PKCS1_2048_8192_SHA512],
-                ),
-                (
-                    SignatureScheme::RSA_PKCS1_SHA384,
-                    &[verification::RSA_PKCS1_2048_8192_SHA384],
-                ),
-                (
-                    SignatureScheme::RSA_PKCS1_SHA256,
-                    &[verification::RSA_PKCS1_2048_8192_SHA256],
-                ),
-            ],
-        },
+        signature_verification_algorithms: SIGNATURE_ALGORITHMS,
         secure_random: &Ring,
         key_provider: &Ring,
     }
 }
+
+static SIGNATURE_ALGORITHMS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
+    all: &[
+        verification::ECDSA_P256_SHA256,
+        verification::ECDSA_P256_SHA384,
+        verification::ECDSA_P384_SHA256,
+        verification::ECDSA_P384_SHA384,
+        verification::ED25519,
+        verification::RSA_PSS_2048_8192_SHA256_LEGACY_KEY,
+        verification::RSA_PSS_2048_8192_SHA384_LEGACY_KEY,
+        verification::RSA_PSS_2048_8192_SHA512_LEGACY_KEY,
+        verification::RSA_PKCS1_2048_8192_SHA256,
+        verification::RSA_PKCS1_2048_8192_SHA384,
+        verification::RSA_PKCS1_2048_8192_SHA512,
+        verification::RSA_PKCS1_2048_8192_SHA256_ABSENT_PARAMS,
+        verification::RSA_PKCS1_2048_8192_SHA384_ABSENT_PARAMS,
+        verification::RSA_PKCS1_2048_8192_SHA512_ABSENT_PARAMS,
+    ],
+    mapping: &[
+        // TLS 1.3 uses the first algorithm; TLS 1.2 also permits the other curve.
+        (
+            SignatureScheme::ECDSA_NISTP384_SHA384,
+            &[
+                verification::ECDSA_P384_SHA384,
+                verification::ECDSA_P256_SHA384,
+            ],
+        ),
+        (
+            SignatureScheme::ECDSA_NISTP256_SHA256,
+            &[
+                verification::ECDSA_P256_SHA256,
+                verification::ECDSA_P384_SHA256,
+            ],
+        ),
+        (SignatureScheme::ED25519, &[verification::ED25519]),
+        (
+            SignatureScheme::RSA_PSS_SHA512,
+            &[verification::RSA_PSS_2048_8192_SHA512_LEGACY_KEY],
+        ),
+        (
+            SignatureScheme::RSA_PSS_SHA384,
+            &[verification::RSA_PSS_2048_8192_SHA384_LEGACY_KEY],
+        ),
+        (
+            SignatureScheme::RSA_PSS_SHA256,
+            &[verification::RSA_PSS_2048_8192_SHA256_LEGACY_KEY],
+        ),
+        (
+            SignatureScheme::RSA_PKCS1_SHA512,
+            &[verification::RSA_PKCS1_2048_8192_SHA512],
+        ),
+        (
+            SignatureScheme::RSA_PKCS1_SHA384,
+            &[verification::RSA_PKCS1_2048_8192_SHA384],
+        ),
+        (
+            SignatureScheme::RSA_PKCS1_SHA256,
+            &[verification::RSA_PKCS1_2048_8192_SHA256],
+        ),
+    ],
+};
 
 #[derive(Debug)]
 struct Ring;
