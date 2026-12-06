@@ -15,7 +15,7 @@ use crate::{
 };
 
 pub async fn run(scenario: Scenario) -> Result<()> {
-    rustls::crypto::ring::default_provider()
+    kuberic_api::tls::ring_provider()
         .install_default()
         .map_err(|_| anyhow::anyhow!("driver TLS provider was already installed"))?;
     let namespace = std::env::var("POD_NAMESPACE").context("POD_NAMESPACE is required")?;

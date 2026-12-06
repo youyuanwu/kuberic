@@ -55,7 +55,7 @@ async fn main() -> Result<()> {
             teardown_timeout_ms,
             requeue_ms,
         } => {
-            rustls::crypto::ring::default_provider()
+            kuberic_api::tls::ring_provider()
                 .install_default()
                 .map_err(|_| anyhow::anyhow!("operator TLS provider was already installed"))?;
             let mut term =

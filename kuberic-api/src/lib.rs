@@ -2,6 +2,7 @@
 
 mod authority;
 mod crd;
+pub mod tls;
 
 pub use authority::validate_authority;
 pub use crd::*;

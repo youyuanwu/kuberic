@@ -55,7 +55,7 @@ pub async fn probe_node_authority(
     node_index: usize,
 ) -> Result<serde_json::Value> {
     let status = inspect_node(cohort, node_index)?;
-    rustls::crypto::ring::default_provider()
+    kuberic_api::tls::ring_provider()
         .install_default()
         .map_err(|_| anyhow::anyhow!("Node probe TLS provider was already installed"))?;
     let client = Client::try_from(kube::Config::incluster()?)?;
@@ -225,7 +225,7 @@ pub async fn run(scenario: Scenario) -> Result<()> {
 }
 
 async fn run_staggered() -> Result<()> {
-    rustls::crypto::ring::default_provider()
+    kuberic_api::tls::ring_provider()
         .install_default()
         .map_err(|_| anyhow::anyhow!("driver TLS provider was already installed"))?;
     let namespace = std::env::var("POD_NAMESPACE").context("POD_NAMESPACE is required")?;
