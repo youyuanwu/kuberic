@@ -11,6 +11,7 @@ anyhow.workspace = true
 clap.workspace = true
 k8s-openapi.workspace = true
 kube.workspace = true
+kuberic-api.workspace = true
 kuberic-fm.workspace = true
 kuberic-operator.workspace = true
 rustls.workspace = true
