@@ -21,6 +21,8 @@ enum Operation {
     Run {
         #[arg(long, requires = "disposable_pairs")]
         healthy_fm_restart: bool,
+        #[arg(long, requires = "healthy_fm_restart", value_parser = ["primary", "secondary"])]
+        after_repair: Option<String>,
         #[arg(long, conflicts_with_all = ["early_delete", "staggered_shutdown", "primary_app_failover", "secondary_app_repair", "hold_copy", "switchover", "node_authority"])]
         disposable_pairs: bool,
         #[arg(long, conflicts_with_all = ["staggered_shutdown", "primary_app_failover", "secondary_app_repair"])]
@@ -96,6 +98,7 @@ async fn main() -> Result<()> {
         ),
         Operation::Run {
             healthy_fm_restart,
+            after_repair,
             disposable_pairs,
             early_delete,
             staggered_shutdown,
@@ -105,7 +108,11 @@ async fn main() -> Result<()> {
             switchover,
             node_authority,
         } => {
-            let scenario = if healthy_fm_restart {
+            let scenario = if after_repair.as_deref() == Some("secondary") {
+                Scenario::SecondaryRepairedFmRestart
+            } else if after_repair.is_some() {
+                Scenario::RepairedFmRestart
+            } else if healthy_fm_restart {
                 Scenario::HealthyFmRestart
             } else if disposable_pairs {
                 Scenario::DisposablePairs

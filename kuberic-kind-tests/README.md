@@ -71,19 +71,22 @@ has no workload mutation privileges.
 ## Healthy FM restart
 
 ```sh
-cargo test --locked -p kuberic-kind-tests --test kind healthy_fm_restart -- --ignored --nocapture
+cargo test --locked -p kuberic-kind-tests --test kind fm_restart -- --ignored --nocapture --test-threads=1
 ```
 
-Only this journey enables the additional experimental healthy restart flag.
+Only these journeys enable the additional experimental healthy restart flag.
 After an acknowledged write the host verifies the sole operator's executable
 and kills its process. The Deployment container restarts in the same Pod.
 The driver requires a new holder, FM instance and control generation, with
-the original membership, Primary, replica epoch and endpoint unchanged.
+the pre-restart membership, Primary, replica epoch and endpoint unchanged.
 The host checks all three Node sessions, application PIDs and runtime roots,
 including completion of the new generation uploads. The driver reads and
-writes through the Service, then runs both disposable-pair fault cycles
-under the new FM and verifies final cleanup. The host requires exactly one
-operator restart. This does not exercise restart after either repair.
+writes through the Service and verifies final cleanup. The host requires
+exactly one operator restart. `healthy_fm_restart` restarts before both
+fault cycles. The two repaired cases first crash a Primary or Secondary
+application and wait for a replacement at a new IP. They restart the
+operator, then crash the current Primary's RA host and require a second
+repair. In the Secondary case the rebuilt member must become Primary.
 
 ## What is exercised
 

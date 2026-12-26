@@ -1,7 +1,7 @@
 # Restart-safe operator and FM ownership
 
 **Status: general restart recovery remains proposed.** The [schema 2 healthy
-restart cut](replica-manager/reconfiguration.md#healthy-initial-membership)
+restart cut](replica-manager/reconfiguration.md#healthy-admitted-membership)
 is a separately gated exception. Fresh lifetimes now persist
 versioned C/T/repair authority and use reconciler-controlled native acceptance.
 Stable FM discovery and explicit advertised/bound listener separation are

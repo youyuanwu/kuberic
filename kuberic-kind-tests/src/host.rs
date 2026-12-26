@@ -406,15 +406,14 @@ impl Cluster {
     }
 
     fn wait_for_scenario(&self, namespace: &str, scenario: Scenario) -> Result<()> {
-        let application_fault = matches!(
-            scenario,
-            Scenario::PrimaryAppFailover
-                | Scenario::DisposablePairs
-                | Scenario::HealthyFmRestart
-                | Scenario::SecondaryAppRepair
-                | Scenario::CopyHeldSecondaryRepair
-                | Scenario::Switchover
-        );
+        let application_fault = scenario.disposable_pairs()
+            || matches!(
+                scenario,
+                Scenario::PrimaryAppFailover
+                    | Scenario::SecondaryAppRepair
+                    | Scenario::CopyHeldSecondaryRepair
+                    | Scenario::Switchover
+            );
         let deadline = Instant::now() + Duration::from_secs(600);
         let mut original_operator = None;
         let mut faults = BTreeMap::<u64, Value>::new();
@@ -432,12 +431,7 @@ impl Cluster {
                 "in-cluster driver failed: {}",
                 job["status"]
             );
-            if application_fault
-                || matches!(
-                    scenario,
-                    Scenario::NodeAuthority | Scenario::HealthyFmRestart
-                )
-            {
+            if application_fault || scenario == Scenario::NodeAuthority {
                 let pods: Value = serde_json::from_str(&self.kubectl(&[
                     "-n",
                     namespace,
@@ -465,13 +459,22 @@ impl Cluster {
                     let logs = self.kubectl(&["-n", namespace, "logs", "job/driver"])?;
                     for line in logs.lines().filter(|line| line.starts_with('{')) {
                         let event: Value = serde_json::from_str(line)?;
-                        if scenario == Scenario::HealthyFmRestart
+                        if scenario.restarts_fm()
                             && event["event"] == "restart_ready"
                             && restart.is_none()
                         {
                             let cohort = serde_json::from_value(event["cohort"].clone())?;
                             restart = Some(self.pair_processes(namespace, &cohort, 1)?);
-                            original_operator = Some(self.operator_uid(namespace, 0)?);
+                            let operator = self.operator_uid(namespace, 0)?;
+                            ensure!(
+                                original_operator
+                                    .as_ref()
+                                    .is_none_or(|uid| uid == &operator)
+                                    && restored.len()
+                                        == usize::from(scenario.restart_after_repair()),
+                                "unexpected operator or repair count at restart"
+                            );
+                            original_operator = Some(operator);
                             let cmd =
                                 ["-n", namespace, "exec", "deployment/kuberic-operator", "--"];
                             let children = self.kubectl(
@@ -486,7 +489,7 @@ impl Cluster {
                                 "not the owned operator"
                             );
                             self.kubectl(&[&cmd[..], &["/bin/kill", "-KILL", &pid]].concat())?;
-                        } else if scenario == Scenario::HealthyFmRestart
+                        } else if scenario.restarts_fm()
                             && event["event"] == "restart_complete"
                             && !recovered
                         {
@@ -511,7 +514,7 @@ impl Cluster {
                                     "unexpected fault cycle"
                                 );
                                 let (operator, report) =
-                                    self.crash_application(namespace, &event, scenario)?;
+                                    self.crash_application(namespace, &event, scenario, recovered)?;
                                 ensure!(
                                     original_operator
                                         .as_ref()
@@ -592,19 +595,17 @@ impl Cluster {
             })
             .context("successful driver omitted final lifecycle verification")?;
         ensure!(
-            !matches!(
-                scenario,
-                Scenario::NodeAuthority | Scenario::DisposablePairs
-            ) || node_access_verified
-                && events
-                    .iter()
-                    .any(|event| event["event"] == "node_authority_access"
-                        && event["set_uid"] == completed["set_uid"]
-                        && event["read_only"] == true),
+            !(scenario == Scenario::NodeAuthority || scenario.disposable_pairs())
+                || node_access_verified
+                    && events
+                        .iter()
+                        .any(|event| event["event"] == "node_authority_access"
+                            && event["set_uid"] == completed["set_uid"]
+                            && event["read_only"] == true),
             "Node authority journey omitted actual credential-scope verification"
         );
         ensure!(
-            scenario != Scenario::HealthyFmRestart || (recovered && node_access_verified),
+            !scenario.restarts_fm() || recovered,
             "missing FM restart evidence"
         );
         if application_fault {
@@ -620,12 +621,7 @@ impl Cluster {
             );
             ensure!(
                 events.iter().any(|event| event["event"]
-                    == if !matches!(
-                        scenario,
-                        Scenario::PrimaryAppFailover
-                            | Scenario::DisposablePairs
-                            | Scenario::HealthyFmRestart
-                    ) {
+                    == if scenario != Scenario::PrimaryAppFailover && !scenario.disposable_pairs() {
                         "secondary_app_repair"
                     } else {
                         "primary_app_failover"
@@ -634,10 +630,7 @@ impl Cluster {
                     && event["cohort"] == completed["cohort"]
                     && event["data_preserved"] == true
                     && event["writes_continued"] == true
-                    && if matches!(
-                        scenario,
-                        Scenario::DisposablePairs | Scenario::HealthyFmRestart
-                    ) {
+                    && if scenario.disposable_pairs() {
                         event["pair_replaced"] == true
                     } else {
                         event["original_nodes_unchanged"] == true
@@ -835,18 +828,15 @@ impl Cluster {
         namespace: &str,
         event: &Value,
         scenario: Scenario,
+        recovered: bool,
     ) -> Result<(String, Value)> {
         let secondary = if scenario == Scenario::Switchover {
             !event["primary_loss"]
                 .as_bool()
                 .context("post-handoff lost role")?
         } else {
-            !matches!(
-                scenario,
-                Scenario::PrimaryAppFailover
-                    | Scenario::DisposablePairs
-                    | Scenario::HealthyFmRestart
-            )
+            (scenario != Scenario::PrimaryAppFailover && !scenario.disposable_pairs())
+                || (scenario == Scenario::SecondaryRepairedFmRestart && event["cycle"] == 0)
         };
         let cohort: kuberic_operator::FrozenCohort =
             serde_json::from_value(event["cohort"].clone())?;
@@ -892,8 +882,7 @@ impl Cluster {
             self.copy_barrier(namespace, &cohort, index, true, false)?;
         }
         let name = &cohort.allocation.nodes[index].pod_name;
-        let operator =
-            self.operator_uid(namespace, u64::from(scenario == Scenario::HealthyFmRestart))?;
+        let operator = self.operator_uid(namespace, u64::from(recovered))?;
         let encoded = serde_json::to_string(&cohort)?;
         let slot = index.to_string();
         let mut args = vec![
@@ -915,10 +904,7 @@ impl Cluster {
             "--node-index",
             &slot,
         ];
-        let host_fault = matches!(
-            scenario,
-            Scenario::DisposablePairs | Scenario::HealthyFmRestart
-        ) && event["cycle"] == 1;
+        let host_fault = scenario.disposable_pairs() && event["cycle"] == 1;
         if host_fault {
             args.push("--host");
         }
@@ -1216,6 +1202,17 @@ fn scenario_resources(
         Scenario::PrimaryAppFailover => vec!["run", "--primary-app-failover"],
         Scenario::DisposablePairs => vec!["run", "--disposable-pairs"],
         Scenario::HealthyFmRestart => vec!["run", "--disposable-pairs", "--healthy-fm-restart"],
+        Scenario::RepairedFmRestart | Scenario::SecondaryRepairedFmRestart => vec![
+            "run",
+            "--disposable-pairs",
+            "--healthy-fm-restart",
+            "--after-repair",
+            if scenario == Scenario::RepairedFmRestart {
+                "primary"
+            } else {
+                "secondary"
+            },
+        ],
         Scenario::SecondaryAppRepair => vec!["run", "--secondary-app-repair"],
         Scenario::CopyHeldSecondaryRepair => vec!["run", "--secondary-app-repair", "--hold-copy"],
         Scenario::Switchover => vec!["run", "--switchover"],
@@ -1276,10 +1273,7 @@ fn scenario_resources(
     ]});
     if !scripted {
         let mut installation = kuberic_operator::deploy::installation(namespace, image)?;
-        if matches!(
-            scenario,
-            Scenario::DisposablePairs | Scenario::HealthyFmRestart
-        ) {
+        if scenario.disposable_pairs() {
             let deployment = installation["items"]
                 .as_array_mut()
                 .context("installation")?
@@ -1287,7 +1281,7 @@ fn scenario_resources(
                 .find(|item| item["kind"] == "Deployment")
                 .context("missing operator")?;
             deployment["spec"]["template"]["spec"]["containers"][0]["args"] =
-                if scenario == Scenario::HealthyFmRestart {
+                if scenario.restarts_fm() {
                     json!([
                         "run",
                         "--experimental-disposable-pairs",

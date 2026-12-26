@@ -107,7 +107,7 @@ impl Reconciler {
         self.observe_set(set).await
     }
 
-    /// Only a new, unpinned backend may claim an initial healthy pair cohort.
+    /// Only a new, unpinned backend may claim a healthy pair cohort.
     /// No listener or local process evidence is admitted until this CAS wins.
     pub async fn claim_healthy(
         &self,

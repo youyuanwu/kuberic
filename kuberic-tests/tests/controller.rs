@@ -76,6 +76,76 @@ async fn healthy_restart_claim_preserves_membership_and_loser_cannot_borrow_the_
 }
 
 #[tokio::test]
+async fn repaired_restart_claim_rejects_skipped_replica_allocation_before_owner_cas() {
+    let fixture = Fixture::new().await;
+    let sets = Api::<KubericSet>::namespaced(fixture.client.clone(), NAMESPACE);
+    let mut set = fixture.set().await;
+    set.spec.disposable_pairs = true;
+    sets.replace(NAME, &PostParams::default(), &set)
+        .await
+        .unwrap();
+    fixture.serving().await;
+    let mut set = fixture.set().await;
+    let next = Reconciler::new(
+        fixture.client.clone(),
+        support::settings(),
+        Arc::new(support::ScriptedFm::new()),
+        Arc::new(support::ProcessEvidence::new()),
+    )
+    .unwrap();
+    let status = set.status.as_mut().unwrap();
+    let cohort = status.cohort().unwrap();
+    let slot = &cohort.allocation.nodes[0].node_id;
+    let owner = status.native_authority.as_ref().unwrap().owner.clone();
+    status.configuration_epoch = Some(status.configuration_epoch.unwrap() + 2);
+    let binding = &mut status.bindings.as_mut().unwrap()[0];
+    binding.pod_uid = "replacement-pod".into();
+    binding.config_map_uid = "replacement-map".into();
+    binding.pair.as_mut().unwrap().node_instance = 2;
+    let expected = kuberic_fm::next_replica_identity(
+        cohort
+            .allocation
+            .nodes
+            .iter()
+            .map(|node| (node.replica_id, 1)),
+    )
+    .unwrap();
+    for id in [expected.replica_id + 1, expected.replica_id] {
+        let status = set.status.as_mut().unwrap();
+        let replica = kuberic_operator::NativeReplicaIdentity {
+            replica_id: id,
+            replica_instance: id,
+        };
+        status.bindings.as_mut().unwrap()[0]
+            .pair
+            .as_mut()
+            .unwrap()
+            .replica = replica.clone();
+        status
+            .native_authority
+            .as_mut()
+            .unwrap()
+            .members
+            .insert(slot.clone(), replica);
+        set = sets
+            .replace_status(NAME, &PostParams::default(), &set)
+            .await
+            .unwrap();
+        let claim = next.claim_healthy(&set, &owner).await;
+        if id == expected.replica_id {
+            claim.unwrap();
+            let accepted = fixture.set().await.status.unwrap();
+            assert_eq!(accepted.cohort(), set.status.as_ref().unwrap().cohort());
+            assert!(accepted.service_endpoint.is_none());
+        } else {
+            assert!(claim.is_err());
+            assert_eq!(fixture.set().await, set);
+        }
+    }
+    fixture.api.check();
+}
+
+#[tokio::test]
 async fn new_owner_child_cas_barrier_rejects_already_queued_routing_and_blocked_writes() {
     for blocked in [false, true] {
         let fixture = Fixture::new().await;

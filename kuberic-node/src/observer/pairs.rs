@@ -137,19 +137,27 @@ pub(super) async fn run(
                 if owner.holder_id != observed.holder_id
                     && owner.instance == launch.allocation.fm.instance
                     && owner.generation == launch.allocation.fm.generation
-                    && current == launch
                     && current == previous
                     && kuberic_api::successor_of(&observed, &launch.allocation.fm)
                     && set.status.as_ref().is_some_and(|s| {
                         s.phase == kuberic_api::ControllerPhase::Recovering
                             && s.service_endpoint.is_none()
                     })
-                    && kuberic_api::healthy_recovery(&set).is_ok()
                 {
+                    let Ok(recovery) = kuberic_api::healthy_recovery(&set) else {
+                        continue;
+                    };
                     let mut fm = launch.allocation.fm.native().expect("validated FM");
                     fm.identity.instance = observed.instance;
                     fm.generation = observed.generation;
-                    if tx.send(ParentUpdate::Owner(fm)).await.is_err() {
+                    if tx
+                        .send(ParentUpdate::Owner(
+                            fm,
+                            recovery.completed.configuration_epoch,
+                        ))
+                        .await
+                        .is_err()
+                    {
                         return;
                     }
                     owner = observed;

@@ -28,10 +28,7 @@ pub async fn run(scenario: Scenario) -> Result<()> {
     ))?;
     desired.metadata.namespace = Some(namespace.clone());
     desired.spec.image = image;
-    let pairs = matches!(
-        scenario,
-        Scenario::DisposablePairs | Scenario::HealthyFmRestart
-    );
+    let pairs = scenario.disposable_pairs();
     desired.spec.disposable_pairs = pairs;
     if scenario == Scenario::CopyHeldSecondaryRepair {
         desired.spec.package_path = "/opt/fube/gated-package".into();
@@ -207,76 +204,80 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                 "event": "application_write_read", "write": written, "read": read
             })
         );
-        if scenario == Scenario::HealthyFmRestart {
-            let initial = started.status.as_ref().context("missing stable baseline")?;
-            let baseline = initial
-                .native_authority
-                .as_ref()
-                .context("missing initial authority")?;
-            println!(
-                "{}",
-                serde_json::json!({"event":"restart_ready","cohort":cohort, "set_uid":uid})
-            );
-            let deadline = Instant::now() + Duration::from_secs(90);
-            loop {
-                let current = sets.get(&name).await?;
-                let status = current.status.as_ref().context("missing recovery status")?;
-                let authority = status
+        let restart =
+            async |stable: &KubericSet, before: &str, command: &str, after: &str| -> Result<()> {
+                let initial = stable.status.as_ref().context("missing stable baseline")?;
+                let cohort = initial.cohort().context("missing stable bindings")?;
+                let baseline = initial
                     .native_authority
                     .as_ref()
-                    .context("missing recovered authority")?;
-                ensure!(
-                    current.uid().as_ref() == Some(&uid)
-                        && status.cohort().as_ref() == Some(&cohort)
-                        && status.configuration_epoch == initial.configuration_epoch
-                        && status.primary_node_id == initial.primary_node_id
-                        && authority.members == baseline.members
-                        && authority.repair.is_none()
-                        && authority.accepted.is_none()
-                        && status.phase != ControllerPhase::Blocked,
-                    "recovery changed stable membership or blocked: {status:?}"
+                    .context("missing initial authority")?;
+                ensure!(&baseline.owner == owner, "owner changed before restart");
+                println!(
+                    "{}",
+                    serde_json::json!({"event":"restart_ready","cohort":cohort, "set_uid":uid})
                 );
-                if authority.owner.holder_id != owner.holder_id {
+                let deadline = Instant::now() + Duration::from_secs(90);
+                loop {
+                    let current = sets.get(&name).await?;
+                    let status = current.status.as_ref().context("missing recovery status")?;
+                    let authority = status
+                        .native_authority
+                        .as_ref()
+                        .context("missing recovered authority")?;
                     ensure!(
-                        kuberic_api::successor_of(&authority.owner, &cohort.allocation.fm),
-                        "wrong takeover term"
+                        current.uid().as_ref() == Some(&uid)
+                            && status.cohort().as_ref() == Some(&cohort)
+                            && status.configuration_epoch == initial.configuration_epoch
+                            && status.primary_node_id == initial.primary_node_id
+                            && authority.members == baseline.members
+                            && authority.repair.is_none()
+                            && authority.accepted.is_none()
+                            && status.phase != ControllerPhase::Blocked,
+                        "recovery changed stable membership or blocked: {status:?}"
                     );
-                    if status.phase == ControllerPhase::Serving {
+                    if authority.owner.holder_id != owner.holder_id {
                         ensure!(
-                            status.service_endpoint == initial.service_endpoint,
-                            "recovery changed native endpoint"
+                            kuberic_api::successor_of(&authority.owner, &cohort.allocation.fm),
+                            "wrong takeover term"
                         );
-                        break;
+                        if status.phase == ControllerPhase::Serving {
+                            ensure!(
+                                status.service_endpoint == initial.service_endpoint,
+                                "recovery changed native endpoint"
+                            );
+                            break;
+                        }
+                        ensure!(
+                            status.service_endpoint.is_none(),
+                            "published before recovery"
+                        );
                     }
                     ensure!(
-                        status.service_endpoint.is_none(),
-                        "published before recovery"
+                        Instant::now() < deadline,
+                        "FM restart timed out: {status:?}"
                     );
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                 }
+                wait_for_service(&endpoint).await?;
                 ensure!(
-                    Instant::now() < deadline,
-                    "FM restart timed out: {status:?}"
+                    application(&endpoint, "read")
+                        .await?
+                        .contains(&format!("value={before}"))
+                        && application(&endpoint, command).await?.starts_with("OK")
+                        && application(&endpoint, "read")
+                            .await?
+                            .contains(&format!("value={after}")),
+                    "lost data after restart"
                 );
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-            wait_for_service(&endpoint).await?;
-            ensure!(
-                application(&endpoint, "read")
-                    .await?
-                    .contains("value=acknowledged")
-                    && application(&endpoint, "write-more")
-                        .await?
-                        .starts_with("OK")
-                    && application(&endpoint, "read")
-                        .await?
-                        .contains("value=continued"),
-                "lost data after restart"
-            );
-            println!(
-                "{}",
-                serde_json::json!({"event":"restart_complete","cohort":cohort, "set_uid":uid})
-            );
-            await_host_restoration(&client, &namespace, 2, &uid).await?;
+                println!(
+                    "{}",
+                    serde_json::json!({"event":"restart_complete","cohort":cohort, "set_uid":uid})
+                );
+                await_host_restoration(&client, &namespace, 2, &uid).await
+            };
+        if scenario == Scenario::HealthyFmRestart {
+            restart(&started, "acknowledged", "write-more", "continued").await?;
         }
         if scenario == Scenario::Switchover {
             let mut current = started.clone();
@@ -306,27 +307,34 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                 next_write += 1;
             }
         }
-        if matches!(
-            scenario,
-            Scenario::PrimaryAppFailover
-                | Scenario::DisposablePairs
-                | Scenario::HealthyFmRestart
-                | Scenario::SecondaryAppRepair
-                | Scenario::CopyHeldSecondaryRepair
-        ) {
-            let secondary = scenario != Scenario::PrimaryAppFailover && !pairs;
+        if pairs
+            || matches!(
+                scenario,
+                Scenario::PrimaryAppFailover
+                    | Scenario::SecondaryAppRepair
+                    | Scenario::CopyHeldSecondaryRepair
+            )
+        {
+            let fixed_secondary = scenario != Scenario::PrimaryAppFailover && !pairs;
             let mut previous_endpoint = started
                 .status
                 .as_ref()
                 .and_then(|status| status.service_endpoint.clone());
-            let cycles = if secondary {
+            let cycles = if fixed_secondary {
                 [(0, 1), (2, 1)]
+            } else if scenario == Scenario::SecondaryRepairedFmRestart {
+                [(0, 1), (1, 0)]
             } else {
                 [(1, 0), (0, 1)]
             };
             let writes = if scenario == Scenario::HealthyFmRestart {
                 [
                     ("continued", "write-final", "final"),
+                    ("final", "write 4", "write-4"),
+                ]
+            } else if scenario.restart_after_repair() {
+                [
+                    ("acknowledged", "write-more", "continued"),
                     ("final", "write 4", "write-4"),
                 ]
             } else {
@@ -338,6 +346,8 @@ pub async fn run(scenario: Scenario) -> Result<()> {
             for (cycle, ((victim, primary), (before, command, after))) in
                 cycles.into_iter().zip(writes).enumerate()
             {
+                let secondary = fixed_secondary
+                    || (scenario == Scenario::SecondaryRepairedFmRestart && cycle == 0);
                 let deadline = Instant::now() + Duration::from_secs(30);
                 loop {
                     let state: serde_json::Value =
@@ -365,7 +375,7 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                         "cycle": cycle, "victim": victim, "primary_endpoint": previous_endpoint
                     })
                 );
-                if secondary {
+                if fixed_secondary {
                     println!(
                         "{}",
                         serde_json::json!({
@@ -388,6 +398,10 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                     if status.phase == ControllerPhase::Serving
                         && status.primary_node_id.as_ref()
                             == Some(&cohort.allocation.nodes[primary].node_id)
+                        && (!pairs
+                            || status.cohort().is_some_and(|next| {
+                                next.bindings.get(victim) != cohort.bindings.get(victim)
+                            }))
                     {
                         break current;
                     }
@@ -491,8 +505,11 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                         "cycle": cycle, "victim": victim
                     })
                 );
-                if !secondary {
+                if !fixed_secondary {
                     await_host_restoration(&client, &namespace, cycle, &uid).await?;
+                }
+                if scenario.restart_after_repair() && cycle == 0 {
+                    restart(&promoted, "continued", "write-final", "final").await?;
                 }
             }
         }

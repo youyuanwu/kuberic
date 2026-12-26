@@ -1,4 +1,4 @@
-//! One healthy, fully admitted initial configuration. Never complete pending
+//! Healthy initial or once-repaired membership. Never complete pending
 //! work from inventory or run fresh bootstrap on a surviving Node.
 use anyhow::{ensure, Context, Result};
 use fube_node::control::wire::{self, Link, NodeClient, NodeRequest};
@@ -16,31 +16,62 @@ pub struct Recovery {
 
 impl Recovery {
     pub fn validate(&self, config: &Config) -> Result<()> {
+        self.layout(config).map(|_| ())
+    }
+
+    fn layout(&self, config: &Config) -> Result<(usize, Option<usize>)> {
         config.validate()?;
         ensure!(
             config.schema_version == Lifetime::DisposablePair as u32
                 && self.names.len() == 3
-                && self.completed.configuration_epoch == 0x1_0000_0002
-                && self.completed.primary_node_id == config.primary_node_id
                 && self.completed.members.len() == 3
-                && config.nodes.iter().all(|node| node.identity.instance == 1
-                    && node.replica_instance == 1
-                    && self
-                        .completed
-                        .members
-                        .get(&node.identity.id)
-                        .is_some_and(|member| member.replica_id == node.replica_id
-                            && member.replica_instance == node.replica_instance)),
-            "recovery requires the exact initial admitted three-member configuration"
+                && config.nodes.iter().all(|node| self
+                    .completed
+                    .members
+                    .get(&node.identity.id)
+                    .is_some_and(|member| member.replica_id == node.replica_id
+                        && member.replica_instance == node.replica_instance)),
+            "recovery requires three exact admitted pairs"
         );
-        Ok(())
+        let original = config.primary_index()?;
+        let mut primary = original;
+        let mut replacement = None;
+        let mut epoch = 0x1_0000_0002;
+        for (index, node) in config.nodes.iter().enumerate() {
+            if node.identity.instance == 1 && node.replica_instance == 1 {
+                continue;
+            }
+            ensure!(
+                replacement.is_none()
+                    && node.identity.instance == 2
+                    && node.replica_instance == node.replica_id
+                    && node.replica_id > 1
+                    && config
+                        .nodes
+                        .iter()
+                        .all(|other| other.replica_id <= node.replica_id),
+                "recovery supports only the first completed pair replacement"
+            );
+            replacement = Some(index);
+            if index == original {
+                primary = if original == 0 { 1 } else { 0 };
+                epoch += 0x1_0000_0002;
+            } else {
+                epoch += 2;
+            }
+        }
+        ensure!(
+            self.completed.configuration_epoch == epoch
+                && self.completed.primary_node_id == config.nodes[primary].identity.id,
+            "unexpected admission epoch or Primary"
+        );
+        Ok((primary, replacement))
     }
 
     /// The primary must also compare this request to its retained, completed
     /// RA request before admitting replay. LFUM deliberately omits LSNs.
     pub fn replay(&self, config: &Config, members: &[Replica]) -> Result<DoReconfiguration> {
-        self.validate(config)?;
-        let primary = config.primary_index()?;
+        let (primary, replacement) = self.layout(config)?;
         let service = config.service.native();
         let partition = config.partition_id()?;
         let unit = FailoverUnit {
@@ -55,14 +86,17 @@ impl Recovery {
             },
             previous: Epoch {
                 data_loss: 1,
-                configuration: 0x1_0000_0001,
+                configuration: self.completed.configuration_epoch - 1,
             },
             target: 3,
             minimum: 2,
         };
         ensure!(members.len() == 3, "incomplete stable inventory");
         let mut replicas = Vec::new();
-        for index in std::iter::once(primary).chain((0..3).filter(|i| *i != primary)) {
+        for index in std::iter::once(primary)
+            .chain((0..3).filter(|i| *i != primary && Some(*i) != replacement))
+            .chain(replacement)
+        {
             let placement = &config.nodes[index];
             let identity = placement.identity.native().map_err(anyhow::Error::msg)?;
             let mut replica = members
@@ -91,6 +125,8 @@ impl Recovery {
             );
             replica.previous_role = if index == primary {
                 NativeReplicaRole::Primary
+            } else if replacement.is_some() && replacement != Some(index) {
+                NativeReplicaRole::Secondary
             } else {
                 NativeReplicaRole::Idle
             };
@@ -140,7 +176,8 @@ impl Recovery {
                 && info.service == replay.configuration.service
                 && info.unit == stable
                 && info.intermediate == Epoch::default()
-                && info.report_from_primary == (index == config.primary_index()?)
+                && info.report_from_primary
+                    == (config.nodes[index].identity.id == self.completed.primary_node_id)
                 && info
                     .replicas
                     .0
@@ -158,7 +195,7 @@ impl Recovery {
         links: &mut [Option<Link>],
         state: &mut State,
     ) -> Result<()> {
-        self.validate(config)?;
+        let (primary_index, _) = self.layout(config)?;
         let generation = config.generation()?;
         let mut descriptions = vec![None; 3];
         let mut replay = None;
@@ -223,9 +260,7 @@ impl Recovery {
             confirm_generation(link, &generation).await?;
         }
         let request = replay.context("missing recovery inventory")?;
-        let primary = links[config.primary_index()?]
-            .as_ref()
-            .context("missing Primary")?;
+        let primary = links[primary_index].as_ref().context("missing Primary")?;
         primary
             .send(do_reconfiguration_message(&request, &generation)?)
             .await

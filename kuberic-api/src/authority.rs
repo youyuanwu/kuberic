@@ -6,8 +6,7 @@ use crate::{AcceptedNativeIntent, KubericSet};
 
 const PRIMARY_INCREMENT: i64 = 0x1_0000_0001;
 
-/// The first takeover cut excludes every outstanding operation and any
-/// later configuration whose original admission recipe is not recoverable.
+/// Only stable initial membership or one completed, deterministic pair repair.
 pub fn healthy_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
     let projection = validate_authority(set)?;
     let status = set.status.as_ref().context("missing accepted status")?;
@@ -43,7 +42,18 @@ pub fn healthy_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
             .map(|node| node.pod_name.clone())
             .collect(),
     };
-    recovery.validate(&cohort.fm_config()?)?;
+    let config = cohort.fm_config()?;
+    recovery.validate(&config)?;
+    if let Some(fresh) = config.nodes.iter().find(|n| n.identity.instance > 1) {
+        let expected = kuberic_fm::next_replica_identity(
+            cohort.allocation.nodes.iter().map(|n| (n.replica_id, 1)),
+        )?;
+        ensure!(
+            fresh.replica_id == expected.replica_id
+                && fresh.replica_instance == expected.replica_instance,
+            "recovery changed the first repair allocation"
+        );
+    }
     Ok(recovery)
 }
 

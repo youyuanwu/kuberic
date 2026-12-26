@@ -446,10 +446,16 @@ impl State {
             "not a fresh recovery session"
         );
         let mut recovered = self.clone();
+        recovered.primary = self
+            .config
+            .nodes
+            .iter()
+            .position(|node| node.identity.id == completed.primary_node_id)
+            .context("missing committed Primary")?;
         recovered.node_up = descriptions.into_iter().map(Some).collect();
         recovered.bootstrapped = [true; 3];
         ensure!(
-            recovered.native_action(self.primary, message)? == "DoReconfigurationReply",
+            recovered.native_action(recovered.primary, message)? == "DoReconfigurationReply",
             "missing admission replay"
         );
         let (reply, owner) = decode_do_reconfiguration_reply(message)?;
@@ -467,7 +473,7 @@ impl State {
             recovered.completed_configuration().as_ref() == Some(completed),
             "replayed admission differs from committed membership"
         );
-        recovered.record_completion(self.primary, "DoReconfigurationReply", message);
+        recovered.record_completion(recovered.primary, "DoReconfigurationReply", message);
         *self = recovered;
         Ok(())
     }
@@ -1180,6 +1186,19 @@ impl State {
                 built.previous_role = NativeReplicaRole::Idle;
                 built.current_role = NativeReplicaRole::Secondary;
                 replicas.0.push(built);
+                if self.lifetime == crate::Lifetime::DisposablePair {
+                    // Canonical P/P, S/S, I/S admission. GetLSN samples from the
+                    // preceding election are not part of this operation or LFUM.
+                    replicas.0.sort_by_key(|r| match r.previous_role {
+                        NativeReplicaRole::Primary => 0,
+                        NativeReplicaRole::Secondary => 1,
+                        _ => 2,
+                    });
+                    for replica in &mut replicas.0 {
+                        replica.first_lsn = -1;
+                        replica.last_lsn = -1;
+                    }
+                }
                 Configuration {
                     unit,
                     replicas,

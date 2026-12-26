@@ -98,11 +98,12 @@ accepts writes. Test direct clients, not just the Kubernetes Service.
 
 ## FM restart with surviving RAs
 
-### Healthy initial membership
+### Healthy admitted membership
 
-The first [opt-in implementation](../../kuberic-operator/README.md#healthy-fm-restart)
-accepts only the original fully admitted schema 2 configuration. The parent
-must still have the exact three bindings and initial epoch, with no T, repair,
+The [opt-in implementation](../../kuberic-operator/README.md#healthy-fm-restart)
+accepts the original fully admitted schema 2 configuration or the first
+completed pair repair. The parent must have three exact bindings and the
+corresponding completed epoch, with no T, outstanding repair,
 switchover, teardown or requested role change. The [claim](../../kuberic-operator/src/reconciler.rs)
 re-reads the parent and changes the holder, instance and generation together
 without changing C. `configuring` covers the child writer barriers; only
@@ -118,12 +119,27 @@ after the Service is disabled and discovery points to the successor does
    expected Node, service, partition, roles, endpoints and identities.
    A second proposal is held until that Node's send and receive generations
    both advance and no LFUM upload remains.
-3. All three inventories must agree. LFUM strips LSNs, so the FM only
-   reconstructs the **initial admission** recipe. The Primary host checks
-   the entire request against its retained completed RA request before
+3. All three inventories must agree. The FM reconstructs the admission
+   request for the committed Primary, not necessarily the bootstrap
+   Primary. The host compares the entire request with the completed
+   request retained by its RA before
    dispatch. Fube's duplicate path returns its native final reply. Only that
    exact successful reply matching C restores FM membership and permits
    publication. No fresh bootstrap or new replica epoch is used.
+
+For the first repair, exactly one Node instance advances to 2 with the
+next replica identity from the original allocation. Secondary loss advances
+the configuration epoch by two. Primary loss advances it by `0x1_0000_0001` for
+the first candidate, then by one for admission. A redirected candidate or
+another replacement is outside this cut. Survivors must have observed the
+peer update before handover; a completed failover may remain in RA history
+only behind the current completed admission.
+
+LFUM omits LSNs. New disposable-pair repair requests order the Primary,
+surviving Secondary and built Idle as P/P, S/S, I/S and omit historical
+election samples. This changes neither GetLSN nor the election. It lets
+the FM reproduce the exact request without storing sampled progress.
+A differently encoded retained request fails the Primary's equality check.
 
 ### Remaining recovery cuts
 

@@ -13,6 +13,24 @@ fn healthy_fm_restart_retains_original_replicas_and_writes() {
 
 #[test]
 #[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn repaired_fm_restart_retains_promoted_primary_and_allows_another_repair() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RepairedFmRestart)
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn secondary_repaired_fm_restart_preserves_primary_then_promotes_the_replacement() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::SecondaryRepairedFmRestart)
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
 fn disposable_pairs_replace_terminated_pods_and_preserve_service_writes() {
     Cluster::from_env()
         .unwrap()

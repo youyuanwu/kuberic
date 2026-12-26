@@ -62,7 +62,7 @@ The [experimental disposable pair profile](kuberic-operator/README.md#experiment
 replaces the RA host and application together after verified container
 termination. It does not need a persistent local RA store.
 An additional [healthy FM restart](kuberic-operator/README.md#healthy-fm-restart)
-opt-in supports a single takeover from the initial stable configuration.
+opt-in supports a single takeover after initial admission or the first completed pair repair.
 
 ## Build and basic tests
 

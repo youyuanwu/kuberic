@@ -10,7 +10,7 @@ use crate::{err, ra, Config, Fm, Host, Incoming, Node, Result};
 pub(super) enum Handover {
     #[default]
     Original,
-    Requested(Fm),
+    Requested(Fm, i64),
     Connecting(tokio::task::JoinHandle<Result<Link>>),
     Negotiating,
     Updated,
@@ -20,9 +20,9 @@ pub(super) enum Handover {
 }
 
 impl Handover {
-    pub fn request(&mut self, successor: Fm) {
+    pub fn request(&mut self, successor: Fm, epoch: i64) {
         if matches!(self, Self::Original) {
-            *self = Self::Requested(successor);
+            *self = Self::Requested(successor, epoch);
         }
     }
 
@@ -87,7 +87,8 @@ impl Handover {
 impl Host {
     pub(super) async fn advance_handover(&mut self) {
         match &mut self.handover {
-            Handover::Requested(successor) => {
+            Handover::Requested(successor, epoch) => {
+                let epoch = *epoch;
                 let successor = successor.clone();
                 let node = self.node.as_ref().expect("started Node");
                 if !self.adapter.fm_quiescent(node)
@@ -96,7 +97,7 @@ impl Host {
                 {
                     return;
                 }
-                if let Err(error) = self.start_handover(successor) {
+                if let Err(error) = self.start_handover(successor, epoch) {
                     self.fm_loss = Some(error);
                     self.handover = Handover::Blocked;
                     if let Some(link) = self.fm.take() {
@@ -121,7 +122,7 @@ impl Host {
         }
     }
 
-    fn start_handover(&mut self, successor: Fm) -> Result<()> {
+    fn start_handover(&mut self, successor: Fm, epoch: i64) -> Result<()> {
         let node = self.node.as_ref().expect("started Node");
         let snapshot = node.snapshot(self.config.partition_id()?.guid.0);
         let state = snapshot.committed.ok_or("missing stable replica")?;
@@ -132,17 +133,22 @@ impl Host {
         if snapshot.fenced
             || state.phase != ra::Phase::Ready
             || state.runtime.is_none()
-            || state.swap.is_some()
+            || state.swap.as_ref().is_some_and(|swap| {
+                swap.stage != ra::SwapStage::Complete
+                    || !swap.failover
+                    || swap.body.unit.current.configuration >= epoch
+            })
             || state.intermediate_configuration.is_some()
             || completed.stage != ra::ConfigurationStage::Complete
             || completed.error != 0
-            || state.body.unit.current.configuration != 0x1_0000_0002
+            || state.body.unit.current.configuration != epoch
+            || completed.request.unit.current != state.body.unit.current
             || self
                 .peers
                 .iter()
                 .any(|p| !p.link.as_ref().is_some_and(Link::is_live))
         {
-            return Err("FM recovery requires quiescent initial membership".into());
+            return Err("FM recovery requires the quiescent committed membership".into());
         }
         let previous = node.fm_session();
         let mut next = self.config.clone();

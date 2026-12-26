@@ -121,6 +121,12 @@ in the current fixed-Node profile or evidence that an RA store is required.
   exercises application and RA host loss, kubelet termination, changed
   Pod IPs, scoped Node API access, two rebuilds and live ClusterIP routing.
   It requires an intact supervisor, a running operator and healthy workers.
+- [x] **Healthy FM restart:** the [KinD restart journeys](../../kuberic-kind-tests/README.md#healthy-fm-restart)
+  restart once after initial admission, first Primary repair or first
+  Secondary repair. They preserve all three current replicas, the Primary
+  endpoint and acknowledged data across generation negotiation. Each then
+  requires another repair and Service write. In the Secondary case the
+  rebuilt member takes over from the failed Primary.
 - [ ] **Kuberic integration tests:** qualify the unequal-progress variant.
   Fube [models history-aware redirection](../../fube/crates/libs/fube-ra/tests/entity.rs),
   but its [restart journey](../../fube/crates/tools/fube-cluster/src/tests/restart.rs)

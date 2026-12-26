@@ -218,11 +218,13 @@ absence is not an acceptable substitute.
 
 ### 5. Healthy FM restart (partial)
 
-The [healthy initial membership cut](reconfiguration.md#healthy-initial-membership)
-is implemented and qualified in KinD, including subsequent pair replacement.
-The operator and all three Nodes must have the current implementation.
-Restart **after** membership changes, with a missing pair or while build,
-admission, switchover or teardown is in progress remains unsupported.
+The [healthy membership cut](reconfiguration.md#healthy-admitted-membership)
+supports one restart after initial admission or the first completed pair
+repair. The operator and all three Nodes must have the current implementation.
+The replay uses the current bindings, completed epoch and Primary without
+persisting RA state. Restart after candidate redirection or multiple repairs,
+with a missing pair or during build, admission, switchover or teardown
+remains unsupported.
 
 ## Later phases
 

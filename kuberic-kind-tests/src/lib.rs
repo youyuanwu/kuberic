@@ -15,12 +15,29 @@ pub enum Scenario {
     PrimaryAppFailover,
     DisposablePairs,
     HealthyFmRestart,
+    RepairedFmRestart,
+    SecondaryRepairedFmRestart,
     SecondaryAppRepair,
     CopyHeldSecondaryRepair,
     Switchover,
 }
 
 impl Scenario {
+    fn restarts_fm(self) -> bool {
+        self == Self::HealthyFmRestart || self.restart_after_repair()
+    }
+
+    fn restart_after_repair(self) -> bool {
+        matches!(
+            self,
+            Self::RepairedFmRestart | Self::SecondaryRepairedFmRestart
+        )
+    }
+
+    fn disposable_pairs(self) -> bool {
+        self == Self::DisposablePairs || self.restarts_fm()
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Bootstrap => "bootstrap",
@@ -30,6 +47,8 @@ impl Scenario {
             Self::PrimaryAppFailover => "primary-app-failover",
             Self::DisposablePairs => "disposable-pairs",
             Self::HealthyFmRestart => "healthy-fm-restart",
+            Self::RepairedFmRestart => "repaired-fm-restart",
+            Self::SecondaryRepairedFmRestart => "secondary-repaired-fm-restart",
             Self::SecondaryAppRepair => "secondary-app-repair",
             Self::CopyHeldSecondaryRepair => "copy-held-secondary-repair",
             Self::Switchover => "switchover",

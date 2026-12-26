@@ -35,8 +35,9 @@ does not cover machine loss, partitions or simultaneous crashes.
 `--experimental-healthy-fm-restart` additionally requires
 `--experimental-disposable-pairs` and `spec.disposablePairs: true`. It is
 off by default. Use one operator replica. The qualified case is **one abrupt
-operator process exit** after initial admission, with the three original
-Pods still running, no requested role change, no repair and no deletion.
+operator process exit** after initial admission or the first completed
+pair repair, with all three current Pods running, no requested role change,
+no outstanding repair and no deletion.
 
 The successor claims the next FM instance and generation by parent status
 CAS. It disables routing, fences the existing children, redirects the owned
@@ -46,7 +47,7 @@ replay permit publication. This preserves the replication epoch; later
 ordinary pair failures still use native failover and cold rebuild.
 
 This is not HA leader election, a rolling upgrade, repeated restart, or
-recovery during a configuration change. See the [recovery cut](../docs/replica-manager/reconfiguration.md#healthy-initial-membership)
+recovery during a configuration change. See the [recovery cut](../docs/replica-manager/reconfiguration.md#healthy-admitted-membership)
 and [KinD journey](../kuberic-kind-tests/README.md#healthy-fm-restart).
 
 ## Fixed-Node lifecycle
