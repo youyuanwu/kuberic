@@ -88,6 +88,17 @@ application and wait for a replacement at a new IP. They restart the
 operator, then crash the current Primary's RA host and require a second
 repair. In the Secondary case the rebuilt member must become Primary.
 
+## Restart with two survivors
+
+`removed_secondary_fm_restart` additionally enables the removed-Secondary
+flag. The host temporarily withholds deletion permission for the operator's
+Pod rule in the test namespace. Once the first Secondary removal commits,
+it checks both surviving processes, kills the operator and restores the
+normal Role. The driver checks the retirement, two-member configuration,
+successor term and single admission epoch. The host checks survivor PIDs,
+runtime roots, native sessions and epochs. A subsequent Primary host crash
+must promote the rebuilt Secondary without losing acknowledged writes.
+
 ## What is exercised
 
 The host test process prepares and observes the isolated cluster. Ordinary

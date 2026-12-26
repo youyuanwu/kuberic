@@ -216,21 +216,23 @@ the Primary Service, and complete finalizer-driven teardown. If the platform
 cannot prove termination of the exact pair, stop at the local proof; Pod
 absence is not an acceptable substitute.
 
-### 5. Healthy FM restart (partial)
+### 5. FM restart (partial)
 
 The [healthy membership cut](reconfiguration.md#healthy-admitted-membership)
 supports one restart after initial admission or the first completed pair
 repair. The operator and all three Nodes must have the current implementation.
 The replay uses the current bindings, completed epoch and Primary without
-persisting RA state. Restart after candidate redirection or multiple repairs,
-with a missing pair or during build, admission, switchover or teardown
-remains unsupported.
+persisting RA state. A separate [two-survivor cut](reconfiguration.md#completed-secondary-removal)
+supports the first completed Secondary removal before Pod deletion.
+Restart after Primary loss before repair, after retirement evidence is
+released, after candidate redirection or multiple repairs, or during
+build, admission, switchover or teardown remains unsupported.
 
 ## Later phases
 
 | Phase | Start only after | Required result |
 |---|---|---|
-| 5 (remaining). FM restart | Verified observation/replay for each additional cut | Recover with a missing pair, then interrupted build or admission. Fence the old FM without changing accepted intent. |
+| 5 (remaining). FM restart | Verified observation/replay for each additional cut | Cover missing Primary, then interrupted build or admission. Fence the old FM without changing accepted intent. |
 | 6. Advanced failures | Phase 5 and explicit fencing and supersession rules | Qualify partitions, stale reads, coordinator loss during swap and combined failures against the [interruption matrix](validation.md#interruption-matrix). |
 | 7. Persistent applications | Phase 5 and a provider-specific [recovery evidence contract](reconstruction.md#persistent-applications-are-a-separate-contract) | Validate exclusive storage ownership, history and copy state before rejoin. Do not infer RA authority from a checkpoint. |
 

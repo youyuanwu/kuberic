@@ -52,6 +52,12 @@ pub(crate) fn plan(observation: &Observation, settings: &Settings) -> Result<Opt
     if !set.spec.disposable_pairs
         || status.teardown.is_some()
         || (observation.pair_exit.is_none() && status.pair_retirement.is_none())
+        || (observation.fm.is_none()
+            && matches!(
+                status.phase,
+                crate::ControllerPhase::Configuring | crate::ControllerPhase::Recovering
+            )
+            && status.pair_retirement.is_some())
     {
         return Ok(None);
     }
@@ -133,6 +139,15 @@ pub(crate) fn plan(observation: &Observation, settings: &Settings) -> Result<Opt
         binding.pod_uid == exit.pod_uid && exit.placement == cohort.fm_config()?.nodes[index],
         "pair exit changed its Pod UID or incarnation"
     );
+    if report.status.phase == Phase::Recovering {
+        ensure!(
+            status.phase == crate::ControllerPhase::Recovering
+                && report.native_work.is_none()
+                && kuberic_api::restart_recovery(set)?.removed.is_some(),
+            "unexpected recovery session during retirement"
+        );
+        return Ok(Some(Plan::Wait));
+    }
     let predecessor = PairTermination {
         deployment: allocation.deployment.clone(),
         partition: allocation.partition.clone(),

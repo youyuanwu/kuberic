@@ -173,7 +173,17 @@ pub struct PairRetirement {
     pub node_id: String,
     pub predecessor: Binding,
     pub removal_epoch: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removal_replay: Option<RemovalReplay>,
     pub vacated: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RemovalReplay {
+    pub replication_endpoint: String,
+    pub host_pid: u32,
+    pub application_pid: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

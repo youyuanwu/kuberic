@@ -48,6 +48,7 @@ struct Owner {
 
 pub struct Operator {
     healthy_restart: bool,
+    removed_restart: bool,
     disposable_pairs: bool,
     client: Client,
     config: Config,
@@ -82,6 +83,7 @@ impl Operator {
         Ok(Self {
             disposable_pairs: false,
             healthy_restart: false,
+            removed_restart: false,
             client,
             config,
             owners: Mutex::new(BTreeMap::new()),
@@ -98,6 +100,11 @@ impl Operator {
 
     pub fn with_healthy_restart(mut self) -> Self {
         self.healthy_restart = true;
+        self
+    }
+
+    pub fn with_removed_secondary_restart(mut self) -> Self {
+        self.removed_restart = true;
         self
     }
 
@@ -130,16 +137,17 @@ impl Operator {
             },
         ));
         let processes = PodProcesses::new(self.client.clone(), &self.config.namespace);
-        let processes = Arc::new(if self.disposable_pairs && set.spec.disposable_pairs {
+        let mut processes = if self.disposable_pairs && set.spec.disposable_pairs {
             processes.with_disposable_pairs()
         } else {
             processes
-        });
+        };
         let recovery = set.status.as_ref().filter(|s| {
             self.healthy_restart
                 && self.disposable_pairs
                 && set.spec.disposable_pairs
-                && s.phase == crate::ControllerPhase::Serving
+                && (s.phase == crate::ControllerPhase::Serving
+                    || (self.removed_restart && s.phase == crate::ControllerPhase::Restoring))
                 && s.native_authority
                     .as_ref()
                     .zip(s.allocation.as_ref())
@@ -147,8 +155,12 @@ impl Operator {
                         native.owner.instance == allocation.fm.instance
                             && native.owner.generation == allocation.fm.generation
                     })
-                && kuberic_api::healthy_recovery(set).is_ok()
+                && kuberic_api::restart_recovery(set).is_ok()
         });
+        if let Some(retired) = recovery.and_then(|s| s.pair_retirement.as_ref()) {
+            processes.retain_container(retired)?;
+        }
+        let processes = Arc::new(processes);
         let predecessor = recovery
             .and_then(|s| s.native_authority.as_ref())
             .map(|a| a.owner.clone());
@@ -199,7 +211,7 @@ impl Operator {
             if owner.fm.allocation().await?.is_none() {
                 owner
                     .reconciler
-                    .claim_healthy(&current, predecessor)
+                    .claim_recovery(&current, predecessor, self.removed_restart)
                     .await?;
                 return Ok(Action::requeue(Duration::from_millis(10)));
             }

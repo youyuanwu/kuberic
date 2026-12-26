@@ -114,17 +114,46 @@ impl Reconciler {
         set: &KubericSet,
         predecessor: &crate::NativeOwner,
     ) -> Result<()> {
+        self.claim_recovery(set, predecessor, false).await
+    }
+
+    pub(crate) async fn claim_recovery(
+        &self,
+        set: &KubericSet,
+        predecessor: &crate::NativeOwner,
+        allow_removed: bool,
+    ) -> Result<()> {
         ensure!(
             self.sets.get(&set.name_any()).await? == *set,
             StaleObservation::Resources
         );
-        kuberic_api::healthy_recovery(set)?;
+        let recovery = kuberic_api::restart_recovery(set)?;
         let mut next = set.status.clone().context("missing recovery status")?;
         let allocation = next
             .allocation
             .clone()
             .context("missing recovery allocation")?;
         crate::plan::validate_allocation(set, &allocation, &self.settings, true)?;
+        if let Some(removed) = &recovery.removed {
+            ensure!(allow_removed, "removed Secondary restart is disabled");
+            let retired = next
+                .pair_retirement
+                .as_ref()
+                .context("missing retirement")?;
+            let slot = allocation
+                .nodes
+                .iter()
+                .find(|n| n.node_id == retired.node_id)
+                .context("missing retired slot")?;
+            let pod = self.pods.get(&slot.pod_name).await?;
+            crate::plan::metadata(&pod.metadata, set, &allocation, false)?;
+            crate::processes::PodProcesses::confirmed_removal(
+                &pod,
+                &next.cohort().context("missing cohort")?,
+                retired,
+                removed,
+            )?;
+        }
         let native = next
             .native_authority
             .as_mut()
@@ -159,11 +188,15 @@ impl Reconciler {
         if native.owner != successor {
             ensure!(
                 &native.owner == predecessor
-                    && next.phase == ControllerPhase::Serving
-                    && next
-                        .service_endpoint
-                        .as_ref()
-                        .is_some_and(|e| !e.is_empty()),
+                    && if recovery.removed.is_some() {
+                        next.phase == ControllerPhase::Restoring && next.service_endpoint.is_none()
+                    } else {
+                        next.phase == ControllerPhase::Serving
+                            && next
+                                .service_endpoint
+                                .as_ref()
+                                .is_some_and(|e| !e.is_empty())
+                    },
                 StaleObservation::Owner
             );
             native.owner = successor.clone();

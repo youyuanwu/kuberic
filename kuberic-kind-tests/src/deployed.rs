@@ -322,7 +322,7 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                 .and_then(|status| status.service_endpoint.clone());
             let cycles = if fixed_secondary {
                 [(0, 1), (2, 1)]
-            } else if scenario == Scenario::SecondaryRepairedFmRestart {
+            } else if scenario.secondary_first() {
                 [(0, 1), (1, 0)]
             } else {
                 [(1, 0), (0, 1)]
@@ -346,8 +346,8 @@ pub async fn run(scenario: Scenario) -> Result<()> {
             for (cycle, ((victim, primary), (before, command, after))) in
                 cycles.into_iter().zip(writes).enumerate()
             {
-                let secondary = fixed_secondary
-                    || (scenario == Scenario::SecondaryRepairedFmRestart && cycle == 0);
+                let secondary = fixed_secondary || (scenario.secondary_first() && cycle == 0);
+                let missing = scenario == Scenario::RemovedSecondaryFmRestart && cycle == 0;
                 let deadline = Instant::now() + Duration::from_secs(30);
                 loop {
                     let state: serde_json::Value =
@@ -386,6 +386,7 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                     await_host_restoration(&client, &namespace, cycle, &uid).await?;
                 }
                 let deadline = Instant::now() + Duration::from_secs(180);
+                let mut removal = None;
                 let promoted = loop {
                     let current = sets.get(&name).await?;
                     let status = current.status.as_ref().context("failover status")?;
@@ -395,6 +396,82 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                             && status.phase != ControllerPhase::Blocked,
                         "failover changed original authority or blocked: {current:?}"
                     );
+                    if missing {
+                        let native = status
+                            .native_authority
+                            .as_ref()
+                            .context("missing native owner")?;
+                        if let Some((epoch, retired, repair, members)) = &removal {
+                            if native.owner != *owner {
+                                ensure!(
+                                    native.owner.holder_id != owner.holder_id
+                                        && kuberic_api::successor_of(
+                                            &native.owner,
+                                            &cohort.allocation.fm
+                                        ),
+                                    "wrong owner after Secondary removal"
+                                );
+                            }
+                            if status.configuration_epoch == Some(*epoch) {
+                                // Normal repair can route the two-member quorum
+                                // after replay and binding, before Idle admission.
+                                ensure!(
+                                    (status.service_endpoint.is_none()
+                                        || (native.owner != *owner
+                                            && status.phase == ControllerPhase::Restoring
+                                            && status.service_endpoint == previous_endpoint
+                                            && status.cohort().is_some_and(|next| next.bindings
+                                                [victim]
+                                                != *retired)))
+                                        && status.primary_node_id.as_ref()
+                                            == Some(&cohort.allocation.nodes[primary].node_id)
+                                        && native.members == *members
+                                        && status
+                                            .pair_retirement
+                                            .as_ref()
+                                            .is_some_and(|r| r.predecessor == *retired)
+                                        && native
+                                            .repair
+                                            .as_ref()
+                                            .is_some_and(|r| r.predecessor == *repair),
+                                    "lost removal evidence during takeover"
+                                );
+                            } else {
+                                ensure!(native.owner != *owner && status.configuration_epoch == Some(*epoch + 1),
+                                    "restart advanced membership without a single successor admission");
+                            }
+                        } else if status.phase == ControllerPhase::Restoring
+                            && native.members.len() == 2
+                        {
+                            let replay = kuberic_api::restart_recovery(&current)?;
+                            let retired = status
+                                .pair_retirement
+                                .as_ref()
+                                .context("missing retirement")?;
+                            ensure!(
+                                native.owner == *owner
+                                    && replay.removed.is_some()
+                                    && status.cohort().as_ref() == Some(&cohort)
+                                    && retired.predecessor == cohort.bindings[victim],
+                                "missed original Secondary removal"
+                            );
+                            removal = Some((
+                                replay.completed.configuration_epoch,
+                                retired.predecessor.clone(),
+                                native
+                                    .repair
+                                    .as_ref()
+                                    .context("missing repair")?
+                                    .predecessor
+                                    .clone(),
+                                native.members.clone(),
+                            ));
+                            println!(
+                                "{}",
+                                serde_json::json!({"event":"restart_ready","cohort":cohort,"set_uid":uid})
+                            );
+                        }
+                    }
                     if status.phase == ControllerPhase::Serving
                         && status.primary_node_id.as_ref()
                             == Some(&cohort.allocation.nodes[primary].node_id)
@@ -412,6 +489,10 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 };
                 if pairs {
+                    ensure!(
+                        !missing || removal.is_some(),
+                        "repair skipped the missing-pair restart"
+                    );
                     let status = promoted
                         .status
                         .as_ref()
@@ -498,6 +579,13 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                     .status
                     .as_ref()
                     .and_then(|status| status.service_endpoint.clone());
+                if missing {
+                    println!(
+                        "{}",
+                        serde_json::json!({"event":"restart_complete","cohort":cohort,"set_uid":uid})
+                    );
+                    await_host_restoration(&client, &namespace, 2, &uid).await?;
+                }
                 println!(
                     "{}",
                     serde_json::json!({

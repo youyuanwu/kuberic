@@ -1,6 +1,6 @@
 //! Reusable reconciliation and an experimental single-instance namespace operator.
 //! Versioned C/T/repair authority and cleanup receipts gate native effects by CAS.
-//! Native reports remain in memory. Only healthy disposable-pair restart is opt-in.
+//! Native reports remain in memory. Disposable-pair restart is opt-in.
 
 pub mod access;
 mod admission;

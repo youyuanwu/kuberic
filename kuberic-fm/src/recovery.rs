@@ -1,4 +1,4 @@
-//! Healthy initial or once-repaired membership. Never complete pending
+//! Stable membership or the first completed Secondary removal. Never complete pending
 //! work from inventory or run fresh bootstrap on a surviving Node.
 use anyhow::{ensure, Context, Result};
 use fube_node::control::wire::{self, Link, NodeClient, NodeRequest};
@@ -6,12 +6,19 @@ use fube_ra::protocol::*;
 use fubst::serde::ObjectArray;
 use tokio::net::TcpListener;
 
-use crate::{CompletedConfiguration, Config, Lifetime, State};
+use crate::{CompletedConfiguration, Config, Lifetime, PairTermination, State};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemovedSecondary {
+    pub termination: PairTermination,
+    pub replication_endpoint: String,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Recovery {
     pub completed: CompletedConfiguration,
     pub names: Vec<String>,
+    pub removed: Option<RemovedSecondary>,
 }
 
 impl Recovery {
@@ -24,25 +31,50 @@ impl Recovery {
         ensure!(
             config.schema_version == Lifetime::DisposablePair as u32
                 && self.names.len() == 3
-                && self.completed.members.len() == 3
+                && self.completed.members.len() == 3 - usize::from(self.removed.is_some())
                 && config.nodes.iter().all(|node| self
-                    .completed
-                    .members
-                    .get(&node.identity.id)
-                    .is_some_and(|member| member.replica_id == node.replica_id
-                        && member.replica_instance == node.replica_instance)),
-            "recovery requires three exact admitted pairs"
+                    .removed
+                    .as_ref()
+                    .is_some_and(|r| r.termination.placement == *node)
+                    || self
+                        .completed
+                        .members
+                        .get(&node.identity.id)
+                        .is_some_and(|member| member.replica_id == node.replica_id
+                            && member.replica_instance == node.replica_instance)),
+            "recovery requires the exact surviving pairs"
         );
         let original = config.primary_index()?;
         let mut primary = original;
         let mut replacement = None;
         let mut epoch = 0x1_0000_0002;
+        if let Some(removed) = &self.removed {
+            let receipt = &removed.termination;
+            ensure!(
+                receipt.deployment == config.deployment
+                    && receipt.partition == config.partition
+                    && receipt.configuration_epoch == epoch
+                    && receipt.host_pid > 1
+                    && receipt.application_pid > 1
+                    && receipt.host_pid != receipt.application_pid
+                    && !removed.replication_endpoint.is_empty()
+                    && receipt.placement.identity.id != config.primary_node_id
+                    && config.nodes.contains(&receipt.placement)
+                    && !self
+                        .completed
+                        .members
+                        .contains_key(&receipt.placement.identity.id),
+                "invalid completed Secondary removal"
+            );
+            epoch += 1;
+        }
         for (index, node) in config.nodes.iter().enumerate() {
             if node.identity.instance == 1 && node.replica_instance == 1 {
                 continue;
             }
             ensure!(
-                replacement.is_none()
+                self.removed.is_none()
+                    && replacement.is_none()
                     && node.identity.instance == 2
                     && node.replica_instance == node.replica_id
                     && node.replica_id > 1
@@ -91,7 +123,10 @@ impl Recovery {
             target: 3,
             minimum: 2,
         };
-        ensure!(members.len() == 3, "incomplete stable inventory");
+        ensure!(
+            members.len() == self.completed.members.len(),
+            "incomplete stable inventory"
+        );
         let mut replicas = Vec::new();
         for index in std::iter::once(primary)
             .chain((0..3).filter(|i| *i != primary && Some(*i) != replacement))
@@ -99,6 +134,26 @@ impl Recovery {
         {
             let placement = &config.nodes[index];
             let identity = placement.identity.native().map_err(anyhow::Error::msg)?;
+            if let Some(removed) = self
+                .removed
+                .as_ref()
+                .filter(|r| r.termination.placement == *placement)
+            {
+                // Stable LFUM omits the dropped Secondary. Only the Primary's
+                // retained request can authorize replay of this description.
+                replicas.push(Replica {
+                    node: identity,
+                    id: placement.replica_id,
+                    instance: placement.replica_instance,
+                    previous_role: NativeReplicaRole::Secondary,
+                    state: NativeReplicaState::Dropped,
+                    up: false,
+                    version: service.version.clone(),
+                    replication_endpoint: removed.replication_endpoint.clone(),
+                    ..Replica::default()
+                });
+                continue;
+            }
             let mut replica = members
                 .iter()
                 .find(|r| r.node == identity)
@@ -125,7 +180,9 @@ impl Recovery {
             );
             replica.previous_role = if index == primary {
                 NativeReplicaRole::Primary
-            } else if replacement.is_some() && replacement != Some(index) {
+            } else if self.removed.is_some()
+                || (replacement.is_some() && replacement != Some(index))
+            {
                 NativeReplicaRole::Secondary
             } else {
                 NativeReplicaRole::Idle
@@ -199,14 +256,20 @@ impl Recovery {
         let generation = config.generation()?;
         let mut descriptions = vec![None; 3];
         let mut replay = None;
-        for _ in 0..3 {
+        for _ in 0..self.completed.members.len() {
             let (stream, source) = listener.accept().await?;
             let index = config
                 .nodes
                 .iter()
                 .position(|p| source.ip() == *p.address.ip())
                 .context("foreign recovery source")?;
-            ensure!(links[index].is_none(), "duplicate recovery channel");
+            ensure!(
+                self.completed
+                    .members
+                    .contains_key(&config.nodes[index].identity.id)
+                    && links[index].is_none(),
+                "retired or duplicate recovery channel"
+            );
             let channel = wire::accept(stream, wire::Role::Fm, wire::deadline())
                 .await
                 .map_err(anyhow::Error::msg)?;
@@ -269,20 +332,12 @@ impl Recovery {
             .receive(wire::deadline())
             .await
             .map_err(anyhow::Error::msg)?
-            .context("admission replay deadline")?;
+            .context("configuration replay deadline")?;
         ensure!(
-            incoming.reply.is_none()
-                && links
-                    .iter()
-                    .all(|link| link.as_ref().is_some_and(Link::is_live)),
+            incoming.reply.is_none() && links.iter().flatten().all(Link::is_live),
             "lost a survivor before replay"
         );
-        state.restore_admission(
-            &self.completed,
-            descriptions.into_iter().flatten().collect(),
-            request,
-            &incoming.message,
-        )
+        state.restore_configuration(self, descriptions, request, &incoming.message)
     }
 }
 

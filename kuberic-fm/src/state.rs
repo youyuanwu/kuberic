@@ -239,6 +239,35 @@ enum ObservationDecision {
     LifecycleCompletion(Box<LifecycleCompletionProposal>),
 }
 
+impl NativeProposal {
+    pub fn removed_secondary(&self) -> Option<crate::RemovedSecondary> {
+        let NativeDecision::Observation(observation) = &self.decision else {
+            return None;
+        };
+        let ObservationDecision::AppHostLossCompletion(completion) = &observation.decision else {
+            return None;
+        };
+        let LossCompletion::Pair(termination) = &completion.loss else {
+            return None;
+        };
+        let replica = completion
+            .configuration
+            .configuration
+            .replicas
+            .0
+            .iter()
+            .find(|r| {
+                r.previous_role == NativeReplicaRole::Secondary
+                    && r.current_role == NativeReplicaRole::None
+                    && r.id == termination.placement.replica_id
+            })?;
+        Some(crate::RemovedSecondary {
+            termination: termination.clone(),
+            replication_endpoint: replica.replication_endpoint.clone(),
+        })
+    }
+}
+
 /// A shutdown decision frozen against completed Serving membership.
 #[derive(Clone, Debug, PartialEq)]
 #[must_use]
@@ -434,15 +463,21 @@ impl State {
         })
     }
 
-    pub(crate) fn restore_admission(
+    pub(crate) fn restore_configuration(
         &mut self,
-        completed: &CompletedConfiguration,
-        descriptions: Vec<NodeDescription>,
+        recovery: &crate::Recovery,
+        descriptions: Vec<Option<NodeDescription>>,
         request: DoReconfiguration,
         message: &Message,
     ) -> Result<()> {
+        let completed = &recovery.completed;
         ensure!(
-            self.phase() == Phase::Bootstrap && descriptions.len() == 3,
+            self.phase() == Phase::Bootstrap
+                && descriptions.len() == 3
+                && descriptions
+                    .iter()
+                    .zip(&self.config.nodes)
+                    .all(|(d, n)| d.is_some() == completed.members.contains_key(&n.identity.id)),
             "not a fresh recovery session"
         );
         let mut recovered = self.clone();
@@ -452,26 +487,46 @@ impl State {
             .iter()
             .position(|node| node.identity.id == completed.primary_node_id)
             .context("missing committed Primary")?;
-        recovered.node_up = descriptions.into_iter().map(Some).collect();
-        recovered.bootstrapped = [true; 3];
+        recovered.bootstrapped = std::array::from_fn(|index| descriptions[index].is_some());
+        recovered.node_up = descriptions;
         ensure!(
             recovered.native_action(recovered.primary, message)? == "DoReconfigurationReply",
-            "missing admission replay"
+            "missing configuration replay"
         );
         let (reply, owner) = decode_do_reconfiguration_reply(message)?;
-        let expected = Self::completion_membership(&request.configuration);
+        let mut expected = Self::completion_membership(&request.configuration);
+        if let Some(removed) = &recovery.removed {
+            let node = recovered
+                .node_up
+                .iter()
+                .position(Option::is_none)
+                .context("missing removed slot")?;
+            let mut unit = expected.unit.clone();
+            unit.current = request.configuration.unit.previous;
+            recovered.pair_loss = Some(PairLoss {
+                node,
+                unit,
+                report: None,
+                termination: Some(removed.termination.clone()),
+            });
+            recovered.disconnected[node] = true;
+            expected
+                .replicas
+                .0
+                .retain(|replica| replica.current_role.is_active());
+        }
         ensure!(
             owner == Owner::Fm
                 && reply.error == 0
                 && reply.unit == expected.unit
                 && reply.replicas == expected.replicas,
-            "replayed admission differs from stable inventory"
+            "replayed configuration differs from stable inventory"
         );
         recovered.configuration = Some(request);
         recovered.configured = Some(reply);
         ensure!(
             recovered.completed_configuration().as_ref() == Some(completed),
-            "replayed admission differs from committed membership"
+            "replayed configuration differs from committed membership"
         );
         recovered.record_completion(recovered.primary, "DoReconfigurationReply", message);
         *self = recovered;

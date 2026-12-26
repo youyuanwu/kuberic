@@ -16,7 +16,7 @@ pub(super) enum Events {
 
 pub(super) enum ParentUpdate {
     Peer(Update),
-    Owner(crate::Fm, i64),
+    Owner(crate::Fm, i64, Option<Placement>),
 }
 
 pub(super) struct Update {
@@ -96,8 +96,8 @@ impl Host {
                         };
                         match event {
                             ParentUpdate::Peer(update) => update,
-                            ParentUpdate::Owner(fm, epoch) => {
-                                self.handover.request(fm, epoch);
+                            ParentUpdate::Owner(fm, epoch, removed) => {
+                                self.handover.request(fm, epoch, removed);
                                 return Ok(());
                             }
                         }

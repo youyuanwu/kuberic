@@ -485,6 +485,15 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
     );
     let status = set.status.as_ref().context("missing accepted status")?;
     let cohort = status.cohort();
+    let recovery = if observation.fm.is_none()
+        && authority.projection().completed.is_some()
+        && allocation.spec.disposable_pairs
+    {
+        Some(kuberic_api::restart_recovery(set)?)
+    } else {
+        None
+    };
+    let removed = recovery.as_ref().and_then(|r| r.removed.as_ref());
     if let Some(cohort) = &cohort {
         if let Some(nodes) = crate::teardown::process_nodes(observation, cohort)? {
             ensure!(
@@ -521,7 +530,9 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
                 pod_spec_matches(actual, expected)
                     && pod.labels().get(NODE_ID) == Some(&allocation.nodes[index].node_id)
                     && pod.status.as_ref().is_none_or(|status| {
-                        !matches!(status.phase.as_deref(), Some("Failed" | "Succeeded"))
+                        (removed.is_some_and(|r| {
+                            r.termination.placement.identity.id == allocation.nodes[index].node_id
+                        }) || !matches!(status.phase.as_deref(), Some("Failed" | "Succeeded")))
                             && status.container_statuses.as_ref().is_none_or(|containers| {
                                 containers
                                     .iter()
@@ -651,8 +662,7 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
         }
     }
     let Some(report) = &observation.fm else {
-        if authority.projection().completed.is_some() && allocation.spec.disposable_pairs {
-            let recovery = kuberic_api::healthy_recovery(set)?;
+        if let Some(recovery) = recovery {
             let owner = &status
                 .native_authority
                 .as_ref()
@@ -665,7 +675,7 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
                         status.phase,
                         ControllerPhase::Configuring | ControllerPhase::Recovering
                     ),
-                "healthy recovery requires a committed fenced successor"
+                "recovery requires a committed fenced successor"
             );
             for (index, map) in observation.config_maps.iter().enumerate() {
                 ensure!(
@@ -679,6 +689,24 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
                 let pod = observation.pods[index]
                     .as_ref()
                     .context("missing survivor")?;
+                if let Some(removed) = recovery.removed.as_ref().filter(|r| {
+                    r.termination.placement.identity.id == allocation.nodes[index].node_id
+                }) {
+                    let exit = crate::processes::PodProcesses::confirmed_removal(
+                        pod,
+                        &cohort,
+                        status
+                            .pair_retirement
+                            .as_ref()
+                            .context("missing retirement")?,
+                        removed,
+                    )?;
+                    ensure!(
+                        observation.pair_exit.as_ref() == Some(&exit),
+                        "process owner lost removal evidence"
+                    );
+                    continue;
+                }
                 ensure!(
                     pod.status
                         .as_ref()
@@ -689,7 +717,7 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
                                     .state
                                     .as_ref()
                                     .is_some_and(|state| state.running.is_some()))),
-                    "healthy recovery requires all three live original containers"
+                    "recovery requires live containers for every survivor"
                 );
             }
             let disabled = resources::disabled_selector(set)?;

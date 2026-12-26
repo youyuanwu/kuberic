@@ -144,9 +144,16 @@ pub(super) async fn run(
                             && s.service_endpoint.is_none()
                     })
                 {
-                    let Ok(recovery) = kuberic_api::healthy_recovery(&set) else {
+                    let Ok(recovery) = kuberic_api::restart_recovery(&set) else {
                         continue;
                     };
+                    if !recovery
+                        .completed
+                        .members
+                        .contains_key(&launch.allocation.nodes[local].node_id)
+                    {
+                        continue;
+                    }
                     let mut fm = launch.allocation.fm.native().expect("validated FM");
                     fm.identity.instance = observed.instance;
                     fm.generation = observed.generation;
@@ -154,6 +161,7 @@ pub(super) async fn run(
                         .send(ParentUpdate::Owner(
                             fm,
                             recovery.completed.configuration_epoch,
+                            recovery.removed.map(|r| r.termination.placement),
                         ))
                         .await
                         .is_err()

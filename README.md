@@ -63,6 +63,8 @@ replaces the RA host and application together after verified container
 termination. It does not need a persistent local RA store.
 An additional [healthy FM restart](kuberic-operator/README.md#healthy-fm-restart)
 opt-in supports a single takeover after initial admission or the first completed pair repair.
+With a separate [removed Secondary restart](kuberic-operator/README.md#restart-after-secondary-removal)
+opt-in, two survivors can also resume repair before the failed Pod is deleted.
 
 ## Build and basic tests
 

@@ -50,6 +50,20 @@ This is not HA leader election, a rolling upgrade, repeated restart, or
 recovery during a configuration change. See the [recovery cut](../docs/replica-manager/reconfiguration.md#healthy-admitted-membership)
 and [KinD journey](../kuberic-kind-tests/README.md#healthy-fm-restart).
 
+## Restart after Secondary removal
+
+`--experimental-removed-secondary-restart` requires both flags above and
+the current generated CRD. It adds one restart point: the first Secondary
+has been removed from native membership, but its failed Pod and ConfigMap
+are still retained and no successor has been allocated. This is not a way
+to recover from an absent Pod, worker loss or an interrupted election.
+
+The new owner rechecks kubelet and supervisor evidence before claiming the
+next term. Both surviving Nodes must report the same completed two-member
+configuration. The Primary must replay its exact native removal reply before
+the controller can release the failed Pod and resume cold replacement.
+See the [replay contract](../docs/replica-manager/reconfiguration.md#completed-secondary-removal).
+
 ## Fixed-Node lifecycle
 
 Before new client publication, the reconciler commits the native-completed

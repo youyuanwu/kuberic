@@ -8,6 +8,17 @@ const PRIMARY_INCREMENT: i64 = 0x1_0000_0001;
 
 /// Only stable initial membership or one completed, deterministic pair repair.
 pub fn healthy_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
+    let recovery = restart_recovery(set)?;
+    ensure!(
+        recovery.removed.is_none(),
+        "healthy recovery requires three live pairs"
+    );
+    Ok(recovery)
+}
+
+/// Validate the parent only. A removed Secondary also requires independent
+/// revalidation of the retained Pod's termination by the process owner.
+pub fn restart_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
     let projection = validate_authority(set)?;
     let status = set.status.as_ref().context("missing accepted status")?;
     let cohort = status.cohort().context("missing recovery bindings")?;
@@ -21,6 +32,7 @@ pub fn healthy_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
             && matches!(
                 status.phase,
                 crate::ControllerPhase::Serving
+                    | crate::ControllerPhase::Restoring
                     | crate::ControllerPhase::Configuring
                     | crate::ControllerPhase::Recovering
             )
@@ -28,12 +40,50 @@ pub fn healthy_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
             && status.switchover.is_none()
             && status.teardown.is_none()
             && status.bootstrap_wait.is_none()
-            && projection.accepted.is_none()
-            && projection.repair.is_none()
-            && status.pair_retirement.is_none(),
+            && projection.accepted.is_none(),
         "FM recovery requires stable membership with no pending work"
     );
+    let config = cohort.fm_config()?;
+    let removed = match (projection.repair, &status.pair_retirement) {
+        (None, None) if status.phase != crate::ControllerPhase::Restoring => None,
+        (Some(repair), Some(retired)) => {
+            let replay = retired
+                .removal_replay
+                .as_ref()
+                .context("missing Secondary removal replay")?;
+            ensure!(
+                status.phase != crate::ControllerPhase::Serving
+                    && status.service_endpoint.is_none()
+                    && !retired.vacated
+                    && retired.removal_epoch == Some(completed.configuration_epoch)
+                    && retired
+                        .container_id
+                        .as_ref()
+                        .is_some_and(|id| !id.is_empty())
+                    && repair.successor.is_none(),
+                "restart requires a retained terminated Secondary before replacement"
+            );
+            let placement = config
+                .nodes
+                .iter()
+                .find(|p| p.identity.id == repair.node_id)
+                .context("missing removed placement")?;
+            Some(kuberic_fm::RemovedSecondary {
+                termination: kuberic_fm::PairTermination {
+                    deployment: config.deployment.clone(),
+                    partition: config.partition.clone(),
+                    placement: placement.clone(),
+                    configuration_epoch: repair.predecessor.configuration_epoch,
+                    host_pid: replay.host_pid,
+                    application_pid: replay.application_pid,
+                },
+                replication_endpoint: replay.replication_endpoint.clone(),
+            })
+        }
+        _ => anyhow::bail!("incomplete recovery lineage"),
+    };
     let recovery = kuberic_fm::Recovery {
+        removed,
         completed,
         names: cohort
             .allocation
@@ -42,7 +92,6 @@ pub fn healthy_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
             .map(|node| node.pod_name.clone())
             .collect(),
     };
-    let config = cohort.fm_config()?;
     recovery.validate(&config)?;
     if let Some(fresh) = config.nodes.iter().find(|n| n.identity.instance > 1) {
         let expected = kuberic_fm::next_replica_identity(
@@ -468,7 +517,9 @@ fn validate_pairs(
             && old.replica.replica_id == repair.predecessor.replica_id
             && old.replica.replica_instance == repair.predecessor.replica_instance
             && if loss {
-                retired.removal_epoch.is_none() && !retired.vacated
+                retired.removal_epoch.is_none()
+                    && retired.removal_replay.is_none()
+                    && !retired.vacated
             } else {
                 retired.removal_epoch.is_some()
                     && retired.removal_epoch == status.configuration_epoch

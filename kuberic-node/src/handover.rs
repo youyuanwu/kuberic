@@ -10,7 +10,7 @@ use crate::{err, ra, Config, Fm, Host, Incoming, Node, Result};
 pub(super) enum Handover {
     #[default]
     Original,
-    Requested(Fm, i64),
+    Requested(Fm, i64, Option<crate::Placement>),
     Connecting(tokio::task::JoinHandle<Result<Link>>),
     Negotiating,
     Updated,
@@ -20,9 +20,9 @@ pub(super) enum Handover {
 }
 
 impl Handover {
-    pub fn request(&mut self, successor: Fm, epoch: i64) {
+    pub fn request(&mut self, successor: Fm, epoch: i64, removed: Option<crate::Placement>) {
         if matches!(self, Self::Original) {
-            *self = Self::Requested(successor, epoch);
+            *self = Self::Requested(successor, epoch, removed);
         }
     }
 
@@ -65,7 +65,7 @@ impl Handover {
                 let retained = state
                     .reconfiguration
                     .as_ref()
-                    .ok_or("missing original admission")?;
+                    .ok_or("missing completed configuration")?;
                 if snapshot.fenced
                     || retained.stage != ra::ConfigurationStage::Complete
                     || retained.request != body.configuration
@@ -73,7 +73,8 @@ impl Handover {
                     || generation != config.generation()?
                 {
                     return Err(
-                        "candidate request is not an exact replay of completed admission".into(),
+                        "candidate request is not an exact replay of completed configuration"
+                            .into(),
                     );
                 }
                 *self = Self::Active;
@@ -87,7 +88,8 @@ impl Handover {
 impl Host {
     pub(super) async fn advance_handover(&mut self) {
         match &mut self.handover {
-            Handover::Requested(successor, epoch) => {
+            Handover::Requested(successor, epoch, removed) => {
+                let removed = removed.clone();
                 let epoch = *epoch;
                 let successor = successor.clone();
                 let node = self.node.as_ref().expect("started Node");
@@ -97,7 +99,7 @@ impl Host {
                 {
                     return;
                 }
-                if let Err(error) = self.start_handover(successor, epoch) {
+                if let Err(error) = self.start_handover(successor, epoch, removed.as_ref()) {
                     self.fm_loss = Some(error);
                     self.handover = Handover::Blocked;
                     if let Some(link) = self.fm.take() {
@@ -122,7 +124,12 @@ impl Host {
         }
     }
 
-    fn start_handover(&mut self, successor: Fm, epoch: i64) -> Result<()> {
+    fn start_handover(
+        &mut self,
+        successor: Fm,
+        epoch: i64,
+        removed: Option<&crate::Placement>,
+    ) -> Result<()> {
         let node = self.node.as_ref().expect("started Node");
         let snapshot = node.snapshot(self.config.partition_id()?.guid.0);
         let state = snapshot.committed.ok_or("missing stable replica")?;
@@ -143,10 +150,23 @@ impl Host {
             || completed.error != 0
             || state.body.unit.current.configuration != epoch
             || completed.request.unit.current != state.body.unit.current
-            || self
-                .peers
-                .iter()
-                .any(|p| !p.link.as_ref().is_some_and(Link::is_live))
+            || removed.is_some_and(|lost| {
+                !self.peers.iter().any(|p| &p.placement == lost)
+                    || !completed.secondary_loss
+                    || !completed.request.replicas.0.iter().any(|r| {
+                        lost.identity.native().is_ok_and(|node| node == r.node)
+                            && r.id == lost.replica_id
+                            && r.instance == lost.replica_instance
+                            && r.previous_role == NativeReplicaRole::Secondary
+                            && r.current_role == NativeReplicaRole::None
+                            && !r.up
+                            && r.state == NativeReplicaState::Dropped
+                    })
+            })
+            || self.peers.iter().any(|p| {
+                let expected_live = Some(&p.placement) != removed;
+                p.link.as_ref().is_some_and(Link::is_live) != expected_live
+            })
         {
             return Err("FM recovery requires the quiescent committed membership".into());
         }

@@ -315,7 +315,8 @@ async fn drive(
             recovery.negotiate(config, &listener, links, state),
         )
         .await
-        .context("healthy FM recovery deadline")??;
+        .context("FM recovery deadline")??;
+        // Keep any removed slot closed until the accepted replacement event.
         admitted.fill(true);
     }
     tokio::pin!(shutdown);

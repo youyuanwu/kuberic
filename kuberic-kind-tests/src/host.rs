@@ -422,6 +422,7 @@ impl Cluster {
         let mut node_access_verified = false;
         let mut restart = None;
         let mut recovered = false;
+        let missing = scenario == Scenario::RemovedSecondaryFmRestart;
         loop {
             let job: Value = serde_json::from_str(
                 &self.kubectl(&["-n", namespace, "get", "job", "driver", "-o", "json"])?,
@@ -464,7 +465,7 @@ impl Cluster {
                             && restart.is_none()
                         {
                             let cohort = serde_json::from_value(event["cohort"].clone())?;
-                            restart = Some(self.pair_processes(namespace, &cohort, 1)?);
+                            restart = Some(self.pair_processes(namespace, &cohort, 1, missing)?);
                             let operator = self.operator_uid(namespace, 0)?;
                             ensure!(
                                 original_operator
@@ -489,6 +490,13 @@ impl Cluster {
                                 "not the owned operator"
                             );
                             self.kubectl(&[&cmd[..], &["/bin/kill", "-KILL", &pid]].concat())?;
+                            if missing {
+                                self.apply(&json!({
+                                    "apiVersion":"rbac.authorization.k8s.io/v1", "kind":"Role",
+                                    "metadata":{"namespace":namespace,"name":"kuberic-operator"},
+                                    "rules":kuberic_operator::deploy::role_rules()
+                                }))?;
+                            }
                         } else if scenario.restarts_fm()
                             && event["event"] == "restart_complete"
                             && !recovered
@@ -496,7 +504,7 @@ impl Cluster {
                             let cohort = serde_json::from_value(event["cohort"].clone())?;
                             ensure!(
                                 restart.as_ref()
-                                    == Some(&self.pair_processes(namespace, &cohort, 2)?),
+                                    == Some(&self.pair_processes(namespace, &cohort, 2, missing)?),
                                 "operator restart changed original processes"
                             );
                             self.apply(&json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"namespace":namespace,"name":"host-restored-2"},
@@ -752,9 +760,13 @@ impl Cluster {
         namespace: &str,
         cohort: &kuberic_operator::FrozenCohort,
         generation: i64,
+        missing: bool,
     ) -> Result<Vec<Value>> {
         let mut processes = Vec::new();
         for (index, node) in cohort.allocation.nodes.iter().enumerate() {
+            if missing && index == 0 {
+                continue;
+            }
             self.original_pod(namespace, cohort, index)?;
             let status: Value = serde_json::from_str(&self.kubectl(&[
                 "-n",
@@ -778,16 +790,28 @@ impl Cluster {
                     && status["generations"]["pending_uploads"] == 0
                     && status["host_replacement_count"] == 0
                     && status["control_unknown"] == false
-                    && status["peers_connected"] == 2
+                    && status["peers_connected"] == if missing && generation == 1 { 1 } else { 2 }
                     && status["fm_connected"] == true,
                 "incomplete FM fence: {status}"
             );
+            if missing {
+                ensure!(
+                    status["replica_epoch"]["data_loss"] == 1
+                        && status["replica_epoch"]["configuration"]
+                            == 0x1_0000_0002_i64 + generation,
+                    "unexpected removal or readmission epoch: {status}"
+                );
+            }
             processes.push(json!([
                 status["application_pid"],
                 status["runtime_root"],
                 status["replica_id"],
                 status["replica_instance"],
-                status["replica_epoch"]
+                if missing {
+                    Value::Null
+                } else {
+                    status["replica_epoch"].clone()
+                }
             ]));
         }
         Ok(processes)
@@ -836,7 +860,7 @@ impl Cluster {
                 .context("post-handoff lost role")?
         } else {
             (scenario != Scenario::PrimaryAppFailover && !scenario.disposable_pairs())
-                || (scenario == Scenario::SecondaryRepairedFmRestart && event["cycle"] == 0)
+                || (scenario.secondary_first() && event["cycle"] == 0)
         };
         let cohort: kuberic_operator::FrozenCohort =
             serde_json::from_value(event["cohort"].clone())?;
@@ -1202,6 +1226,9 @@ fn scenario_resources(
         Scenario::PrimaryAppFailover => vec!["run", "--primary-app-failover"],
         Scenario::DisposablePairs => vec!["run", "--disposable-pairs"],
         Scenario::HealthyFmRestart => vec!["run", "--disposable-pairs", "--healthy-fm-restart"],
+        Scenario::RemovedSecondaryFmRestart => {
+            vec!["run", "--disposable-pairs", "--after-secondary-removal"]
+        }
         Scenario::RepairedFmRestart | Scenario::SecondaryRepairedFmRestart => vec![
             "run",
             "--disposable-pairs",
@@ -1274,6 +1301,27 @@ fn scenario_resources(
     if !scripted {
         let mut installation = kuberic_operator::deploy::installation(namespace, image)?;
         if scenario.disposable_pairs() {
+            if scenario == Scenario::RemovedSecondaryFmRestart {
+                // Keep the failed Pod and its crash evidence until the original
+                // operator is gone. No fault-injection hook in the operator.
+                let role = installation["items"]
+                    .as_array_mut()
+                    .context("installation")?
+                    .iter_mut()
+                    .find(|item| item["kind"] == "Role")
+                    .context("operator role")?;
+                for rule in role["rules"].as_array_mut().context("operator rules")? {
+                    if rule["resources"]
+                        .as_array()
+                        .is_some_and(|resources| resources.iter().any(|r| r == "pods"))
+                    {
+                        rule["verbs"]
+                            .as_array_mut()
+                            .context("Pod verbs")?
+                            .retain(|v| v != "delete");
+                    }
+                }
+            }
             let deployment = installation["items"]
                 .as_array_mut()
                 .context("installation")?
@@ -1281,7 +1329,14 @@ fn scenario_resources(
                 .find(|item| item["kind"] == "Deployment")
                 .context("missing operator")?;
             deployment["spec"]["template"]["spec"]["containers"][0]["args"] =
-                if scenario.restarts_fm() {
+                if scenario == Scenario::RemovedSecondaryFmRestart {
+                    json!([
+                        "run",
+                        "--experimental-disposable-pairs",
+                        "--experimental-healthy-fm-restart",
+                        "--experimental-removed-secondary-restart"
+                    ])
+                } else if scenario.restarts_fm() {
                     json!([
                         "run",
                         "--experimental-disposable-pairs",

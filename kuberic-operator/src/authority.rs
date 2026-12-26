@@ -108,15 +108,27 @@ impl<'a> AuthorityView<'a> {
                         node_id: receipt.placement.identity.id.clone(),
                         predecessor: cohort.bindings[index].clone(),
                         removal_epoch: None,
+                        removal_replay: None,
                         vacated: false,
                     }));
                 }
                 if let Some(completed) = &proposal.after().completed {
                     if completed.members.len() == 2 {
-                        next.pair_retirement
+                        let retired = next
+                            .pair_retirement
                             .as_mut()
-                            .context("missing confirmed predecessor")?
-                            .removal_epoch = Some(completed.configuration_epoch);
+                            .context("missing confirmed predecessor")?;
+                        retired.removal_epoch = Some(completed.configuration_epoch);
+                        if let Some(removed) = proposal
+                            .removed_secondary()
+                            .filter(|_| retired.container_id.is_some())
+                        {
+                            retired.removal_replay = Some(kuberic_api::RemovalReplay {
+                                replication_endpoint: removed.replication_endpoint,
+                                host_pid: removed.termination.host_pid,
+                                application_pid: removed.termination.application_pid,
+                            });
+                        }
                     } else if proposal.after().repair.is_none() {
                         next.pair_retirement = None;
                     }

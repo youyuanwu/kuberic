@@ -3,6 +3,8 @@
 **Status: fresh-lifetime authority implemented; general recovery remains proposed.**
 The [schema 2 healthy restart cut](replica-manager/reconfiguration.md#healthy-admitted-membership)
 uses a checked native replay for initial admission or the first completed pair repair.
+The [two-survivor exception](replica-manager/reconfiguration.md#completed-secondary-removal)
+requires the failed Secondary's Pod and its committed removal record.
 The CRD now carries versioned C/T/repair and owner authority, initialized by
 allocation CAS and checked before reconciler-controlled native acceptance.
 This specifies the storage contract for the

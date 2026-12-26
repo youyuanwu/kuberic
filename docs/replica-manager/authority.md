@@ -30,9 +30,14 @@ replica identity alongside the Pod UID, ConfigMap UID, IP and control port.
    it directly from the named parent. The final three-member
    completion clears the outstanding retirement.
 
-This is a live-owner protocol. The deployed backend additionally checks the
+The deployed backend additionally checks the
 running and terminated container IDs and retains `pairRetirement.containerId`
-in the loss CAS. Pod names or PIDs alone never establish termination.
+in the loss CAS. On completed Secondary removal, `removalReplay` records the
+dropped replica's replication endpoint and the two supervisor-reported PIDs.
+The endpoint is absent from stable survivor inventory. The PIDs are only
+cross-checks against the retained crash report, never proof of termination.
+The local supervisor does not write this record. Older records without it
+cannot authorize [two-survivor replay](reconfiguration.md#completed-secondary-removal).
 
 ## Proposed durable state
 
