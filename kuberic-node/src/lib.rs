@@ -88,6 +88,7 @@ struct Host {
     peers: Vec<Peer>,
     fm: Option<Link>,
     fm_incoming: Option<Incoming>,
+    add_replica_submissions: u64,
     fm_loss: Option<String>,
     node: Option<Node>,
     store: Option<Arc<Store>>,
@@ -170,6 +171,7 @@ impl Host {
             peers,
             fm: None,
             fm_incoming: None,
+            add_replica_submissions: 0,
             fm_loss: None,
             node: None,
             store: None,
@@ -249,7 +251,7 @@ impl Host {
         let state = snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.committed.as_ref());
-        let status = serde_json::json!({
+        let mut status = serde_json::json!({
             "schema_version": 1, "protocol_profile": match self.lifetime {
                 Lifetime::FixedNode => "external-fm-volatile-configured-v1",
                 Lifetime::DisposablePair => "external-fm-volatile-pair-v2",
@@ -310,6 +312,25 @@ impl Host {
             "control_error": self.control_error(),
             "error": self.error.as_deref().or(self.control_error()), "cleanup": outcome,
         });
+        if let (Some(node), Some(state)) = (&self.node, state) {
+            status["fm_quiescent"] = self.adapter.fm_quiescent(node).into();
+            status["add_replica_submissions"] = self.add_replica_submissions.into();
+            status["remote_builds"] = state.remote_idles.iter().filter_map(|remote| {
+                let request = remote.fm_request.as_ref()?;
+                if request.unit != state.body.unit {
+                    return None;
+                }
+                let build = remote.build.as_ref()?;
+                let reply = remote.add_reply();
+                Some(serde_json::json!({
+                    "replica_id": request.replica.id, "replica_instance": request.replica.instance,
+                    "epoch": request.unit.current, "result": build.result,
+                    "queued_replies": self.adapter.replies().iter().filter(|item| {
+                        matches!(&item.effect, ra::Effect::AddReplicaReply(body) if Some(body) == reply.as_ref())
+                    }).count(),
+                }))
+            }).collect();
+        }
         let bytes = serde_json::to_vec(&status).map_err(err)?;
         if bytes.len() > fube_node::control::MAX_BODY_BYTES {
             return Err("Node status exceeds 64 KiB".into());
@@ -640,6 +661,10 @@ impl Host {
                 match self.ingress.fm_incoming(node, link, &incoming, stopping)? {
                     Admission::Retained => self.fm_incoming = Some(incoming),
                     Admission::Submitted(acknowledgement) => {
+                        if incoming.action()? == "AddReplica" {
+                            self.add_replica_submissions =
+                                self.add_replica_submissions.saturating_add(1);
+                        }
                         if let Some(acknowledgement) = acknowledgement {
                             self.adapter.track_acknowledgement(acknowledgement)?;
                         }

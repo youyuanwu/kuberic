@@ -31,6 +31,15 @@ fn secondary_repaired_fm_restart_preserves_primary_then_promotes_the_replacement
 
 #[test]
 #[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn active_copy_fm_restart_retains_unsent_reply_and_blocks_admission() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::ActiveCopyFmRestart)
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
 fn build_fm_restart_replays_completed_copy_before_admission() {
     Cluster::from_env()
         .unwrap()

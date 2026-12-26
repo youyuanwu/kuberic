@@ -381,6 +381,9 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                         "cycle": cycle, "victim": victim, "primary_endpoint": previous_endpoint
                     })
                 );
+                if scenario == Scenario::ActiveCopyFmRestart {
+                    return interrupted_copy(&sets, &services, &started, &cohort).await;
+                }
                 if fixed_secondary {
                     println!(
                         "{}",
@@ -800,6 +803,119 @@ pub async fn run(scenario: Scenario) -> Result<()> {
         })
     );
     Ok(())
+}
+
+async fn interrupted_copy(
+    sets: &Api<KubericSet>,
+    services: &Api<Service>,
+    started: &KubericSet,
+    original: &kuberic_operator::FrozenCohort,
+) -> Result<()> {
+    let uid = &original.allocation.resource_uid;
+    let name = started.name_any();
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let mut before: Option<kuberic_operator::KubericSetStatus> = None;
+    let mut recovering = false;
+    loop {
+        let current = sets.get(&name).await?;
+        let status = current.status.as_ref().context("missing repair status")?;
+        let native = status
+            .native_authority
+            .as_ref()
+            .context("missing authority")?;
+        let cohort = status.cohort().context("missing repair cohort")?;
+        ensure!(
+            current.uid().as_ref() == Some(uid) && cohort.allocation == original.allocation,
+            "copy interruption changed the set"
+        );
+        if let Some(baseline) = &before {
+            let old = baseline
+                .native_authority
+                .as_ref()
+                .context("missing original owner")?;
+            ensure!(
+                status.cohort() == baseline.cohort()
+                    && status.configuration_epoch == baseline.configuration_epoch
+                    && status.primary_node_id == baseline.primary_node_id
+                    && native.members == old.members
+                    && native.accepted.is_none()
+                    && native.repair == old.repair
+                    && status.pair_retirement == baseline.pair_retirement,
+                "copy interruption changed membership or admitted the Idle: {status:?}"
+            );
+            if native.owner != old.owner {
+                ensure!(
+                    native.owner.holder_id != old.owner.holder_id
+                        && kuberic_api::successor_of(&native.owner, &cohort.allocation.fm)
+                        && status.service_endpoint.is_none()
+                        && matches!(
+                            status.phase,
+                            ControllerPhase::Configuring
+                                | ControllerPhase::Recovering
+                                | ControllerPhase::Blocked
+                        ),
+                    "unexpected takeover during copy: {status:?}"
+                );
+                if status.phase != ControllerPhase::Configuring {
+                    let service = services.get(&resources::write_service_name(&name)).await?;
+                    ensure!(
+                        service.spec.context("client Service")?.selector
+                            == Some(resources::disabled_selector(&current)?),
+                        "client routing enabled during copy recovery"
+                    );
+                    if status.phase == ControllerPhase::Blocked {
+                        let expected = format!(
+                            "Primary {} did not connect for build replay",
+                            original.allocation.nodes[1].node_id
+                        );
+                        ensure!(
+                            recovering
+                                && status
+                                    .reason
+                                    .as_ref()
+                                    .is_some_and(|s| s.contains(&expected)),
+                            "unexpected copy recovery refusal: {status:?}"
+                        );
+                        println!(
+                            "{}",
+                            serde_json::json!({"event":"copy_restart_blocked", "set_uid":uid, "cohort":cohort, "reason":status.reason})
+                        );
+                        return Ok(());
+                    }
+                    if !recovering {
+                        println!(
+                            "{}",
+                            serde_json::json!({"event":"copy_release_ready","set_uid":uid,"cohort":cohort})
+                        );
+                        recovering = true;
+                    }
+                }
+            }
+        } else if cohort.bindings[0] != original.bindings[0] {
+            ensure!(
+                status.phase == ControllerPhase::Restoring
+                    && status.configuration_epoch == Some(0x1_0000_0003)
+                    && native.members.len() == 2
+                    && native.accepted.is_none()
+                    && status.primary_node_id.as_deref()
+                        == Some(&original.allocation.nodes[1].node_id)
+                    && kuberic_api::restart_recovery(&current)?
+                        .pending_build
+                        .is_some(),
+                "unexpected initial copy authority: {status:?}"
+            );
+            before = Some(status.clone());
+            println!(
+                "{}",
+                serde_json::json!({"event":"restart_ready","set_uid":uid,"cohort":cohort})
+            );
+        }
+        ensure!(
+            Instant::now() < deadline && status.phase != ControllerPhase::Blocked,
+            "copy restart did not reach the expected refusal: {status:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 async fn await_host_restoration(

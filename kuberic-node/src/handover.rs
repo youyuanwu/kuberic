@@ -219,13 +219,33 @@ impl Handover {
 impl Host {
     pub(super) async fn advance_handover(&mut self) {
         match &mut self.handover {
-            Handover::Requested(_, _) => {
-                let node = self.node.as_ref().expect("started Node");
+            Handover::Requested(_, recovery) => {
+                let node = self.node.as_mut().expect("started Node");
+                // drive() can have just produced an old-session reply. Capture
+                // it before checking the adapter, not after changing owners.
+                self.adapter.capture(node);
                 if !self.adapter.fm_quiescent(node)
                     || self.upload.is_pending()
                     || self.fm_incoming.is_some()
                 {
                     return;
+                }
+                if let Some(pair) = &recovery.pending_build {
+                    if self.config.node.identity.id == recovery.expected.primary_node_id {
+                        let partition = self.config.partition_id().expect("validated partition");
+                        let target = pair.replacement.identity.native().expect("validated peer");
+                        let snapshot = node.snapshot(partition.guid.0);
+                        if !snapshot.committed.as_ref().is_some_and(|state| {
+                            state.remote_idle(&target).is_some_and(|remote| {
+                                remote
+                                    .fm_request
+                                    .as_ref()
+                                    .is_some_and(|request| completed_build(remote, request))
+                            })
+                        }) {
+                            return;
+                        }
+                    }
                 }
                 let Handover::Requested(successor, recovery) = std::mem::take(&mut self.handover)
                 else {

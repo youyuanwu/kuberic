@@ -26,7 +26,9 @@ Nested Cargo builds use `target/kind-fixtures`, or `$CARGO_TARGET_DIR/kind-fixtu
 when an explicit target directory is set, separate from the outer test
 runner's lock. Image staging uses that same target root. Only staged executables and sample manifests enter Docker's
 build context. Each scenario gets its own namespace, service account, Role,
-RoleBinding and non-restarting driver Job. Successful namespaces are deleted.
+RoleBinding and non-restarting driver Job. Successful lifecycle namespaces
+are deleted. The [active-copy refusal](#restart-during-active-copy) retains
+its blocked set until the owned cluster is deleted.
 The default kubeconfig, existing clusters and mismatched ownership receipts
 are rejected; Kubernetes commands always specify kubeconfig and context.
 
@@ -99,6 +101,23 @@ operator and restores the normal Role. The driver checks the retirement,
 two-member configuration, successor term and single admission epoch. The
 host compares survivor PIDs, runtime roots, roles and endpoints. A subsequent
 Primary host crash must promote the rebuilt member without losing writes.
+
+## Restart during active copy
+
+`active_copy_fm_restart` uses the build-restart flag but expects a safe
+refusal. The host holds the sample Primary's copy-state stream, crashes a
+Secondary and waits for the new Idle's actual build. It kills the operator
+and releases the stream only after the original FM disconnects and the
+successor withdraws routing. The original copy must finish with exactly one
+unsent reply. The host compares process identities, roles, epochs and
+`AddReplica` submission counts, and checks that only the Idle and surviving
+Secondary completed the new generation handshake.
+
+This journey waits for the recovery deadline. The driver requires `Blocked`
+with the missing Primary identified and the original two-member authority
+intact. It does not remove finalizers or claim normal teardown. Run
+`just delete-kind-cluster` after qualification to dispose of the namespace
+and its processes.
 
 ## Restart after build completion
 

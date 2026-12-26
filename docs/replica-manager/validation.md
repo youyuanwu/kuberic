@@ -132,6 +132,10 @@ in the current fixed-Node profile or evidence that an RA store is required.
   It restarts the operator, checks the committed Primary and both surviving
   processes, and requires one admission followed by successful promotion of
   the rebuilt member and further writes.
+- [x] **FM exit during active copy (refusal only):** [KinD](../../kuberic-kind-tests/README.md#restart-during-active-copy)
+  holds the Primary's copy-state enumeration across restart. Completion
+  leaves an unsent reply on the fenced session. No additional `AddReplica`
+  submission, vote, new allocation or client routing is allowed.
 - [x] **Build completed before admission intent:** [KinD](../../kuberic-kind-tests/README.md#restart-after-build-completion)
   rejects the first `admitRepair` write after Primary replacement. The
   successor must recover the build result, admit that Idle once and
@@ -156,6 +160,42 @@ in the current fixed-Node profile or evidence that an RA store is required.
   independent of RAP and RA control, would allow a deterministic test.
   This is a fixture gap, not an established election defect.
 
+### Unsent build reply at handover
+
+Reproduced on fube `667565267f1438e25f47dab834b7d9887159c93b` with
+`active_copy_fm_restart`. Remove Secondary 10, retain Primary 20 and
+Secondary 30 at epoch `1:4294967299`, and bind replica 31/31 on Node
+incarnation 2. Hold the Primary's real `get_copy_state` stream, kill FM 1,
+then release it after FM 2 withdraws routing and the old link closes.
+
+The expected recovery is to finish the original build once and prove its
+result to FM 2 before admission. Instead, the Idle and Secondary finish
+generation 2 uploads, but the Primary stays on generation 1. Its RA
+records result 0 and the adapter holds **one** matching `AddReplicaReply`.
+The [RA](../../fube/crates/libs/fube-ra/src/peer.rs) can replay that success,
+but the [adapter](../../fube/crates/libs/fube-node/src/control/mod.rs)
+exposes the queue read-only and `resume_fm_after_quiescence` rejects it.
+This is not a missing application checkpoint. Kuberic cannot safely
+retire that transport obligation with the current public API.
+
+**Upstream proposal for review, not implemented:** add an opt-in adapter
+operation to retire exactly one unsent successful build reply on a fenced,
+closed predecessor link. Require the exact predecessor FM session, partition,
+epoch, original request and matching committed `RemoteIdle::add_reply()`.
+Check that execution and every other obligation have drained. Refuse pending
+or failed builds, removal, mismatches, duplicate replies or unrelated work
+without mutating the queue. Retire only the obsolete delivery; preserve
+the RA result, do not fabricate an ACK and do not send it on the new link.
+Normal generation negotiation, LFUM and exact request replay still apply.
+This would be additive, with no Kubernetes dependencies, wire changes,
+new persisted records or relaxation of ordinary quiescence.
+
+First test the adapter with an unsent reply and each refusal above, then
+prove the successor's identical request emits only the retained reply,
+never `BuildIdle`. After an approved pin update, rerun the held-copy
+journey requiring one admission, promotion, acknowledged data and normal
+teardown. Keep a pending-copy refusal test.
+
 ## Interruption matrix
 
 Inject each failure before and after the named boundary. A safe refusal
@@ -170,6 +210,7 @@ a successful availability test.
 | FM status write commits but response is lost | Reread and reuse the exact accepted epoch and identities. No duplicate allocation. |
 | Peer connection lost, old process alive | Keep unaffected links usable. No inference of death or permission to rebind. |
 | Build completes but reply is lost | Require matching replay or observation before admitting that Idle; a new Idle cannot inherit completion. |
+| FM exits while copy is active | Preserve the original build and its reply ownership. Block if the Primary cannot drain the old session. |
 | Replacement fails before admission | Do not count its vote or reuse its identity. Block further allocation until retirement and a new allocation fence are defined. |
 | B.1 loses volatile state after A.1+B.1 acknowledge X; A.1 then disappears | B.2+C.1 must not elect a Primary or claim X survived. |
 | FM dies after promotion, before C is committed | Recover the exact result from original participants or block. A role label alone is insufficient. |

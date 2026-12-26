@@ -68,9 +68,21 @@ pub(crate) fn plan(observation: &Observation, settings: &Settings) -> Result<Opt
     admitted(observation, allocation)?;
     let report = observation.fm.as_ref().context("missing live pair FM")?;
     report.primary_index()?;
+    if status.phase == crate::ControllerPhase::Blocked {
+        return Ok(Some(Plan::Blocked(
+            status
+                .reason
+                .clone()
+                .context("blocked pair status has no reason")?,
+        )));
+    }
+    if status.phase == crate::ControllerPhase::Recovering {
+        if let Some(error) = &report.status.error {
+            anyhow::bail!("pair FM recovery failed: {error}");
+        }
+    }
     ensure!(
         set.finalizers().iter().any(|v| v == resources::FINALIZER)
-            && status.phase != crate::ControllerPhase::Blocked
             && status
                 .native_authority
                 .as_ref()

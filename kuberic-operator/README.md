@@ -85,6 +85,14 @@ Only then can normal repair commit the admission intent and serve through
 the two-member quorum. An opened Idle or active copy is insufficient; see
 the [replay contract](../docs/replica-manager/reconfiguration.md#completed-build-before-admission).
 
+If the operator exits **during** copy, the original build can finish with
+its reply still queued on the disconnected Primary. The successor cannot
+adopt that reply. A missing Primary connection at the recovery deadline
+leaves the set `Blocked` and routing disabled. In the Primary's local
+`status.json`, check `fm_instance`, `fm_quiescent` and `remote_builds`:
+`result: 0` with `queued_replies: 1` means successful copy, not admission.
+These diagnostics are not a recovery store.
+
 ## Restart before the admission status commit
 
 `--experimental-admission-restart` requires `--experimental-healthy-fm-restart`,

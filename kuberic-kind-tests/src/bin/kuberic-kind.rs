@@ -35,6 +35,8 @@ enum Operation {
         admission_restart: bool,
         #[arg(long, requires = "disposable_pairs", conflicts_with_all = ["healthy_fm_restart", "after_secondary_removal", "after_primary_removal", "admission_restart"])]
         build_restart: bool,
+        #[arg(long, requires = "build_restart")]
+        active_copy: bool,
         #[arg(long, conflicts_with_all = ["early_delete", "staggered_shutdown", "primary_app_failover", "secondary_app_repair", "hold_copy", "switchover", "node_authority"])]
         disposable_pairs: bool,
         #[arg(long, conflicts_with_all = ["staggered_shutdown", "primary_app_failover", "secondary_app_repair"])]
@@ -115,6 +117,7 @@ async fn main() -> Result<()> {
             after_primary_removal,
             admission_restart,
             build_restart,
+            active_copy,
             disposable_pairs,
             early_delete,
             staggered_shutdown,
@@ -124,7 +127,9 @@ async fn main() -> Result<()> {
             switchover,
             node_authority,
         } => {
-            let scenario = if build_restart {
+            let scenario = if active_copy {
+                Scenario::ActiveCopyFmRestart
+            } else if build_restart {
                 Scenario::BuildFmRestart
             } else if admission_restart {
                 Scenario::AdmissionFmRestart

@@ -233,13 +233,15 @@ T but its final status write was interrupted. Restart during active build
 or activation, after candidate redirection or multiple repairs, or during
 switchover or teardown remains unsupported.
 
-**Next: qualify an interruption during active copy.** Hold the native copy
-barrier across operator exit. Prove no second `BuildIdle` can run and no
-Idle can vote while the original copy is unresolved. Determine whether
-completion can drain after disconnect or an unsent report remains owned by
-the old session. The
-[control adapter](../../fube/crates/libs/fube-node/src/control/mod.rs)
-requires quiescence; do not bypass it or discard pending work to reconnect.
+**Active copy: refusal qualified.** The original build can finish after
+disconnect but its unsent reply prevents Primary handover. Review the
+[narrow adapter proposal](validation.md#unsent-build-reply-at-handover)
+before changing fube. Do not relax quiescence in Kuberic.
+
+**Next: interrupt native activation.** Hold the replacement's role change
+after `admitRepair` is committed. Check the actual intermediate views and
+retained obligations after FM loss. Preserve C and T and keep routing
+disabled unless every participant proves the exact completed result.
 
 ## Later phases
 

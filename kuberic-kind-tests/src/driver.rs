@@ -142,6 +142,41 @@ pub fn copy_barrier(
         cohort.allocation.spec.service.application_type,
         cohort.allocation.spec.service.application_number,
     ));
+    if cohort.allocation.spec.disposable_pairs {
+        ensure!(
+            status["replica_role"] == 4 && node_index == cohort.fm_config()?.primary_index()?,
+            "copy-state barrier requires the original Primary"
+        );
+        let held = work.join("local-copy-state.held");
+        let retired = work.join("local-copy-state.retired");
+        let gate = work.join("local-copy-state.block");
+        if hold {
+            ensure!(
+                !held.exists() && !retired.exists() && !gate.exists(),
+                "stale copy-state barrier"
+            );
+            std::fs::write(&gate, b"hold original provider stream")?;
+        } else if release {
+            ensure!(
+                held.exists()
+                    && !retired.exists()
+                    && status["fm_connected"] == false
+                    && status["fm_instance"] == 1,
+                "copy did not span the original FM disconnect"
+            );
+            std::fs::write(
+                work.join("local-copy-state.release"),
+                b"finish original provider stream",
+            )?;
+            std::fs::remove_file(gate)?;
+        }
+        return Ok(serde_json::json!({
+            "event": "copy_barrier", "set_uid": cohort.allocation.resource_uid,
+            "pod_uid": cohort.bindings[node_index].pod_uid, "node_index": node_index,
+            "held": held.exists() && !retired.exists(), "status": status,
+            "retired": std::fs::read_to_string(retired).ok(),
+        }));
+    }
     let controls = std::path::Path::new(COPY_CONTROL_ROOT);
     let flag = controls.join(format!("copy-{}", config.node.address.ip()));
     if hold {

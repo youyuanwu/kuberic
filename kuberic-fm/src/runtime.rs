@@ -315,7 +315,20 @@ async fn drive(
             recovery.negotiate(config, &listener, links, state),
         )
         .await
-        .context("FM recovery deadline")??;
+        .with_context(|| {
+            if recovery.pending_build.is_some()
+                && config.nodes.iter().zip(links.iter()).any(|(node, link)| {
+                    node.identity.id == recovery.expected.primary_node_id && link.is_none()
+                })
+            {
+                format!(
+                    "FM recovery deadline: Primary {} did not connect for build replay",
+                    recovery.expected.primary_node_id
+                )
+            } else {
+                "FM recovery deadline".to_string()
+            }
+        })??;
         if let Some(before) = recovery.pending_admission {
             // Replay proved execution. The parent still holds C and T until
             // the reconciler commits the result and releases this barrier.

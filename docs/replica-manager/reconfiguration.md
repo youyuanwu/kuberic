@@ -209,6 +209,32 @@ the reply or an RA snapshot.
    The surviving Primary can serve during normal repair; only the final
    native result and status CAS admit the replacement.
 
+### Copy in progress at FM disconnect
+
+This is a **qualified refusal**, not another successful restart case. The
+parent record is identical to the completed-build case: two voters, one
+bound replacement and no admission intent. The difference is who still
+owns the reply.
+
+The Primary must retain a successful, replayable build before it can
+negotiate the successor session. The [Node](../../kuberic-node/src/handover.rs)
+captures receipts produced by the latest drive before testing adapter
+quiescence. Otherwise a just-completed reply could be invisible to the
+check and subsequently enter the wrong session. The normal local drive
+continues while disconnected.
+
+If copy finishes after disconnect, the Primary's RA records success but
+the [adapter](../../fube/crates/libs/fube-node/src/control/mod.rs) queues
+`AddReplicaReply` for the original FM. Without that link it cannot send
+the reply. `fm_quiescent` rejects the nonempty queue. The other two Nodes
+can negotiate the successor generation, but they cannot authorize the
+missing Primary's replay. The FM times out and the operator keeps routing
+disabled, the Idle nonvoting and C and repair unchanged. Do not clear the
+queue, recreate the adapter, forward the reply to a new FM or retry
+`AddReplica` while the original build is unresolved.
+
+See the [reproduction and proposed adapter contract](validation.md#unsent-build-reply-at-handover).
+
 ### Completed admission with pending status
 
 The [admission opt-in](../../kuberic-operator/README.md#restart-before-the-admission-status-commit)
