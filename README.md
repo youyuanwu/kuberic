@@ -77,8 +77,10 @@ reconciliation through a mock-backed `kube::Client`.
 Shared helpers live in `kuberic-tests/src` and are imported through the crate.
 On Linux, it also builds and launches the real FM, node and sample
 application binaries automatically. Its process journeys verify application
-write/readback, application-crash failover/restoration and lifecycle cleanup, not Node-loss
-failover or restart recovery.
+write/readback, application-crash failover/restoration and lifecycle cleanup.
+The [standalone schema 2 prototype](docs/replica-manager/implementation-plan.md#standalone-prototype)
+also exercises confirmed pair loss and two-survivor writes, not replacement
+or restart recovery.
 Use `cargo test --workspace -- --list` for the live inventory.
 
 Real-process safety journeys also pause an owned Secondary before a

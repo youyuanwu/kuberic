@@ -96,12 +96,16 @@ does not exercise this case.
 These are integration gaps relative to the proposed profile, not regressions
 in the current fixed-Node profile or evidence that an RA store is required.
 
-- [ ] **Kuberic FM:** isolate loss to one pair. Today's [FM state](../../kuberic-fm/src/state.rs)
-  accepts a matched application-loss report from a surviving Node but treats
-  a premature disconnect as terminal. The [driver](../../kuberic-fm/src/runtime.rs)
-  also propagates reply failures and closes all links on exit. Adapt both
-  paths; fube's [confirmed NodeDown model](../../fube/crates/tools/fube-cluster/src/tests/restart.rs)
-  already distinguishes transport uncertainty from proven loss.
+- [x] **Standalone FM:** isolate loss to one pair from stable membership.
+  [State tests](../../kuberic-tests/tests/reconciliation.rs) permute report,
+  EOF and termination. [Wire tests](../../kuberic-tests/tests/wire.rs) lose
+  the final reply and exercise scripted redirection. Pinned fube can report
+  a closed [one-way response slot](../../fube/crates/libs/fube-node/src/control/wire/one_way.rs)
+  as `Invalid("Closed")`; the [driver](../../kuberic-fm/src/runtime.rs) checks
+  for that exact error and a terminal transport, never a generic decode error.
+  The [process journeys](../../kuberic-tests/tests/processes/fm.rs) kill either
+  half of a Primary or Secondary, verify the acknowledged value, write again
+  and delete only the survivors. This does not qualify Kubernetes fencing.
 - [ ] **Kuberic operator:** implement [abnormal retirement](lifetime.md#abnormal-retirement)
   for the new profile. The [planner](../../kuberic-operator/src/plan.rs) uses
   fixed Pod names and rejects failed originals. [Teardown](../../kuberic-operator/src/teardown.rs)

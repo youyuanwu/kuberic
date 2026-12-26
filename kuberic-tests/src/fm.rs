@@ -232,6 +232,21 @@ pub fn current_app_host_loss(
     report
 }
 
+pub fn pair_termination(
+    config: &Config,
+    completed: &ConfigurationReply,
+    node: usize,
+) -> kuberic_fm::PairTermination {
+    kuberic_fm::PairTermination {
+        deployment: config.deployment.clone(),
+        partition: config.partition.clone(),
+        placement: config.nodes[node].clone(),
+        configuration_epoch: completed.unit.current.configuration,
+        host_pid: 100,
+        application_pid: 101,
+    }
+}
+
 pub fn completion(message: &Message) -> Message {
     match wire::action(message).unwrap().as_str() {
         "AddPrimary" => add_primary_reply_message(

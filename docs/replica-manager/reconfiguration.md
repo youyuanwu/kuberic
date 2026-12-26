@@ -9,7 +9,7 @@ Primary to Kubernetes cannot fence a writer.
 
 ## One confirmed failure from stable membership
 
-Today's [FM loss path](../../kuberic-fm/src/state.rs) expects a connected
+The [fixed-Node FM loss path](../../kuberic-fm/src/state.rs) expects a connected
 original Node to report application loss. A disconnected Node blocks it.
 With shared fate that reporter may be dead. Accept a distinct
 [pair termination observation](lifetime.md#what-the-fm-can-conclude)
@@ -52,10 +52,10 @@ identity or uncertain survivor authority still blocks progress.
    reusing the Pod name. [Build a fresh pair](reconstruction.md#cold-start-and-admission).
    The old incarnation never rejoins the control or replication mesh.
 
-**Survivors must remain operable.** The current [Node host](../../kuberic-node/src/lib.rs)
-treats a lost peer as control uncertainty. Isolate failure to that peer,
-retain the FM and healthy links, and support an authorized replacement
-listener. Drain outstanding work before
+**Survivors must remain operable.** The schema 2 [Node host](../../kuberic-node/src/lib.rs)
+isolates a lost peer while retaining the FM and healthy links. Schema 1
+still treats peer loss as control uncertainty. Replacement needs an
+authorized listener. Drain outstanding work before
 [replacing the peer](../../fube/crates/libs/fube-ra/src/peer.rs). Update RA,
 transport targets and connection state consistently; a partial rebind must
 not admit either identity twice. Follow the ordering in

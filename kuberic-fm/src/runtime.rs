@@ -9,7 +9,8 @@ use tokio::{
 };
 
 use crate::{
-    Config, ListenerBinding, NativeProposal, NativeWork, Phase, State, Status, SwitchoverProposal,
+    Config, Lifetime, ListenerBinding, NativeProposal, NativeWork, PairTermination, Phase, State,
+    Status, SwitchoverProposal,
 };
 use std::sync::Arc;
 
@@ -21,6 +22,12 @@ pub struct NativeControl {
 struct Acceptance {
     control: Option<NativeControl>,
     serial: u64,
+}
+
+struct Controls {
+    requests: mpsc::Receiver<SwitchoverRequest>,
+    native: Option<NativeControl>,
+    terminations: mpsc::Receiver<Result<PairTermination>>,
 }
 
 impl Acceptance {
@@ -79,6 +86,20 @@ async fn send_outbound(links: &[Option<Link>], outbound: crate::Outbound) -> Res
         .map_err(anyhow::Error::msg)
 }
 
+fn transport_loss(error: &wire::Failure) -> bool {
+    matches!(
+        error,
+        wire::Failure::Io(_)
+            | wire::Failure::Native(furpc::Error::Transport { .. } | furpc::Error::Closed)
+    )
+}
+
+/// Pinned fube can report a retired one-way response slot as Invalid("Closed")
+/// after validating the source. Never treat other validation errors as EOF.
+pub fn closed_one_way(link: &Link, error: &str) -> bool {
+    error == "Closed" && link.terminal_error().as_ref().is_some_and(transport_loss)
+}
+
 pub enum SwitchoverRequest {
     Propose {
         target_node_id: String,
@@ -124,6 +145,34 @@ pub async fn run(
     .await
 }
 
+/// Standalone, trusted local process owner only. The native channels cannot
+/// supply physical termination evidence.
+pub async fn run_with_pair_events(
+    config: Config,
+    listener: impl Into<ListenerBinding>,
+    shutdown: impl Future<Output = Result<()>>,
+    terminations: mpsc::Receiver<Result<PairTermination>>,
+    observe: impl FnMut(&Status) -> Result<()>,
+) -> Result<()> {
+    ensure!(
+        config.schema_version == Lifetime::DisposablePair as u32,
+        "pair events require standalone schema 2"
+    );
+    run_inner(
+        config,
+        listener.into(),
+        shutdown,
+        std::future::pending(),
+        Controls {
+            requests: mpsc::channel(1).1,
+            native: None,
+            terminations,
+        },
+        observe,
+    )
+    .await
+}
+
 /// Invalidation stops new FM intent and withdraws publication. It does not
 /// certify that a remote application writer has stopped.
 pub async fn run_guarded(
@@ -139,8 +188,11 @@ pub async fn run_guarded(
         listener.into(),
         shutdown,
         invalidated,
-        requests,
-        None,
+        Controls {
+            requests,
+            native: None,
+            terminations: mpsc::channel(1).1,
+        },
         observe,
     )
     .await
@@ -160,8 +212,11 @@ pub async fn run_controlled(
         listener.into(),
         shutdown,
         invalidated,
-        requests,
-        Some(control),
+        Controls {
+            requests,
+            native: Some(control),
+            terminations: mpsc::channel(1).1,
+        },
         observe,
     )
     .await
@@ -172,13 +227,12 @@ async fn run_inner(
     listener: ListenerBinding,
     shutdown: impl Future<Output = Result<()>>,
     invalidated: impl Future<Output = String>,
-    requests: mpsc::Receiver<SwitchoverRequest>,
-    control: Option<NativeControl>,
+    controls: Controls,
     mut observe: impl FnMut(&Status) -> Result<()>,
 ) -> Result<()> {
     config.validate()?;
     ensure!(
-        control.is_none() || config.schema_version == crate::Lifetime::FixedNode as u32,
+        controls.native.is_none() || config.schema_version == Lifetime::FixedNode as u32,
         "disposable pairs require a standalone FM without an external authority writer"
     );
     let listener = listener.into_listener(config.fm.address)?;
@@ -193,7 +247,7 @@ async fn run_inner(
             result = drive(
                 &config,
                 listener,
-                (shutdown, requests, control),
+                (shutdown, controls),
                 &mut state,
                 &mut links,
                 &mut previous,
@@ -225,19 +279,24 @@ async fn run_inner(
 async fn drive(
     config: &Config,
     listener: TcpListener,
-    control: (
-        impl Future<Output = Result<()>>,
-        mpsc::Receiver<SwitchoverRequest>,
-        Option<NativeControl>,
-    ),
+    control: (impl Future<Output = Result<()>>, Controls),
     state: &mut State,
     links: &mut [Option<Link>],
     previous: &mut Option<Status>,
     observe: &mut impl FnMut(&Status) -> Result<()>,
 ) -> Result<()> {
     let started = Instant::now();
-    let (shutdown, mut requests, control) = control;
-    let mut acceptance = Acceptance { control, serial: 0 };
+    let pairs = config.schema_version == Lifetime::DisposablePair as u32;
+    let (shutdown, controls) = control;
+    let Controls {
+        mut requests,
+        native,
+        mut terminations,
+    } = controls;
+    let mut acceptance = Acceptance {
+        control: native,
+        serial: 0,
+    };
     let mut stopping = false;
     let mut admitted = [false; 3];
     tokio::pin!(shutdown);
@@ -294,6 +353,12 @@ async fn drive(
             return Ok(());
         }
         tokio::select! {
+            Some(receipt) = terminations.recv(), if !stopping => {
+                let node = state.confirm_pair_termination(receipt?)?;
+                if let Some(link) = links[node].take() {
+                    link.close().await.map_err(anyhow::Error::msg)?;
+                }
+            }
             Some(request) = requests.recv(), if !stopping => {
                 match request {
                     SwitchoverRequest::Propose {
@@ -366,12 +431,19 @@ async fn drive(
                 continue;
             };
             let mut incoming = match link
-                .receive(Instant::now() + Duration::from_millis(1))
+                .receive_checked(Instant::now() + Duration::from_millis(1))
                 .await
             {
                 Ok(Some(incoming)) => incoming,
                 Ok(None) => continue,
                 Err(error) => {
+                    let lost = match &error {
+                        wire::ReceiveError::Invalid(reason) => {
+                            pairs && closed_one_way(&link, reason)
+                        }
+                        wire::ReceiveError::Transport(cause) => transport_loss(cause),
+                    };
+                    ensure!(lost, "node {node} native channel failed: {error}");
                     state
                         .disconnected(node)
                         .with_context(|| format!("original node {node} receive failed: {error}"))?;
@@ -407,19 +479,33 @@ async fn drive(
                     state.accept_observation(proposal)?
                 };
                 if let Some(response) = response {
-                    if let Some(reply) = incoming.reply.take() {
+                    let result = if let Some(reply) = incoming.reply.take() {
                         reply
                             .reply(
                                 link.seal(response).map_err(anyhow::Error::msg)?,
                                 wire::deadline(),
                             )
-                            .await?;
+                            .await
+                            .map_err(anyhow::Error::from)
                     } else {
                         ensure!(
                             wire::action(&response).map_err(anyhow::Error::msg)? != "NodeUpAck",
                             "NodeUp is missing its original correlated reply context"
                         );
-                        link.send(response).await.map_err(anyhow::Error::msg)?;
+                        link.send(response).await.map_err(anyhow::Error::msg)
+                    };
+                    if let Err(error) = result {
+                        if !pairs
+                            || !link.terminal_error().as_ref().is_some_and(transport_loss)
+                                && !state.is_lost_pair(node)
+                        {
+                            return Err(error);
+                        }
+                        state
+                            .disconnected(node)
+                            .with_context(|| format!("node {node} reply failed: {error}"))?;
+                        link.close().await.map_err(anyhow::Error::msg)?;
+                        *slot = None;
                     }
                 } else {
                     ensure!(

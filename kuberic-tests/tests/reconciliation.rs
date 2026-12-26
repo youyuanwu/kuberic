@@ -10,6 +10,106 @@ use kuberic_fm::{AcceptedIntent, Phase, State};
 use support::*;
 
 #[test]
+fn disposable_pair_loss_is_one_decision_across_report_eof_and_termination_orderings() {
+    let mut config = config();
+    config.schema_version = kuberic_fm::Lifetime::DisposablePair as u32;
+    let mut initial = State::new(config.clone()).unwrap();
+    bootstrap(&mut initial, &config);
+    let replies = serving(&mut initial);
+    let completed = decode_do_reconfiguration_reply(&replies[3].1).unwrap().0;
+    for victim in [0, 1] {
+        let receipt = pair_termination(&config, &completed, victim);
+        let report = replica_up_message(
+            &current_app_host_loss(&config, &completed, victim),
+            Owner::Fm,
+        )
+        .unwrap();
+        for order in ["RET", "ERT", "RTE", "ETR", "TRE", "TER"] {
+            let mut state = initial.clone();
+            let mut command = None;
+            for event in order.chars() {
+                match event {
+                    'R' => {
+                        state.observe(victim, &report).unwrap();
+                    }
+                    'E' => state.disconnected(victim).unwrap(),
+                    'T' => {
+                        state.confirm_pair_termination(receipt.clone()).unwrap();
+                        command = Some(state.reconcile(Duration::ZERO).unwrap().pop().unwrap());
+                    }
+                    _ => unreachable!(),
+                }
+                assert!(state.status().service_endpoint.is_none());
+                if command.is_none() {
+                    assert_eq!(state.phase(), Phase::AwaitingTermination);
+                    assert_eq!(state.authority_projection(), initial.authority_projection());
+                }
+                assert!(state.reconcile(Duration::ZERO).unwrap().is_empty());
+            }
+            let command = command.unwrap();
+            assert_ne!(command.node, victim);
+            let accepted = state.authority_projection();
+            state.confirm_pair_termination(receipt.clone()).unwrap();
+            assert_eq!(state.authority_projection(), accepted);
+            assert!(state
+                .reconcile(Duration::from_millis(1))
+                .unwrap()
+                .is_empty());
+            let reply = completion(&command.message);
+            state.observe(command.node, &reply).unwrap();
+            assert_eq!(state.phase(), Phase::Degraded);
+            let after = state.authority_projection();
+            assert_eq!(after.completed.as_ref().unwrap().members.len(), 2);
+            assert!(after.accepted.is_none());
+            let repair = after.repair.as_ref().unwrap();
+            assert!(repair.successor.is_none() && !repair.predecessor_deleted);
+            state.disconnected(victim).unwrap();
+            state.observe(victim, &report).unwrap();
+            state.confirm_pair_termination(receipt.clone()).unwrap();
+            state.observe(command.node, &reply).unwrap();
+            assert_eq!(state.authority_projection(), after);
+            assert!(state.reconcile(Duration::from_secs(10)).unwrap().is_empty());
+        }
+    }
+}
+
+#[test]
+fn disposable_pair_never_promotes_on_timeout_stale_evidence_or_a_second_disconnect() {
+    let mut config = config();
+    config.schema_version = kuberic_fm::Lifetime::DisposablePair as u32;
+    let mut state = State::new(config.clone()).unwrap();
+    bootstrap(&mut state, &config);
+    let replies = serving(&mut state);
+    let completed = decode_do_reconfiguration_reply(&replies[3].1).unwrap().0;
+    let receipt = pair_termination(&config, &completed, 1);
+    state.disconnected(1).unwrap();
+    let before = state.authority_projection();
+    for field in 0..6 {
+        let mut stale = receipt.clone();
+        match field {
+            0 => stale.deployment.push('x'),
+            1 => stale.partition.push('x'),
+            2 => stale.placement.identity.instance += 1,
+            3 => stale.placement.replica_id += 1,
+            4 => stale.placement.replica_instance += 1,
+            _ => stale.configuration_epoch -= 1,
+        }
+        assert!(state.confirm_pair_termination(stale).is_err());
+    }
+    assert!(state.reconcile(Duration::from_secs(60)).unwrap().is_empty());
+    assert_eq!(state.authority_projection(), before);
+    state.confirm_pair_termination(receipt.clone()).unwrap();
+    let accepted = state.authority_projection();
+    let mut changed = receipt;
+    changed.host_pid += 10;
+    assert!(state.confirm_pair_termination(changed).is_err());
+    assert!(state.disconnected(0).is_err());
+    assert_eq!(state.phase(), Phase::ControlUnknown);
+    assert_eq!(state.authority_projection(), accepted);
+    assert!(state.status().service_endpoint.is_none());
+}
+
+#[test]
 fn disposable_pair_rejects_queued_predecessor_inventory_at_the_same_placement() {
     let mut original = config();
     original.schema_version = kuberic_fm::Lifetime::DisposablePair as u32;

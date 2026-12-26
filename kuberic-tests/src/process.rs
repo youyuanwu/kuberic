@@ -192,8 +192,12 @@ pub fn reserve(ip: Ipv4Addr) -> SocketAddrV4 {
 }
 
 pub fn start(executable: &Path, config: &Path) -> OwnedApp {
+    start_with_args(executable, config, &[])
+}
+
+fn start_with_args(executable: &Path, config: &Path, args: &[&str]) -> OwnedApp {
     let mut command = Command::new(executable);
-    command.arg("--config").arg(config);
+    command.arg("--config").arg(config).args(args);
     let mut owner = None;
     OwnedApp::start(&mut owner, command).unwrap();
     owner.unwrap()

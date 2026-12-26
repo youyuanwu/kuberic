@@ -201,9 +201,10 @@ impl Host {
     }
 
     fn control_error(&self) -> Option<&str> {
-        self.fm_loss
-            .as_deref()
-            .or_else(|| self.peers.iter().find_map(|peer| peer.loss.as_deref()))
+        self.fm_loss.as_deref().or_else(|| match self.lifetime {
+            Lifetime::FixedNode => self.peers.iter().find_map(|peer| peer.loss.as_deref()),
+            Lifetime::DisposablePair => None,
+        })
     }
 
     fn observe_channels(&mut self, stopping: bool) -> Result<()> {
@@ -538,10 +539,16 @@ impl Host {
                             error,
                             stopping,
                         )?;
-                        if !stopping {
+                        if !stopping && self.lifetime == Lifetime::FixedNode {
                             return Ok(());
                         }
                         continue;
+                    }
+                    Err(wire::ReceiveError::Invalid(error))
+                        if self.lifetime == Lifetime::DisposablePair
+                            && kuberic_fm::closed_one_way(link, &error) =>
+                    {
+                        continue
                     }
                     Err(wire::ReceiveError::Invalid(error)) => return Err(error),
                 }

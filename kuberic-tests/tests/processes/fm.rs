@@ -61,14 +61,19 @@ enum PairFault {
 
 async fn pair_loss(fault: PairFault, startup: Startup, victim: usize) {
     let mut cluster = Cluster::start_pairs(startup);
-    let endpoint = if startup == Startup::HoldRegistration(victim) {
+    let before = if startup == Startup::HoldRegistration(victim) {
         cluster.until_registration_held(victim).await;
         None
     } else {
         let status = cluster.until("serving").await;
         let endpoint = status["service_endpoint"].as_str().unwrap().to_owned();
         assert!(application(&endpoint, "write").await.starts_with("OK"));
-        (status["primary_node_id"] == cluster.configs[victim].node.identity.id).then_some(endpoint)
+        wait_replicated(&endpoint).await;
+        let survivors = (0..3)
+            .filter(|index| *index != victim)
+            .map(|index| (index, cluster.pair(index)))
+            .collect::<Vec<_>>();
+        Some((status, survivors))
     };
     let pair = cluster.pair(victim);
     match fault {
@@ -99,11 +104,73 @@ async fn pair_loss(fault: PairFault, startup: Startup, victim: usize) {
             assert_eq!(status["host_replacement_count"], 0);
         }
     }
-    if let Some(endpoint) = endpoint {
-        assert!(tokio::net::TcpStream::connect(endpoint).await.is_err());
+    let Some((before, survivors)) = before else {
+        assert!(cluster.until_failed().await["service_endpoint"].is_null());
+        cluster.cleanup_failed_except(Some(victim)).await;
+        return;
+    };
+    let primary_lost = before["primary_node_id"] == pair.placement.identity.id;
+    if primary_lost {
+        assert!(
+            tokio::net::TcpStream::connect(before["service_endpoint"].as_str().unwrap())
+                .await
+                .is_err()
+        );
     }
-    assert!(cluster.until_failed().await["service_endpoint"].is_null());
-    cluster.cleanup_failed_except(Some(victim)).await;
+    let waiting = cluster.until("awaiting_termination").await;
+    assert!(waiting["service_endpoint"].is_null());
+    assert_eq!(
+        waiting["completed_configuration"],
+        before["completed_configuration"]
+    );
+    let epoch = before["configuration_epoch"].as_i64().unwrap();
+    cluster.confirm_termination(victim, &pair, epoch);
+    let after = cluster.until("degraded").await;
+    assert!(after["configuration_epoch"].as_i64().unwrap() > epoch);
+    assert_eq!(
+        after["primary_node_id"] != before["primary_node_id"],
+        primary_lost
+    );
+    if !primary_lost {
+        assert_eq!(after["service_endpoint"], before["service_endpoint"]);
+    }
+    let members = after["completed_configuration"]["members"]
+        .as_object()
+        .unwrap();
+    assert_eq!(members.len(), 2);
+    for (index, original) in &survivors {
+        assert_eq!(&cluster.pair(*index), original);
+        let id = &original.placement.identity.id;
+        assert_eq!(
+            members[id],
+            before["completed_configuration"]["members"][id]
+        );
+    }
+    let endpoint = after["service_endpoint"].as_str().unwrap();
+    assert!(application(endpoint, "read")
+        .await
+        .contains("value=acknowledged"));
+    let write = application(endpoint, "write-more").await;
+    assert!(
+        write.starts_with("OK"),
+        "{write}: {}",
+        cluster.diagnostics()
+    );
+    assert!(application(endpoint, "read")
+        .await
+        .contains("value=continued"));
+
+    terminate(&cluster.fm);
+    let shutdown = cluster.until("awaiting_node_shutdown").await;
+    assert_eq!(shutdown["deleted_nodes"], 2);
+    for (index, _) in &survivors {
+        terminate(&cluster.nodes[*index]);
+    }
+    for (index, _) in survivors {
+        finish(&mut cluster.nodes[index]).await;
+    }
+    finish(&mut cluster.fm).await;
+    assert_eq!(cluster.status().unwrap()["phase"], "stopped");
 }
 
 #[tokio::test]

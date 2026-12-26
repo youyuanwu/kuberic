@@ -47,10 +47,14 @@ async fn receive(link: &Link) -> Message {
 }
 
 async fn wait_status(receiver: &mut watch::Receiver<Status>, predicate: impl Fn(&Status) -> bool) {
-    tokio::time::timeout(Duration::from_secs(3), receiver.wait_for(predicate))
+    let observed = tokio::time::timeout(Duration::from_secs(3), receiver.wait_for(predicate))
         .await
-        .unwrap()
-        .unwrap();
+        .map(|result| result.is_ok());
+    assert!(
+        matches!(observed, Ok(true)),
+        "FM did not reach expected state: {:?}",
+        *receiver.borrow()
+    );
 }
 
 async fn receive_action(link: &Link, action: &str, superseded: &[&Message]) -> Message {
@@ -80,22 +84,38 @@ async fn receive_action(link: &Link, action: &str, superseded: &[&Message]) -> M
 
 #[tokio::test]
 async fn native_channels_drive_scripted_bootstrap_retry_create_and_owned_teardown() {
-    scripted_lifecycle(false, false).await;
+    scripted_lifecycle(Scenario::Bootstrap, false).await;
 }
 
 #[tokio::test]
 async fn native_channels_route_scripted_candidate_changes_then_repair_and_delete_final_membership()
 {
-    scripted_lifecycle(true, false).await;
+    scripted_lifecycle(Scenario::Redirect, false).await;
 }
 
 #[tokio::test]
 async fn forwarded_native_discovery_preserves_original_identities_topology_and_lifecycle() {
-    scripted_lifecycle(true, true).await;
+    scripted_lifecycle(Scenario::Redirect, true).await;
 }
 
-async fn scripted_lifecycle(redirect: bool, forwarded: bool) {
+#[tokio::test]
+async fn disposable_pair_lost_final_reply_preserves_survivor_channels_and_candidate_redirection() {
+    scripted_lifecycle(Scenario::PairLoss, false).await;
+}
+
+#[derive(PartialEq, Eq)]
+enum Scenario {
+    Bootstrap,
+    Redirect,
+    PairLoss,
+}
+
+async fn scripted_lifecycle(scenario: Scenario, forwarded: bool) {
     let mut config = support::config();
+    let pairs = scenario == Scenario::PairLoss;
+    if pairs {
+        config.schema_version = kuberic_fm::Lifetime::DisposablePair as u32;
+    }
     let (listener, proxy) = if forwarded {
         let (listener, advertised, proxy) = support::forwarded_listener().await;
         config.fm.address = advertised;
@@ -110,18 +130,26 @@ async fn scripted_lifecycle(redirect: bool, forwarded: bool) {
     };
     let (stop, stopped) = oneshot::channel();
     let (status, mut observed) = watch::channel(State::new(config.clone()).unwrap().status());
-    let fm = tokio::spawn(kuberic_fm::run(
-        config.clone(),
-        listener,
-        async {
-            stopped.await?;
-            Ok(())
-        },
-        move |value| {
-            status.send_replace(value.clone());
-            Ok(())
-        },
-    ));
+    let (owner, events) = tokio::sync::mpsc::channel(1);
+    let shutdown = async {
+        stopped.await?;
+        Ok(())
+    };
+    let publish = move |value: &Status| {
+        status.send_replace(value.clone());
+        Ok(())
+    };
+    let fm = if pairs {
+        tokio::spawn(kuberic_fm::run_with_pair_events(
+            config.clone(),
+            listener,
+            shutdown,
+            events,
+            publish,
+        ))
+    } else {
+        tokio::spawn(kuberic_fm::run(config.clone(), listener, shutdown, publish))
+    };
     let mut peers = Vec::new();
     for node in 0..3 {
         let link = connect(&config, node, 1).await;
@@ -176,20 +204,34 @@ async fn scripted_lifecycle(redirect: bool, forwarded: bool) {
         observed.borrow().service_endpoint.as_deref(),
         Some("client://node-20/opaque")
     );
-    if redirect {
+    if scenario != Scenario::Bootstrap {
         let committed = committed.unwrap();
         let loss = support::current_app_host_loss(&config, &committed, 1);
         peers[1]
             .send(replica_up_message(&loss, Owner::Fm).unwrap())
             .await
             .unwrap();
-        let ack = receive_action(
-            &peers[1],
-            "ReplicaUpReply",
-            &[initial_configuration.as_ref().unwrap()],
-        )
-        .await;
-        assert_eq!(decode_replica_up_reply(&ack).unwrap().0, loss);
+        if pairs {
+            // Retire the channel without receiving the last ReplicaUpReply.
+            peers[1].close().await.unwrap();
+            wait_status(&mut observed, |status| {
+                status.phase == Phase::AwaitingTermination
+            })
+            .await;
+            assert!(observed.borrow().service_endpoint.is_none());
+            owner
+                .send(Ok(support::pair_termination(&config, &committed, 1)))
+                .await
+                .unwrap();
+        } else {
+            let ack = receive_action(
+                &peers[1],
+                "ReplicaUpReply",
+                &[initial_configuration.as_ref().unwrap()],
+            )
+            .await;
+            assert_eq!(decode_replica_up_reply(&ack).unwrap().0, loss);
+        }
         let original = receive(&peers[0]).await;
         completed_requests[0].push(original.clone());
         let request = decode_do_reconfiguration(&original).unwrap().0;
@@ -228,28 +270,36 @@ async fn scripted_lifecycle(redirect: bool, forwarded: bool) {
             .send(support::completion(&redirected))
             .await
             .unwrap();
-        wait_status(&mut observed, |status| status.phase == Phase::Restoring).await;
-        assert_eq!(observed.borrow().primary_node_id, "3");
-        let deletion = receive(&peers[1]).await;
-        completed_requests[1].push(deletion.clone());
-        assert_eq!(wire::action(&deletion).unwrap(), "DeleteReplica");
-        peers[1].send(support::completion(&deletion)).await.unwrap();
-        let build = receive_action(&peers[2], "AddReplica", &[&redirected]).await;
-        completed_requests[2].push(build.clone());
-        peers[2].send(support::completion(&build)).await.unwrap();
-        let admission =
-            receive_action(&peers[2], "DoReconfiguration", &[&redirected, &build]).await;
-        completed_requests[2].push(admission.clone());
-        peers[2]
-            .send(support::completion(&admission))
-            .await
-            .unwrap();
-        wait_status(&mut observed, |status| status.phase == Phase::Serving).await;
+        if pairs {
+            wait_status(&mut observed, |status| status.phase == Phase::Degraded).await;
+        } else {
+            wait_status(&mut observed, |status| status.phase == Phase::Restoring).await;
+            assert_eq!(observed.borrow().primary_node_id, "3");
+            let deletion = receive(&peers[1]).await;
+            completed_requests[1].push(deletion.clone());
+            assert_eq!(wire::action(&deletion).unwrap(), "DeleteReplica");
+            peers[1].send(support::completion(&deletion)).await.unwrap();
+            let build = receive_action(&peers[2], "AddReplica", &[&redirected]).await;
+            completed_requests[2].push(build.clone());
+            peers[2].send(support::completion(&build)).await.unwrap();
+            let admission =
+                receive_action(&peers[2], "DoReconfiguration", &[&redirected, &build]).await;
+            completed_requests[2].push(admission.clone());
+            peers[2]
+                .send(support::completion(&admission))
+                .await
+                .unwrap();
+            wait_status(&mut observed, |status| status.phase == Phase::Serving).await;
+        }
         assert_eq!(observed.borrow().primary_node_id, "3");
     }
     stop.send(()).unwrap();
-    let order = if redirect { [0, 1, 2] } else { [0, 2, 1] };
-    for (count, node) in order.into_iter().enumerate() {
+    let order: &[usize] = match scenario {
+        Scenario::Bootstrap => &[0, 2, 1],
+        Scenario::Redirect => &[0, 1, 2],
+        Scenario::PairLoss => &[0, 2],
+    };
+    for (count, &node) in order.iter().enumerate() {
         let superseded = completed_requests[node].iter().collect::<Vec<_>>();
         let request = receive_action(&peers[node], "DeleteReplica", &superseded).await;
         assert_eq!(wire::action(&request).unwrap(), "DeleteReplica");

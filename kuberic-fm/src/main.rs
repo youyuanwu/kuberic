@@ -1,8 +1,12 @@
-use std::{io::Write, path::PathBuf, process::ExitCode};
+use std::{
+    io::{BufRead, Read, Write},
+    path::PathBuf,
+    process::ExitCode,
+};
 
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use clap::Parser;
-use kuberic_fm::{Config, Status};
+use kuberic_fm::{Config, PairTermination, Status};
 use tokio::signal::unix::{signal, SignalKind};
 
 #[derive(Parser)]
@@ -13,6 +17,9 @@ use tokio::signal::unix::{signal, SignalKind};
 struct Arguments {
     #[arg(long)]
     config: PathBuf,
+    /// Read termination attestations from the trusted local supervisor's private pipe.
+    #[arg(long)]
+    pair_events_stdin: bool,
 }
 
 async fn shutdown() -> Result<()> {
@@ -37,12 +44,40 @@ fn report(status: &Status) -> Result<()> {
     Ok(())
 }
 
+fn read_termination(input: &mut impl BufRead) -> Result<Option<PairTermination>> {
+    let mut bytes = Vec::new();
+    if input.take(4097).read_until(b'\n', &mut bytes)? == 0 {
+        return Ok(None);
+    }
+    ensure!(
+        bytes.len() <= 4096 && bytes.ends_with(b"\n"),
+        "invalid termination frame"
+    );
+    Ok(Some(serde_json::from_slice(&bytes)?))
+}
+
 async fn execute() -> Result<()> {
-    let config = Config::read(&Arguments::parse().config)?;
+    let arguments = Arguments::parse();
+    let config = Config::read(&arguments.config)?;
     let listener = tokio::net::TcpListener::bind(config.fm.address)
         .await
         .context("binding FM listener")?;
-    kuberic_fm::run(config, listener, shutdown(), report).await
+    if arguments.pair_events_stdin {
+        let (sender, events) = tokio::sync::mpsc::channel(1);
+        std::thread::Builder::new()
+            .name("pair-events".into())
+            .spawn(move || {
+                let mut input = std::io::stdin().lock();
+                while let Some(event) = read_termination(&mut input).transpose() {
+                    if sender.blocking_send(event).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        kuberic_fm::run_with_pair_events(config, listener, shutdown(), events, report).await
+    } else {
+        kuberic_fm::run(config, listener, shutdown(), report).await
+    }
 }
 
 #[tokio::main(flavor = "current_thread")]

@@ -30,12 +30,25 @@ The [process tests](../../kuberic-tests/tests/processes/fm.rs) cover both
 directions during registration and on serving partitions, unexpected zero
 exit before attach, and normal native deletion.
 
-Premature disconnect still fails the FM. Survivor reconfiguration, pair
-replacement, a stalled RA with healthy IPC, and container-wide containment
-remain unqualified. A stopped child alone is not FM termination evidence.
+From stable membership, a dropped report or disconnect withdraws the FM
+endpoint (`awaiting_termination`) but does not authorize reconfiguration.
+Only the local process owner can confirm loss. The [Linux harness](../../kuberic-tests/src/process/fm.rs)
+launches the FM with `--pair-events-stdin` and owns its private input pipe.
+After reaping the exact host and checking both process groups, it sends a
+newline-delimited [PairTermination](../../kuberic-fm/src/state.rs) for the
+deployment, partition, completed epoch and exact placement. This is a
+trusted attestation, not a request for the FM to infer death from PIDs.
+Without that input, the FM waits; a timeout is not a fence.
+
+The same FM drives native reconfiguration and publishes `degraded` only
+after exact two-member completion. Both survivors must participate in new
+writes. Shutdown requires two normal deletion replies, not a synthetic
+third one. Another loss before repair blocks progress. Pair replacement,
+unequal responsive survivor progress, a stalled RA with healthy IPC and
+container-wide containment remain unqualified.
 
 ```sh
-cargo test --locked -p kuberic-tests --test reconciliation --test processes disposable_pair
+cargo test --locked -p kuberic-tests --test reconciliation --test wire --test processes disposable_pair
 ```
 
 ## Initial scope and constraints

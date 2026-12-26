@@ -7,9 +7,9 @@ volatile Service Fabric (SF) partition, three replicas, a write quorum of two,
 and one confirmed replica failure from stable membership.
 
 The [prototype](implementation-plan.md#standalone-prototype) implements
-shared process fate, not recovery. The FM still withdraws its endpoint and
-fails on premature Node disconnect. The diagram and recovery rules below
-describe the target, not the current Kubernetes implementation.
+shared process fate and reconfiguration after one confirmed pair loss.
+It stops at two serving survivors. The diagram and replacement rules
+below describe the target, not the current Kubernetes implementation.
 
 **Reconstruct the assignment, not the lost agent.** Kubernetes remembers
 which configuration the Failover Manager (FM) accepted. A surviving

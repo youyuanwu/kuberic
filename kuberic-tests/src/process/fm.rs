@@ -2,7 +2,10 @@ use std::{fs, net::Ipv4Addr, path::PathBuf, time::Duration};
 
 use crate::{
     fm as support,
-    process::{binaries, crash, reap, reserve, stage_gated_package, start, terminate},
+    process::{
+        assert_application_stopped, binaries, crash, reap, reserve, stage_gated_package, start,
+        start_with_args, terminate,
+    },
 };
 use fube_local_host::process::OwnedApp;
 use kuberic_node::{Lifetime, Placement};
@@ -24,7 +27,7 @@ pub enum Startup {
     ExitZero(usize),
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Pair {
     pub placement: Placement,
     pub host: u32,
@@ -41,6 +44,40 @@ impl Pair {
             self.host,
             "{self:?}"
         );
+        assert_eq!(
+            fields.next().unwrap().parse::<u64>().unwrap(),
+            self.application
+        );
+    }
+
+    fn assert_drained(&self) {
+        assert_application_stopped(self.application);
+        for entry in fs::read_dir("/proc").unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_name().to_string_lossy().parse::<u32>().is_err() {
+                continue;
+            }
+            let stat = match fs::read(entry.path().join("stat")) {
+                Ok(stat) => stat,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::NotFound
+                        || error.raw_os_error() == Some(3) =>
+                {
+                    continue
+                }
+                Err(error) => panic!("checking application group: {error}"),
+            };
+            let end = stat.iter().rposition(|byte| *byte == b')').unwrap();
+            let mut fields = std::str::from_utf8(&stat[end + 1..])
+                .unwrap()
+                .split_whitespace();
+            let state = fields.next().unwrap();
+            let group = fields.nth(1).unwrap().parse::<i64>().unwrap();
+            assert!(
+                group != self.application as i64 || matches!(state, "Z" | "X"),
+                "live member of {self:?}"
+            );
+        }
     }
 
     pub fn crash_host(&self) {
@@ -94,7 +131,12 @@ impl Cluster {
         config.validate().unwrap();
         let path = root.path().join("fm.json");
         fs::write(&path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
-        let fm = start(&binaries.fm, &path);
+        let fm = match lifetime {
+            Lifetime::FixedNode => start(&binaries.fm, &path),
+            Lifetime::DisposablePair => {
+                start_with_args(&binaries.fm, &path, &["--pair-events-stdin"])
+            }
+        };
         let configs: Vec<_> = config.nodes.iter().enumerate().map(|(index, placement)| {
             kuberic_node::Config {
                 authority: None,
@@ -170,6 +212,26 @@ impl Cluster {
         };
         pair.check_owner();
         pair
+    }
+
+    pub fn confirm_termination(&mut self, index: usize, pair: &Pair, epoch: i64) {
+        let host = self.nodes[index].status();
+        assert_eq!(host.pid, pair.host);
+        assert!(host.reaped && host.group_drained);
+        let config = &self.configs[index];
+        assert_eq!(config.node, pair.placement);
+        pair.assert_drained();
+        let receipt = kuberic_fm::PairTermination {
+            deployment: config.deployment.clone(),
+            partition: config.partition.clone(),
+            placement: pair.placement.clone(),
+            configuration_epoch: epoch,
+            host_pid: pair.host,
+            application_pid: pair.application.try_into().unwrap(),
+        };
+        let mut frame = serde_json::to_vec(&receipt).unwrap();
+        frame.push(b'\n');
+        self.fm.command(&frame).unwrap();
     }
 
     pub async fn until_registration_held(&mut self, index: usize) {
@@ -355,6 +417,9 @@ impl Cluster {
                 .check_alive()
                 .unwrap_or_else(|error| panic!("{error}: {}", self.diagnostics()));
             for node in &mut self.nodes {
+                if node.status().reaped {
+                    continue;
+                }
                 node.check_alive()
                     .unwrap_or_else(|error| panic!("{error}: {:?}", node.logs()));
             }
