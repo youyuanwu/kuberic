@@ -28,7 +28,26 @@ the same names with new UIDs. The new Pod may have a different IP. Nodes
 watch and directly read their named parent to validate assignment changes;
 the replacement registers empty and joins through native copy and admission.
 See the [authority protocol](../docs/replica-manager/authority.md). This
-does not cover machine loss, partitions, simultaneous crashes, or FM restart.
+does not cover machine loss, partitions or simultaneous crashes.
+
+## Healthy FM restart
+
+`--experimental-healthy-fm-restart` additionally requires
+`--experimental-disposable-pairs` and `spec.disposablePairs: true`. It is
+off by default. Use one operator replica. The qualified case is **one abrupt
+operator process exit** after initial admission, with the three original
+Pods still running, no requested role change, no repair and no deletion.
+
+The successor claims the next FM instance and generation by parent status
+CAS. It disables routing, fences the existing children, redirects the owned
+FM EndpointSlice and negotiates with the live RAs. No Pod is reopened.
+Only matching inventories from all three and the Primary's exact admission
+replay permit publication. This preserves the replication epoch; later
+ordinary pair failures still use native failover and cold rebuild.
+
+This is not HA leader election, a rolling upgrade, repeated restart, or
+recovery during a configuration change. See the [recovery cut](../docs/replica-manager/reconfiguration.md#healthy-initial-membership)
+and [KinD journey](../kuberic-kind-tests/README.md#healthy-fm-restart).
 
 ## Fixed-Node lifecycle
 
@@ -200,7 +219,7 @@ Versioned C/T/repair authority and compact teardown receipts are persisted.
 Exact native descriptions, transport/process ownership and full cleanup reports
 remain in memory; persisted authority alone cannot reconstruct native progress
 or closure. A new
-operator process **never adopts an existing allocation**, even if its status
+operator process **by default never adopts an existing allocation**, even if its status
 and termination messages look complete. Within its pinned initial owner scope,
 it attempts to mark that KubericSet blocked and withdraw client publication,
 while retaining cleanup finalizers. Missing/incompatible child fences or a

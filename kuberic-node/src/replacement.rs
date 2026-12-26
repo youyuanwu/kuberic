@@ -8,7 +8,15 @@ use crate::{err, ra, Host, Peer, Placement, Result};
 
 pub(super) enum Events {
     Supervisor(mpsc::Receiver<anyhow::Result<PairReplacement>>),
-    Parent(mpsc::Receiver<Update>),
+    Parent {
+        launch_owner: kuberic_api::NativeOwner,
+        updates: mpsc::Receiver<ParentUpdate>,
+    },
+}
+
+pub(super) enum ParentUpdate {
+    Peer(Update),
+    Owner(crate::Fm),
 }
 
 pub(super) struct Update {
@@ -23,6 +31,15 @@ pub(super) struct Updates {
     pub events: Option<Events>,
     pending: Option<(Update, Instant)>,
     listener: Option<(usize, TcpListener, Instant)>,
+}
+
+impl Updates {
+    pub fn new(events: Option<Events>) -> Self {
+        Self {
+            events,
+            ..Default::default()
+        }
+    }
 }
 
 impl Host {
@@ -73,11 +90,17 @@ impl Host {
                             removal_epoch: pair.removal_epoch,
                         }
                     }
-                    Events::Parent(events) => {
-                        let Ok(event) = events.try_recv() else {
+                    Events::Parent { updates, .. } => {
+                        let Ok(event) = updates.try_recv() else {
                             return Ok(());
                         };
-                        event
+                        match event {
+                            ParentUpdate::Peer(update) => update,
+                            ParentUpdate::Owner(fm) => {
+                                self.handover.request(fm);
+                                return Ok(());
+                            }
+                        }
                     }
                 };
                 (update, Instant::now() + self.config.startup_budget())
@@ -85,6 +108,9 @@ impl Host {
         };
         if Instant::now() >= deadline {
             return Err("peer replacement did not drain before deadline".into());
+        }
+        if self.control_error().is_some() {
+            return Ok(());
         }
         let old = &assignment.previous;
         if self.peers.iter().any(|peer| {

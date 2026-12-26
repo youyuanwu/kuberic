@@ -5,6 +5,7 @@
 
 pub mod authority;
 pub mod config;
+mod handover;
 pub mod observer;
 mod replacement;
 
@@ -99,11 +100,18 @@ struct Host {
     targets: Targets,
     authority: Option<Arc<authority::Authority>>,
     replacement: replacement::Updates,
+    handover: handover::Handover,
 }
 
 impl Host {
-    fn new(config: Config) -> Result<Self> {
+    fn new(mut config: Config, events: Option<replacement::Events>) -> Result<Self> {
         config.validate()?;
+        if let Some(replacement::Events::Parent { launch_owner, .. }) = &events {
+            // The immutable ConfigMap pins discovery; a later replacement
+            // bootstraps against the owner checked by the direct parent read.
+            config.fm.identity.instance = launch_owner.instance;
+            config.fm.generation = launch_owner.generation;
+        }
         let authority = config
             .authority
             .as_ref()
@@ -173,7 +181,8 @@ impl Host {
             error: None,
             targets,
             authority,
-            replacement: replacement::Updates::default(),
+            replacement: replacement::Updates::new(events),
+            handover: handover::Handover::default(),
         };
         owner.status("starting", None)?;
         Ok(owner)
@@ -251,6 +260,7 @@ impl Host {
             "control_bootstrapped": self.bootstrapped,
             "control_unknown": self.error.is_some() || self.control_error().is_some(),
             "fm_connected": self.fm.as_ref().is_some_and(Self::live),
+            "fm_instance": self.node.as_ref().map(|node| node.fm_session().source.instance),
             "peers_connected": self.peers.iter().filter(|peer| peer.link.as_ref().is_some_and(Self::live)).count(),
             "application_pid": self.node.as_ref().and_then(|node| node.activation().process_status()).map(|process| process.pid),
             "runtime_root": self.node.as_ref().and_then(|node| node.activation().root()),
@@ -484,8 +494,9 @@ impl Host {
     async fn step(&mut self, stopping: bool) -> Result<()> {
         self.drive_node(stopping)?;
         self.observe_channels(stopping)?;
-        if !stopping && self.replacement.events.is_some() && self.control_error().is_none() {
+        if !stopping && self.replacement.events.is_some() {
             self.advance_replacement().await?;
+            self.advance_handover().await;
         }
         let control_unknown = self.error.is_some() || self.control_error().is_some();
         let node = self.node.as_mut().expect("retained Node");
@@ -587,6 +598,9 @@ impl Host {
         if self.adapter.acknowledgements().len() == 32 {
             return Ok(());
         }
+        if self.handover.negotiating() && node.generation_state().upload_pending {
+            return Ok(());
+        }
         if let Some(link) = self.fm.as_ref().filter(|link| Self::live(link)) {
             if self.fm_incoming.is_none() {
                 match link
@@ -602,6 +616,13 @@ impl Host {
                 }
             }
             if let Some(mut incoming) = self.fm_incoming.take() {
+                if self.handover.negotiating() {
+                    if let Err(reason) = self.handover.admit(node, &incoming, &self.config) {
+                        self.fm_loss = Some(reason);
+                        link.retire();
+                        return Ok(());
+                    }
+                }
                 if !stopping {
                     if let Some(admission) =
                         self.ingress.generation(node, link, &mut incoming).await?
@@ -848,8 +869,7 @@ async fn run_inner(
             "local authority requests require a bound KubericSet authority consumer".into(),
         );
     }
-    let mut owner = Host::new(config)?;
-    owner.replacement.events = events;
+    let mut owner = Host::new(config, events)?;
     let identity = owner.config.node.identity.native()?;
     tokio::pin!(stop);
     let started = tokio::select! {
@@ -890,6 +910,10 @@ async fn run_inner(
         }
     }
     drop(authority);
+    if let handover::Handover::Connecting(task) = &mut owner.handover {
+        task.abort();
+        let _ = task.await;
+    }
     if let Err(error) = owner.status("stopping", None) {
         owner.fail(error);
     }

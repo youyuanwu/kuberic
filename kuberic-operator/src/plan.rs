@@ -52,6 +52,7 @@ pub enum Plan {
     LabelPod(usize),
     Freeze(Vec<Binding>),
     StartFm(FrozenCohort),
+    RecoverFm(Box<kuberic_fm::Recovery>),
     ConfigureNode(usize),
     RetainCleanupReport(usize),
     ReleaseCleanupReport(usize),
@@ -650,6 +651,58 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
         }
     }
     let Some(report) = &observation.fm else {
+        if authority.projection().completed.is_some() && allocation.spec.disposable_pairs {
+            let recovery = kuberic_api::healthy_recovery(set)?;
+            let owner = &status
+                .native_authority
+                .as_ref()
+                .context("missing owner")?
+                .owner;
+            ensure!(
+                kuberic_api::successor_of(owner, &allocation.fm)
+                    && status.service_endpoint.is_none()
+                    && matches!(
+                        status.phase,
+                        ControllerPhase::Configuring | ControllerPhase::Recovering
+                    ),
+                "healthy recovery requires a committed fenced successor"
+            );
+            for (index, map) in observation.config_maps.iter().enumerate() {
+                ensure!(
+                    resources::matches_config(
+                        map.as_ref().context("missing survivor configuration")?,
+                        &cohort,
+                        index
+                    )?,
+                    "changed recovery configuration"
+                );
+                let pod = observation.pods[index]
+                    .as_ref()
+                    .context("missing survivor")?;
+                ensure!(
+                    pod.status
+                        .as_ref()
+                        .is_some_and(|s| s.phase.as_deref() == Some("Running")
+                            && s.container_statuses.as_ref().is_some_and(|cs| cs.len() == 1
+                                && cs[0].restart_count == 0
+                                && cs[0]
+                                    .state
+                                    .as_ref()
+                                    .is_some_and(|state| state.running.is_some()))),
+                    "healthy recovery requires all three live original containers"
+                );
+            }
+            let disabled = resources::disabled_selector(set)?;
+            if !crate::projection::routing_matches(observation, &disabled)? {
+                return Ok(Plan::Route(disabled));
+            }
+            if status.phase == ControllerPhase::Configuring {
+                let mut next = status.clone();
+                next.phase = ControllerPhase::Recovering;
+                return Ok(Plan::Status(Box::new(next)));
+            }
+            return Ok(Plan::RecoverFm(Box::new(recovery)));
+        }
         ensure!(
             authority.projection().completed.is_none()
                 && matches!(
@@ -670,6 +723,13 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
             "frozen node configuration changed"
         );
         return Ok(Plan::ConfigureNode(index));
+    }
+    if report.status.phase == Phase::Recovering {
+        ensure!(
+            status.phase == ControllerPhase::Recovering && !report.joined,
+            "lost recovery session"
+        );
+        return Ok(Plan::Wait);
     }
     if let Some(plan) = native_work_plan(observation)? {
         return Ok(plan);

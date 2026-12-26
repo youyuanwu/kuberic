@@ -1,6 +1,8 @@
 # Minimal persisted FM state contract
 
-**Status: fresh-lifetime authority implemented; recovery remains proposed.**
+**Status: fresh-lifetime authority implemented; general recovery remains proposed.**
+The [schema 2 healthy restart cut](replica-manager/reconfiguration.md#healthy-initial-membership)
+uses a checked native replay only for the original completed admission.
 The CRD now carries versioned C/T/repair and owner authority, initialized by
 allocation CAS and checked before reconciler-controlled native acceptance.
 This specifies the storage contract for the

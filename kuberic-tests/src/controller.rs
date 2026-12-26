@@ -116,7 +116,10 @@ impl ScriptedFm {
         for node in 0..3 {
             let up = NodeUp::fresh_stateless(
                 cohort.allocation.nodes[node].pod_name.clone(),
-                "fube-node".into(),
+                kuberic_fm::Lifetime::from_schema(config.schema_version)
+                    .unwrap()
+                    .node_type()
+                    .into(),
                 config.nodes[node].address.into(),
                 FabricVersionInstance::native_default(),
             )

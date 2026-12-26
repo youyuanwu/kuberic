@@ -1,12 +1,14 @@
 # Restart-safe operator and FM ownership
 
-**Status: restart recovery remains proposed.** Fresh lifetimes now persist
+**Status: general restart recovery remains proposed.** The [schema 2 healthy
+restart cut](replica-manager/reconfiguration.md#healthy-initial-membership)
+is a separately gated exception. Fresh lifetimes now persist
 versioned C/T/repair authority and use reconciler-controlled native acceptance.
 Stable FM discovery and explicit advertised/bound listener separation are
 implemented for fresh lifetimes, together with mutable child writer barriers.
 All KubericSet lifetimes run the read-only Node authority observer with
 operator-managed scoped credentials.
-Cross-session native recovery remains unimplemented. This addresses GAP-01 in the
+Cross-session recovery for the fixed-Node profile remains unimplemented. This addresses GAP-01 in the
 [feature-parity tracker](feature-parity.md). Current deployments remain subject
 to the [existing restart contract](../kuberic-operator/README.md#restart-and-shutdown-contract).
 This document adds no recovery capability and requests no immediate runtime

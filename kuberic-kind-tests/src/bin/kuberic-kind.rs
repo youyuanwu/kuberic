@@ -19,6 +19,8 @@ enum Operation {
     Diagnostics,
     Crd,
     Run {
+        #[arg(long, requires = "disposable_pairs")]
+        healthy_fm_restart: bool,
         #[arg(long, conflicts_with_all = ["early_delete", "staggered_shutdown", "primary_app_failover", "secondary_app_repair", "hold_copy", "switchover", "node_authority"])]
         disposable_pairs: bool,
         #[arg(long, conflicts_with_all = ["staggered_shutdown", "primary_app_failover", "secondary_app_repair"])]
@@ -93,6 +95,7 @@ async fn main() -> Result<()> {
             serde_json::to_string_pretty(&kuberic_operator::KubericSet::crd())?
         ),
         Operation::Run {
+            healthy_fm_restart,
             disposable_pairs,
             early_delete,
             staggered_shutdown,
@@ -102,7 +105,9 @@ async fn main() -> Result<()> {
             switchover,
             node_authority,
         } => {
-            let scenario = if disposable_pairs {
+            let scenario = if healthy_fm_restart {
+                Scenario::HealthyFmRestart
+            } else if disposable_pairs {
                 Scenario::DisposablePairs
             } else if node_authority {
                 Scenario::NodeAuthority

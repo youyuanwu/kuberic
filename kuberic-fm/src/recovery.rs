@@ -1,0 +1,264 @@
+//! One healthy, fully admitted initial configuration. Never complete pending
+//! work from inventory or run fresh bootstrap on a surviving Node.
+use anyhow::{ensure, Context, Result};
+use fube_node::control::wire::{self, Link, NodeClient, NodeRequest};
+use fube_ra::protocol::*;
+use fubst::serde::ObjectArray;
+use tokio::net::TcpListener;
+
+use crate::{CompletedConfiguration, Config, Lifetime, State};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Recovery {
+    pub completed: CompletedConfiguration,
+    pub names: Vec<String>,
+}
+
+impl Recovery {
+    pub fn validate(&self, config: &Config) -> Result<()> {
+        config.validate()?;
+        ensure!(
+            config.schema_version == Lifetime::DisposablePair as u32
+                && self.names.len() == 3
+                && self.completed.configuration_epoch == 0x1_0000_0002
+                && self.completed.primary_node_id == config.primary_node_id
+                && self.completed.members.len() == 3
+                && config.nodes.iter().all(|node| node.identity.instance == 1
+                    && node.replica_instance == 1
+                    && self
+                        .completed
+                        .members
+                        .get(&node.identity.id)
+                        .is_some_and(|member| member.replica_id == node.replica_id
+                            && member.replica_instance == node.replica_instance)),
+            "recovery requires the exact initial admitted three-member configuration"
+        );
+        Ok(())
+    }
+
+    /// The primary must also compare this request to its retained, completed
+    /// RA request before admitting replay. LFUM deliberately omits LSNs.
+    pub fn replay(&self, config: &Config, members: &[Replica]) -> Result<DoReconfiguration> {
+        self.validate(config)?;
+        let primary = config.primary_index()?;
+        let service = config.service.native();
+        let partition = config.partition_id()?;
+        let unit = FailoverUnit {
+            id: partition.clone(),
+            consistency: ConsistencyUnit {
+                id: partition,
+                ..Default::default()
+            },
+            current: Epoch {
+                data_loss: 1,
+                configuration: self.completed.configuration_epoch,
+            },
+            previous: Epoch {
+                data_loss: 1,
+                configuration: 0x1_0000_0001,
+            },
+            target: 3,
+            minimum: 2,
+        };
+        ensure!(members.len() == 3, "incomplete stable inventory");
+        let mut replicas = Vec::new();
+        for index in std::iter::once(primary).chain((0..3).filter(|i| *i != primary)) {
+            let placement = &config.nodes[index];
+            let identity = placement.identity.native().map_err(anyhow::Error::msg)?;
+            let mut replica = members
+                .iter()
+                .find(|r| r.node == identity)
+                .context("inventory omitted exact Node incarnation")?
+                .clone();
+            ensure!(
+                replica.id == placement.replica_id
+                    && replica.instance == placement.replica_instance
+                    && replica.up
+                    && replica.state == NativeReplicaState::Ready
+                    && replica.version == service.version
+                    && replica.previous_role == NativeReplicaRole::None
+                    && !replica.replication_endpoint.is_empty()
+                    && replica.first_lsn == -1
+                    && replica.last_lsn == -1
+                    && if index == primary {
+                        replica.current_role == NativeReplicaRole::Primary
+                            && !replica.service_endpoint.is_empty()
+                    } else {
+                        replica.current_role == NativeReplicaRole::Secondary
+                            && replica.service_endpoint.is_empty()
+                    },
+                "inventory does not describe the exact stable replica at slot {index}"
+            );
+            replica.previous_role = if index == primary {
+                NativeReplicaRole::Primary
+            } else {
+                NativeReplicaRole::Idle
+            };
+            replicas.push(replica);
+        }
+        Ok(DoReconfiguration {
+            configuration: Configuration {
+                service,
+                unit,
+                replicas: ObjectArray(replicas),
+            },
+            phase0_duration: i64::MAX,
+        })
+    }
+
+    fn inventory(
+        &self,
+        config: &Config,
+        index: usize,
+        body: &LfumUpload,
+    ) -> Result<DoReconfiguration> {
+        let expected = NodeUp::fresh_stateless(
+            self.names[index].clone(),
+            Lifetime::DisposablePair.node_type().into(),
+            config.nodes[index].address.into(),
+            FabricVersionInstance::native_default(),
+        )?;
+        ensure!(
+            body.generation == config.generation()?.number
+                && body.node == expected.node
+                && body.any_replica_found
+                && body.units.0.len() == 1,
+            "unexpected recovery Node or generation at slot {index}"
+        );
+        let info = &body.units.0[0];
+        let members: Vec<_> = info
+            .replicas
+            .0
+            .iter()
+            .map(|r| r.description.clone())
+            .collect();
+        let replay = self.replay(config, &members)?;
+        let mut stable = replay.configuration.unit.clone();
+        stable.previous = Epoch::default();
+        ensure!(
+            !info.local_deleted
+                && info.service == replay.configuration.service
+                && info.unit == stable
+                && info.intermediate == Epoch::default()
+                && info.report_from_primary == (index == config.primary_index()?)
+                && info
+                    .replicas
+                    .0
+                    .iter()
+                    .all(|r| r.intermediate_role == NativeReplicaRole::None),
+            "incomplete or conflicting native configuration at slot {index}"
+        );
+        Ok(replay)
+    }
+
+    pub(crate) async fn negotiate(
+        &self,
+        config: &Config,
+        listener: &TcpListener,
+        links: &mut [Option<Link>],
+        state: &mut State,
+    ) -> Result<()> {
+        self.validate(config)?;
+        let generation = config.generation()?;
+        let mut descriptions = vec![None; 3];
+        let mut replay = None;
+        for _ in 0..3 {
+            let (stream, source) = listener.accept().await?;
+            let index = config
+                .nodes
+                .iter()
+                .position(|p| source.ip() == *p.address.ip())
+                .context("foreign recovery source")?;
+            ensure!(links[index].is_none(), "duplicate recovery channel");
+            let channel = wire::accept(stream, wire::Role::Fm, wire::deadline())
+                .await
+                .map_err(anyhow::Error::msg)?;
+            let link = links[index].insert(
+                Link::new(
+                    channel,
+                    config.fm.identity.native().map_err(anyhow::Error::msg)?,
+                    config.nodes[index]
+                        .identity
+                        .native()
+                        .map_err(anyhow::Error::msg)?,
+                    generation.clone(),
+                )
+                .map_err(anyhow::Error::msg)?,
+            );
+            confirm_generation(link, &generation).await?;
+            let update = NodeRequest::generation_update(&GenerationUpdate::default(), &generation)
+                .map_err(anyhow::Error::msg)?;
+            NodeClient::new(link)
+                .map_err(anyhow::Error::msg)?
+                .send(update)
+                .await
+                .map_err(anyhow::Error::msg)?;
+            let upload = link
+                .receive(wire::deadline())
+                .await
+                .map_err(anyhow::Error::msg)?
+                .context("LFUM upload deadline")?;
+            let (body, reply) = upload
+                .reply
+                .context("missing correlated LFUM upload")?
+                .prepare_lfum_upload(link)
+                .await
+                .map_err(anyhow::Error::msg)?;
+            let request = self.inventory(config, index, &body)?;
+            ensure!(
+                replay.as_ref().is_none_or(|old| old == &request),
+                "survivor LFUM views disagree"
+            );
+            replay = Some(request);
+            descriptions[index] = Some(body.node);
+            ensure!(
+                reply
+                    .send((), generation.clone())
+                    .await
+                    .map_err(anyhow::Error::msg)?
+                    == wire::ReplyOutcome::HandedOff,
+                "LFUM upload retired before acknowledgement"
+            );
+            // The host holds this probe until its RA has consumed the LFUM ACK.
+            confirm_generation(link, &generation).await?;
+        }
+        let request = replay.context("missing recovery inventory")?;
+        let primary = links[config.primary_index()?]
+            .as_ref()
+            .context("missing Primary")?;
+        primary
+            .send(do_reconfiguration_message(&request, &generation)?)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        let incoming = primary
+            .receive(wire::deadline())
+            .await
+            .map_err(anyhow::Error::msg)?
+            .context("admission replay deadline")?;
+        ensure!(
+            incoming.reply.is_none()
+                && links
+                    .iter()
+                    .all(|link| link.as_ref().is_some_and(Link::is_live)),
+            "lost a survivor before replay"
+        );
+        state.restore_admission(
+            &self.completed,
+            descriptions.into_iter().flatten().collect(),
+            request,
+            &incoming.message,
+        )
+    }
+}
+
+async fn confirm_generation(link: &Link, header: &GenerationHeader) -> Result<()> {
+    let reply = link
+        .generation_proposal(header)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    ensure!(
+        reply.error == 0 && reply.proposed == header.number && reply.current == header.number,
+        "Node refused the exact recovery generation"
+    );
+    Ok(())
+}

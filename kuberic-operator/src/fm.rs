@@ -90,6 +90,14 @@ pub trait FmApi: Send + Sync {
     async fn allocation(&self) -> Result<Option<Allocation>>;
     async fn observe(&self) -> Result<Option<FmObservation>>;
     async fn start(&self, cohort: &FrozenCohort) -> Result<()>;
+    async fn recover(
+        &self,
+        _cohort: &FrozenCohort,
+        _owner: &crate::NativeOwner,
+        _recovery: kuberic_fm::Recovery,
+    ) -> Result<()> {
+        bail!("native recovery is not enabled for this backend")
+    }
     async fn propose_switchover(
         &self,
         cohort: &FrozenCohort,
@@ -549,6 +557,34 @@ impl FmApi for ProcessFm {
     }
 
     async fn start(&self, cohort: &FrozenCohort) -> Result<()> {
+        self.launch(cohort, None).await
+    }
+
+    async fn recover(
+        &self,
+        cohort: &FrozenCohort,
+        owner: &crate::NativeOwner,
+        recovery: kuberic_fm::Recovery,
+    ) -> Result<()> {
+        ensure!(
+            owner.holder_id == self.holder_id()
+                && kuberic_api::successor_of(owner, &cohort.allocation.fm),
+            "recovery requires this holder's exact successor term"
+        );
+        self.launch(cohort, Some((owner, recovery))).await
+    }
+
+    async fn invalidate(&self, cohort: &FrozenCohort, reason: &str) -> Result<()> {
+        self.invalidate_session(cohort, reason).await
+    }
+}
+
+impl ProcessFm {
+    async fn launch(
+        &self,
+        cohort: &FrozenCohort,
+        takeover: Option<(&crate::NativeOwner, kuberic_fm::Recovery)>,
+    ) -> Result<()> {
         self.admission.require(&cohort.allocation).await?;
         let mut session = self.session.lock().await;
         if let Some(existing) = session.as_ref() {
@@ -570,7 +606,15 @@ impl FmApi for ProcessFm {
             );
             return Ok(());
         }
-        let config = cohort.fm_config()?;
+        let mut config = cohort.fm_config()?;
+        let recovery = if let Some((owner, recovery)) = takeover {
+            config.fm.identity.instance = owner.instance;
+            config.fm.generation = owner.generation;
+            recovery.validate(&config)?;
+            Some(recovery)
+        } else {
+            None
+        };
         let mut reserved = self.listener.lock().await;
         let listener = match reserved.as_ref() {
             Some(ReservedListener::Native(listener)) => {
@@ -596,7 +640,11 @@ impl FmApi for ProcessFm {
         };
         drop(reserved);
         let listener_address = listener.local_addr()?;
-        let (status, observed) = watch::channel(State::new(config.clone())?.status());
+        let mut initial = State::new(config.clone())?.status();
+        if recovery.is_some() {
+            initial.phase = Phase::Recovering;
+        }
+        let (status, observed) = watch::channel(initial);
         let (shutdown, stopped) = oneshot::channel();
         let (invalidation, invalidated) = oneshot::channel();
         let (switchover, requests) = mpsc::channel(1);
@@ -618,6 +666,7 @@ impl FmApi for ProcessFm {
             },
             requests,
             kuberic_fm::NativeControl {
+                recovery,
                 pair_events: cohort
                     .allocation
                     .spec
@@ -650,7 +699,7 @@ impl FmApi for ProcessFm {
         Ok(())
     }
 
-    async fn invalidate(&self, cohort: &FrozenCohort, reason: &str) -> Result<()> {
+    async fn invalidate_session(&self, cohort: &FrozenCohort, reason: &str) -> Result<()> {
         let mut session = self.session.lock().await;
         let Some(session) = session.as_mut() else {
             return Ok(());

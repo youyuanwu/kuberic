@@ -32,7 +32,7 @@ impl Authority {
         }
     }
 
-    fn authorize(
+    pub(crate) fn authorize(
         &self,
         expected: &FmSession,
         successor: FmSession,

@@ -98,6 +98,35 @@ accepts writes. Test direct clients, not just the Kubernetes Service.
 
 ## FM restart with surviving RAs
 
+### Healthy initial membership
+
+The first [opt-in implementation](../../kuberic-operator/README.md#healthy-fm-restart)
+accepts only the original fully admitted schema 2 configuration. The parent
+must still have the exact three bindings and initial epoch, with no T, repair,
+switchover, teardown or requested role change. The [claim](../../kuberic-operator/src/reconciler.rs)
+re-reads the parent and changes the holder, instance and generation together
+without changing C. `configuring` covers the child writer barriers; only
+after the Service is disabled and discovery points to the successor does
+`recovering` allow the Nodes to negotiate.
+
+1. Each [Node](../../kuberic-node/src/handover.rs) waits for drained adapter
+   work and a completed local configuration, authorizes the exact successor
+   under RA's generation lock, retires its old link and dials the same FM
+   Service. The application and RA stay alive.
+2. The [new FM](../../kuberic-fm/src/recovery.rs) negotiates a native generation
+   proposal and update. It checks each correlated LFUM upload against the
+   expected Node, service, partition, roles, endpoints and identities.
+   A second proposal is held until that Node's send and receive generations
+   both advance and no LFUM upload remains.
+3. All three inventories must agree. LFUM strips LSNs, so the FM only
+   reconstructs the **initial admission** recipe. The Primary host checks
+   the entire request against its retained completed RA request before
+   dispatch. Fube's duplicate path returns its native final reply. Only that
+   exact successful reply matching C restores FM membership and permits
+   publication. No fresh bootstrap or new replica epoch is used.
+
+### Remaining recovery cuts
+
 The [existing handover proposal](../operator-restart-design.md#6-recovery-is-normal-reconciliation-after-ownership-handover)
 requires all three original Nodes. It cannot recover if one pair is dead
 and only the new FM can replace it. The proposed extension must:

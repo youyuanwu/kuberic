@@ -19,6 +19,7 @@ const REPLAY_HISTORY: usize = 32;
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
     Bootstrap,
+    Recovering,
     Creating,
     Building,
     Configuring,
@@ -340,7 +341,7 @@ pub struct State {
     lifetime: crate::Lifetime,
     primary: usize,
     initial: AddPrimary,
-    node_up: Vec<Option<NodeUp>>,
+    node_up: Vec<Option<NodeDescription>>,
     bootstrapped: [bool; 3],
     primary_reply: Option<AddPrimaryReply>,
     builds: Vec<AddReplicaReply>,
@@ -433,6 +434,44 @@ impl State {
         })
     }
 
+    pub(crate) fn restore_admission(
+        &mut self,
+        completed: &CompletedConfiguration,
+        descriptions: Vec<NodeDescription>,
+        request: DoReconfiguration,
+        message: &Message,
+    ) -> Result<()> {
+        ensure!(
+            self.phase() == Phase::Bootstrap && descriptions.len() == 3,
+            "not a fresh recovery session"
+        );
+        let mut recovered = self.clone();
+        recovered.node_up = descriptions.into_iter().map(Some).collect();
+        recovered.bootstrapped = [true; 3];
+        ensure!(
+            recovered.native_action(self.primary, message)? == "DoReconfigurationReply",
+            "missing admission replay"
+        );
+        let (reply, owner) = decode_do_reconfiguration_reply(message)?;
+        let expected = Self::completion_membership(&request.configuration);
+        ensure!(
+            owner == Owner::Fm
+                && reply.error == 0
+                && reply.unit == expected.unit
+                && reply.replicas == expected.replicas,
+            "replayed admission differs from stable inventory"
+        );
+        recovered.configuration = Some(request);
+        recovered.configured = Some(reply);
+        ensure!(
+            recovered.completed_configuration().as_ref() == Some(completed),
+            "replayed admission differs from committed membership"
+        );
+        recovered.record_completion(self.primary, "DoReconfigurationReply", message);
+        *self = recovered;
+        Ok(())
+    }
+
     pub fn phase(&self) -> Phase {
         if self.error.is_some() {
             Phase::ControlUnknown
@@ -460,14 +499,14 @@ impl State {
             Phase::Restoring
         } else if !self.bootstrapped.iter().all(|ready| *ready) {
             Phase::Bootstrap
+        } else if self.configured.is_some() {
+            Phase::Serving
         } else if self.primary_reply.is_none() {
             Phase::Creating
         } else if self.builds.len() != 2 {
             Phase::Building
-        } else if self.configured.is_none() {
-            Phase::Configuring
         } else {
-            Phase::Serving
+            Phase::Configuring
         }
     }
 
@@ -1002,6 +1041,8 @@ impl State {
                 admission = proposal;
                 (Operation::RepairConfigure, self.primary, message)
             }
+        } else if self.configured.is_some() {
+            return Ok(None);
         } else if self.primary_reply.is_none() {
             (
                 Operation::Primary,
@@ -1031,12 +1072,10 @@ impl State {
                 self.primary,
                 add_replica_message(&request, &generation)?,
             )
-        } else if self.configured.is_none() {
+        } else {
             let (proposal, message) = self.admission_message(&generation)?;
             admission = proposal;
             (Operation::Configure, self.primary, message)
-        } else {
-            return Ok(None);
         };
         Ok(Some(OperationProposal {
             authority: self.proposal_authority()?,
@@ -1272,7 +1311,7 @@ impl State {
                         && body.node.node_type == self.lifetime.node_type()
                         && self.node_up[node]
                             .as_ref()
-                            .is_none_or(|original| original == &body),
+                            .is_none_or(|original| original == &body.node),
                     "NodeUp changed the original node address, version or description"
                 );
                 let ack = NodeUpAck::fresh_activated(body.node.version.clone(), 0)?;
@@ -1520,7 +1559,7 @@ impl State {
             match proposal.decision {
                 ObservationDecision::NoChange => {}
                 ObservationDecision::NodeUp(body) => {
-                    self.node_up[proposal.observation.node] = Some(*body)
+                    self.node_up[proposal.observation.node] = Some(body.node)
                 }
                 ObservationDecision::Bootstrap => {
                     self.bootstrapped[proposal.observation.node] = true

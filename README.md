@@ -15,7 +15,7 @@ Kuberic does not depend on fube's standalone
 `kuberic-api` shares the KubericSet schema and canonical authority validation
 between controller and Node consumers. Every KubericSet gets parent-scoped
 read-only API access and its Node hosts observe Kubernetes directly. There is
-no token-free compatibility mode or opt-in flag. This does **not** enable
+no token-free compatibility mode. API access alone does **not** enable
 operator restart or native session takeover.
 
 ## Current scope
@@ -38,7 +38,7 @@ immutable original nodes. The Kubernetes-facing library and experimental
 [`kuberic-operator`](kuberic-operator/README.md) are qualified against a mock
 API, local processes and an isolated KinD cluster. The operator provides a
 namespace-scoped watch/requeue loop, image build and installation manifests;
-it is not production-ready or restart-recoverable. The default failover is
+it is not production-ready and defaults to refusing restart. The default failover is
 an application-process crash, not Node/Pod loss or a network partition.
 Repeated/reverse healthy planned 3/2 switchovers are supported through the
 original native owners, including after completed application-crash repair.
@@ -61,6 +61,8 @@ own FM-core and durable-reconciler work, with explicit fube recovery gates.
 The [experimental disposable pair profile](kuberic-operator/README.md#experimental-disposable-pairs)
 replaces the RA host and application together after verified container
 termination. It does not need a persistent local RA store.
+An additional [healthy FM restart](kuberic-operator/README.md#healthy-fm-restart)
+opt-in supports a single takeover from the initial stable configuration.
 
 ## Build and basic tests
 
@@ -82,7 +84,8 @@ The [standalone schema 2 prototype](docs/replica-manager/implementation-plan.md#
 also exercises confirmed pair loss, two-survivor writes, cold replacement
 and later promotion of a rebuilt replica. The [local controller prototype](docs/replica-manager/implementation-plan.md#local-controller-prototype)
 also drives replacement through mock Pod and ConfigMap UIDs. The [KinD journey](kuberic-kind-tests/README.md#disposable-pair-qualification)
-uses real kubelet termination and changed Pod IPs. Neither profile recovers a restarted FM.
+uses real kubelet termination and changed Pod IPs. A separate journey restarts
+the operator before either fault and verifies both later repairs.
 Use `cargo test --workspace -- --list` for the live inventory.
 
 Real-process safety journeys also pause an owned Secondary before a

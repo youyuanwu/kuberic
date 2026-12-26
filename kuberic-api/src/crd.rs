@@ -252,6 +252,7 @@ pub enum ControllerPhase {
     Provisioning,
     Configuring,
     Starting,
+    Recovering,
     Reconfiguring,
     Switching,
     Restoring,

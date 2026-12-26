@@ -68,6 +68,23 @@ becomes Primary on the second cycle. Final cleanup is matched to the last
 cohort, not the original Pod names. Only the host injects faults; the driver
 has no workload mutation privileges.
 
+## Healthy FM restart
+
+```sh
+cargo test --locked -p kuberic-kind-tests --test kind healthy_fm_restart -- --ignored --nocapture
+```
+
+Only this journey enables the additional experimental healthy restart flag.
+After an acknowledged write the host verifies the sole operator's executable
+and kills its process. The Deployment container restarts in the same Pod.
+The driver requires a new holder, FM instance and control generation, with
+the original membership, Primary, replica epoch and endpoint unchanged.
+The host checks all three Node sessions, application PIDs and runtime roots,
+including completion of the new generation uploads. The driver reads and
+writes through the Service, then runs both disposable-pair fault cycles
+under the new FM and verifies final cleanup. The host requires exactly one
+operator restart. This does not exercise restart after either repair.
+
 ## What is exercised
 
 The host test process prepares and observes the isolated cluster. Ordinary

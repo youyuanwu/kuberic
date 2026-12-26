@@ -6,6 +6,52 @@ use crate::{AcceptedNativeIntent, KubericSet};
 
 const PRIMARY_INCREMENT: i64 = 0x1_0000_0001;
 
+/// The first takeover cut excludes every outstanding operation and any
+/// later configuration whose original admission recipe is not recoverable.
+pub fn healthy_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
+    let projection = validate_authority(set)?;
+    let status = set.status.as_ref().context("missing accepted status")?;
+    let cohort = status.cohort().context("missing recovery bindings")?;
+    let completed = projection
+        .completed
+        .context("missing completed configuration")?;
+    ensure!(
+        set.metadata.deletion_timestamp.is_none()
+            && set.spec == cohort.allocation.spec
+            && set.metadata.generation == Some(cohort.allocation.generation)
+            && matches!(
+                status.phase,
+                crate::ControllerPhase::Serving
+                    | crate::ControllerPhase::Configuring
+                    | crate::ControllerPhase::Recovering
+            )
+            && status.target_primary_node_id.as_ref() == Some(&completed.primary_node_id)
+            && status.switchover.is_none()
+            && status.teardown.is_none()
+            && status.bootstrap_wait.is_none()
+            && projection.accepted.is_none()
+            && projection.repair.is_none()
+            && status.pair_retirement.is_none(),
+        "FM recovery requires stable membership with no pending work"
+    );
+    let recovery = kuberic_fm::Recovery {
+        completed,
+        names: cohort
+            .allocation
+            .nodes
+            .iter()
+            .map(|node| node.pod_name.clone())
+            .collect(),
+    };
+    recovery.validate(&cohort.fm_config()?)?;
+    Ok(recovery)
+}
+
+pub fn successor_of(owner: &crate::NativeOwner, seed: &crate::FmAuthority) -> bool {
+    seed.instance.checked_add(1) == Some(owner.instance)
+        && seed.generation.checked_add(1) == Some(owner.generation)
+}
+
 /// Interpret one canonical parent revision without performing effects.
 pub fn validate_authority(set: &KubericSet) -> Result<AuthorityProjection> {
     let status = set

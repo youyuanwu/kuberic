@@ -61,10 +61,17 @@ impl<'a> AuthorityView<'a> {
             .status
             .cohort()
             .context("native work requires complete original bindings")?;
+        let mut config = cohort.fm_config()?;
+        if cohort.allocation.spec.disposable_pairs
+            && kuberic_api::successor_of(&self.authority.owner, &cohort.allocation.fm)
+        {
+            config.fm.identity.instance = self.authority.owner.instance;
+            config.fm.generation = self.authority.owner.generation;
+        }
         ensure!(
-            proposal.matches_config(&cohort.fm_config()?)
-                && self.authority.owner.instance == cohort.allocation.fm.instance
-                && self.authority.owner.generation == cohort.allocation.fm.generation,
+            proposal.matches_config(&config)
+                && self.authority.owner.instance == config.fm.identity.instance
+                && self.authority.owner.generation == config.fm.generation,
             "native work requires the original admitted owner and exact session scope"
         );
         let unchanged_observation = proposal.is_observation()

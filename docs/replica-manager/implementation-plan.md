@@ -216,11 +216,19 @@ the Primary Service, and complete finalizer-driven teardown. If the platform
 cannot prove termination of the exact pair, stop at the local proof; Pod
 absence is not an acceptable substitute.
 
+### 5. Healthy FM restart (partial)
+
+The [healthy initial membership cut](reconfiguration.md#healthy-initial-membership)
+is implemented and qualified in KinD, including subsequent pair replacement.
+The operator and all three Nodes must have the current implementation.
+Restart **after** membership changes, with a missing pair or while build,
+admission, switchover or teardown is in progress remains unsupported.
+
 ## Later phases
 
 | Phase | Start only after | Required result |
 |---|---|---|
-| 5. FM restart | Phase 4 and a verified observation/replay contract | Recover with healthy membership first, then a missing pair, then interrupted build or admission. Fence the old FM without changing accepted intent. |
+| 5 (remaining). FM restart | Verified observation/replay for each additional cut | Recover with a missing pair, then interrupted build or admission. Fence the old FM without changing accepted intent. |
 | 6. Advanced failures | Phase 5 and explicit fencing and supersession rules | Qualify partitions, stale reads, coordinator loss during swap and combined failures against the [interruption matrix](validation.md#interruption-matrix). |
 | 7. Persistent applications | Phase 5 and a provider-specific [recovery evidence contract](reconstruction.md#persistent-applications-are-a-separate-contract) | Validate exclusive storage ownership, history and copy state before rejoin. Do not infer RA authority from a checkpoint. |
 

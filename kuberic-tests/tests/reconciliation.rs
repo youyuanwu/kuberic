@@ -10,6 +10,53 @@ use kuberic_fm::{AcceptedIntent, Phase, State};
 use support::*;
 
 #[test]
+fn healthy_replay_recovers_only_the_exact_original_admission() {
+    let mut config = config();
+    config.schema_version = kuberic_fm::Lifetime::DisposablePair as u32;
+    let mut state = State::new(config.clone()).unwrap();
+    bootstrap(&mut state, &config);
+    for _ in 0..3 {
+        let work = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
+        state
+            .observe(work.node, &completion(&work.message))
+            .unwrap();
+    }
+    let admission = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
+    let original = decode_do_reconfiguration(&admission.message).unwrap().0;
+    let reply = completion(&admission.message);
+    state.observe(admission.node, &reply).unwrap();
+    let recovery = kuberic_fm::Recovery {
+        completed: state.status().completed_configuration.unwrap(),
+        names: (1..=3).map(|i| format!("node{i}")).collect(),
+    };
+    let mut members = decode_do_reconfiguration_reply(&reply)
+        .unwrap()
+        .0
+        .replicas
+        .0;
+    members.reverse();
+    assert_eq!(recovery.replay(&config, &members).unwrap(), original);
+    for fault in 0..7 {
+        let mut changed = members.clone();
+        match fault {
+            0 => {
+                changed.pop();
+            }
+            1 => changed[0].node.instance += 1,
+            2 => changed[0].instance += 1,
+            3 => changed[0].current_role = NativeReplicaRole::Idle,
+            4 => changed[0].state = NativeReplicaState::InBuild,
+            5 => changed[0].replication_endpoint.clear(),
+            _ => changed[0].last_lsn = 100,
+        }
+        assert!(recovery.replay(&config, &changed).is_err());
+    }
+    let mut later = recovery;
+    later.completed.configuration_epoch += 1;
+    assert!(later.replay(&config, &members).is_err());
+}
+
+#[test]
 fn disposable_pair_loss_is_one_decision_across_report_eof_and_termination_orderings() {
     let mut config = config();
     config.schema_version = kuberic_fm::Lifetime::DisposablePair as u32;

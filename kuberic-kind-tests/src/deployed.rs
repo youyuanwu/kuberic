@@ -28,7 +28,10 @@ pub async fn run(scenario: Scenario) -> Result<()> {
     ))?;
     desired.metadata.namespace = Some(namespace.clone());
     desired.spec.image = image;
-    let pairs = scenario == Scenario::DisposablePairs;
+    let pairs = matches!(
+        scenario,
+        Scenario::DisposablePairs | Scenario::HealthyFmRestart
+    );
     desired.spec.disposable_pairs = pairs;
     if scenario == Scenario::CopyHeldSecondaryRepair {
         desired.spec.package_path = "/opt/fube/gated-package".into();
@@ -204,6 +207,77 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                 "event": "application_write_read", "write": written, "read": read
             })
         );
+        if scenario == Scenario::HealthyFmRestart {
+            let initial = started.status.as_ref().context("missing stable baseline")?;
+            let baseline = initial
+                .native_authority
+                .as_ref()
+                .context("missing initial authority")?;
+            println!(
+                "{}",
+                serde_json::json!({"event":"restart_ready","cohort":cohort, "set_uid":uid})
+            );
+            let deadline = Instant::now() + Duration::from_secs(90);
+            loop {
+                let current = sets.get(&name).await?;
+                let status = current.status.as_ref().context("missing recovery status")?;
+                let authority = status
+                    .native_authority
+                    .as_ref()
+                    .context("missing recovered authority")?;
+                ensure!(
+                    current.uid().as_ref() == Some(&uid)
+                        && status.cohort().as_ref() == Some(&cohort)
+                        && status.configuration_epoch == initial.configuration_epoch
+                        && status.primary_node_id == initial.primary_node_id
+                        && authority.members == baseline.members
+                        && authority.repair.is_none()
+                        && authority.accepted.is_none()
+                        && status.phase != ControllerPhase::Blocked,
+                    "recovery changed stable membership or blocked: {status:?}"
+                );
+                if authority.owner.holder_id != owner.holder_id {
+                    ensure!(
+                        kuberic_api::successor_of(&authority.owner, &cohort.allocation.fm),
+                        "wrong takeover term"
+                    );
+                    if status.phase == ControllerPhase::Serving {
+                        ensure!(
+                            status.service_endpoint == initial.service_endpoint,
+                            "recovery changed native endpoint"
+                        );
+                        break;
+                    }
+                    ensure!(
+                        status.service_endpoint.is_none(),
+                        "published before recovery"
+                    );
+                }
+                ensure!(
+                    Instant::now() < deadline,
+                    "FM restart timed out: {status:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            wait_for_service(&endpoint).await?;
+            ensure!(
+                application(&endpoint, "read")
+                    .await?
+                    .contains("value=acknowledged")
+                    && application(&endpoint, "write-more")
+                        .await?
+                        .starts_with("OK")
+                    && application(&endpoint, "read")
+                        .await?
+                        .contains("value=continued"),
+                "lost data after restart"
+            );
+            println!(
+                "{}",
+                serde_json::json!({"event":"restart_complete","cohort":cohort, "set_uid":uid})
+            );
+            await_host_restoration(&client, &namespace, 2, &uid).await?;
+        }
         if scenario == Scenario::Switchover {
             let mut current = started.clone();
             let mut next_write = 2;
@@ -236,6 +310,7 @@ pub async fn run(scenario: Scenario) -> Result<()> {
             scenario,
             Scenario::PrimaryAppFailover
                 | Scenario::DisposablePairs
+                | Scenario::HealthyFmRestart
                 | Scenario::SecondaryAppRepair
                 | Scenario::CopyHeldSecondaryRepair
         ) {
@@ -249,13 +324,19 @@ pub async fn run(scenario: Scenario) -> Result<()> {
             } else {
                 [(1, 0), (0, 1)]
             };
-            for (cycle, ((victim, primary), (before, command, after))) in cycles
-                .into_iter()
-                .zip([
+            let writes = if scenario == Scenario::HealthyFmRestart {
+                [
+                    ("continued", "write-final", "final"),
+                    ("final", "write 4", "write-4"),
+                ]
+            } else {
+                [
                     ("acknowledged", "write-more", "continued"),
                     ("continued", "write-final", "final"),
-                ])
-                .enumerate()
+                ]
+            };
+            for (cycle, ((victim, primary), (before, command, after))) in
+                cycles.into_iter().zip(writes).enumerate()
             {
                 let deadline = Instant::now() + Duration::from_secs(30);
                 loop {

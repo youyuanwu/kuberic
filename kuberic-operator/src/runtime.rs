@@ -37,6 +37,7 @@ pub struct Config {
 }
 
 struct Owner {
+    predecessor: Option<crate::NativeOwner>,
     name: String,
     uid: String,
     reconciler: Reconciler,
@@ -46,6 +47,7 @@ struct Owner {
 }
 
 pub struct Operator {
+    healthy_restart: bool,
     disposable_pairs: bool,
     client: Client,
     config: Config,
@@ -79,6 +81,7 @@ impl Operator {
         let (native_events, native_receiver) = mpsc::unbounded_channel();
         Ok(Self {
             disposable_pairs: false,
+            healthy_restart: false,
             client,
             config,
             owners: Mutex::new(BTreeMap::new()),
@@ -90,6 +93,11 @@ impl Operator {
 
     pub fn with_disposable_pairs(mut self) -> Self {
         self.disposable_pairs = true;
+        self
+    }
+
+    pub fn with_healthy_restart(mut self) -> Self {
+        self.healthy_restart = true;
         self
     }
 
@@ -127,16 +135,37 @@ impl Operator {
         } else {
             processes
         });
+        let recovery = set.status.as_ref().filter(|s| {
+            self.healthy_restart
+                && self.disposable_pairs
+                && set.spec.disposable_pairs
+                && s.phase == crate::ControllerPhase::Serving
+                && s.native_authority
+                    .as_ref()
+                    .zip(s.allocation.as_ref())
+                    .is_some_and(|(native, allocation)| {
+                        native.owner.instance == allocation.fm.instance
+                            && native.owner.generation == allocation.fm.generation
+                    })
+                && kuberic_api::healthy_recovery(set).is_ok()
+        });
+        let predecessor = recovery
+            .and_then(|s| s.native_authority.as_ref())
+            .map(|a| a.owner.clone());
+        let seed = recovery.and_then(|s| s.allocation.as_ref()).map(|a| &a.fm);
         let reconciler = Reconciler::new(
             self.client.clone(),
             Settings {
                 namespace: self.config.namespace.clone(),
                 fm: FmAuthority {
-                    id: uuid::Uuid::new_v4().simple().to_string(),
-                    instance: 1,
+                    id: seed.map_or_else(
+                        || uuid::Uuid::new_v4().simple().to_string(),
+                        |fm| fm.id.clone(),
+                    ),
+                    instance: seed.map_or(1, |fm| fm.instance),
                     address: None,
                     service_uid: None,
-                    generation: 1,
+                    generation: seed.map_or(1, |fm| fm.generation),
                 },
                 node_port: self.config.node_port,
                 teardown_timeout_ms: self.config.teardown_timeout_ms,
@@ -145,6 +174,7 @@ impl Operator {
             processes.clone(),
         )?;
         let owner = Arc::new(Owner {
+            predecessor,
             name: set.name_any(),
             uid: uid.clone(),
             reconciler,
@@ -165,6 +195,15 @@ impl Operator {
             return Ok(Action::await_change());
         }
         let owner = self.owner(&current).await?;
+        if let Some(predecessor) = &owner.predecessor {
+            if owner.fm.allocation().await?.is_none() {
+                owner
+                    .reconciler
+                    .claim_healthy(&current, predecessor)
+                    .await?;
+                return Ok(Action::requeue(Duration::from_millis(10)));
+            }
+        }
         let outcome = if current
             .status
             .as_ref()
@@ -325,7 +364,7 @@ impl Operator {
             "{}",
             serde_json::json!({
                 "event": "operator_started", "namespace": self.config.namespace,
-                "restart_recovery": false
+                "restart_recovery": self.healthy_restart
             })
         );
         let receiver = self

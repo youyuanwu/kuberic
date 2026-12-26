@@ -1,5 +1,5 @@
 use super::*;
-use crate::replacement::{Events, Update};
+use crate::replacement::{Events, ParentUpdate, Update};
 
 fn checked(
     set: &KubericSet,
@@ -17,9 +17,7 @@ fn checked(
     ensure!(
         cohort.allocation == launch.allocation
             && set.spec == launch.allocation.spec
-            && cohort.bindings[local] == launch.bindings[local]
-            && owner.instance == launch.allocation.fm.instance
-            && owner.generation == launch.allocation.fm.generation,
+            && cohort.bindings[local] == launch.bindings[local],
         "parent, local Pod or FM changed during pair observation"
     );
     Ok((cohort, owner.clone()))
@@ -77,8 +75,15 @@ pub(super) async fn run(
     let sets = Api::<KubericSet>::namespaced(client, &launch.allocation.namespace);
     let name = &launch.allocation.resource_name;
     let first = tokio::time::timeout(Duration::from_secs(5), sets.get(name)).await??;
-    let (mut previous, owner) = checked(&first, &launch, local)?;
-    ensure!(previous == launch, "launch configuration no longer current");
+    let (mut previous, mut owner) = checked(&first, &launch, local)?;
+    ensure!(
+        previous == launch
+            && ((owner.instance == launch.allocation.fm.instance
+                && owner.generation == launch.allocation.fm.generation)
+                || (config.node.identity.instance > 1
+                    && kuberic_api::successor_of(&owner, &launch.allocation.fm))),
+        "launch configuration no longer current"
+    );
     if config.node.identity.instance > 1 {
         let retired = first
             .status
@@ -99,7 +104,15 @@ pub(super) async fn run(
         "message":"native session matches committed owner"})
     );
     let (tx, rx) = tokio::sync::mpsc::channel(1);
-    let native = crate::run_inner(config, stop, None, Some(Events::Parent(rx)));
+    let native = crate::run_inner(
+        config,
+        stop,
+        None,
+        Some(Events::Parent {
+            launch_owner: owner.clone(),
+            updates: rx,
+        }),
+    );
     tokio::pin!(native);
     let watch = watcher::Config::default().fields(&format!("metadata.name={name}"));
     let mut events = watcher(sets.clone(), watch.clone()).boxed();
@@ -120,12 +133,35 @@ pub(super) async fn run(
             let Ok((current, observed)) = checked(&set, &launch, local) else {
                 continue;
             };
-            if owner != observed || current == previous {
+            if owner != observed {
+                if owner.holder_id != observed.holder_id
+                    && owner.instance == launch.allocation.fm.instance
+                    && owner.generation == launch.allocation.fm.generation
+                    && current == launch
+                    && current == previous
+                    && kuberic_api::successor_of(&observed, &launch.allocation.fm)
+                    && set.status.as_ref().is_some_and(|s| {
+                        s.phase == kuberic_api::ControllerPhase::Recovering
+                            && s.service_endpoint.is_none()
+                    })
+                    && kuberic_api::healthy_recovery(&set).is_ok()
+                {
+                    let mut fm = launch.allocation.fm.native().expect("validated FM");
+                    fm.identity.instance = observed.instance;
+                    fm.generation = observed.generation;
+                    if tx.send(ParentUpdate::Owner(fm)).await.is_err() {
+                        return;
+                    }
+                    owner = observed;
+                }
+                continue;
+            }
+            if current == previous {
                 continue;
             }
             match peer_update(&set, &previous, &current) {
                 Ok(update) => {
-                    if tx.send(update).await.is_err() {
+                    if tx.send(ParentUpdate::Peer(update)).await.is_err() {
                         return;
                     }
                     previous = current;

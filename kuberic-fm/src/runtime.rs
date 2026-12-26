@@ -18,6 +18,7 @@ pub struct NativeControl {
     pub work: mpsc::Sender<NativeWork>,
     pub notify: Arc<dyn Fn() -> Result<()> + Send + Sync>,
     pub pair_events: Option<mpsc::Receiver<Result<PairEvent>>>,
+    pub recovery: Option<crate::Recovery>,
 }
 
 struct Acceptance {
@@ -304,6 +305,19 @@ async fn drive(
     };
     let mut stopping = false;
     let mut admitted = [false; 3];
+    if let Some(recovery) = acceptance
+        .control
+        .as_mut()
+        .and_then(|control| control.recovery.take())
+    {
+        tokio::time::timeout(
+            Duration::from_secs(45),
+            recovery.negotiate(config, &listener, links, state),
+        )
+        .await
+        .context("healthy FM recovery deadline")??;
+        admitted.fill(true);
+    }
     tokio::pin!(shutdown);
     loop {
         let now = started.elapsed();

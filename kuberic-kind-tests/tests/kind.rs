@@ -4,6 +4,15 @@ use kuberic_kind_tests::{host::Cluster, Scenario};
 
 #[test]
 #[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn healthy_fm_restart_retains_original_replicas_and_writes() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::HealthyFmRestart)
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
 fn disposable_pairs_replace_terminated_pods_and_preserve_service_writes() {
     Cluster::from_env()
         .unwrap()

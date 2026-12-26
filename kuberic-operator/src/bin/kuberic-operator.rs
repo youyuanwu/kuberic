@@ -17,6 +17,8 @@ enum Operation {
     Run {
         #[arg(long)]
         experimental_disposable_pairs: bool,
+        #[arg(long, requires = "experimental_disposable_pairs")]
+        experimental_healthy_fm_restart: bool,
         #[arg(long, env = "POD_NAMESPACE")]
         namespace: String,
         #[arg(long, env = "POD_IP")]
@@ -52,6 +54,7 @@ async fn main() -> Result<()> {
         ),
         Operation::Run {
             experimental_disposable_pairs,
+            experimental_healthy_fm_restart,
             namespace,
             advertise_ip,
             node_port,
@@ -75,8 +78,13 @@ async fn main() -> Result<()> {
                     requeue: Duration::from_millis(requeue_ms),
                 },
             )?;
-            let operator = Arc::new(if experimental_disposable_pairs {
+            let operator = if experimental_disposable_pairs {
                 operator.with_disposable_pairs()
+            } else {
+                operator
+            };
+            let operator = Arc::new(if experimental_healthy_fm_restart {
+                operator.with_healthy_restart()
             } else {
                 operator
             });
