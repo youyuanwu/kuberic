@@ -113,7 +113,10 @@ pub fn node_up(config: &Config, node: usize) -> Message {
     node_up_message(
         &NodeUp::fresh_stateless(
             format!("node{}", node + 1),
-            "fube-node".into(),
+            kuberic_fm::Lifetime::from_schema(config.schema_version)
+                .unwrap()
+                .node_type()
+                .into(),
             config.nodes[node].address.into(),
             FabricVersionInstance::native_default(),
         )

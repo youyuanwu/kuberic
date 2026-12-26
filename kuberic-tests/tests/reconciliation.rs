@@ -10,6 +10,57 @@ use kuberic_fm::{AcceptedIntent, Phase, State};
 use support::*;
 
 #[test]
+fn disposable_pair_rejects_queued_predecessor_inventory_at_the_same_placement() {
+    let mut original = config();
+    original.schema_version = kuberic_fm::Lifetime::DisposablePair as u32;
+    let mut successor = original.clone();
+    successor.nodes[0].identity.instance += 1;
+    successor.nodes[0].replica_id += 1;
+    successor.nodes[0].replica_instance += 1;
+
+    // Empty bootstrap inventory has no replica body to identify its sender.
+    let inventory = replica_up_message(
+        &ReplicaUp {
+            last: true,
+            ..Default::default()
+        },
+        Owner::Fm,
+    )
+    .unwrap();
+    let mut old = State::new(original.clone()).unwrap();
+    old.observe(0, &node_up(&original, 0)).unwrap();
+    let delayed = old.propose_observation(0, &inventory).unwrap();
+    let mut current = State::new(successor.clone()).unwrap();
+    current.observe(0, &node_up(&successor, 0)).unwrap();
+    assert!(current
+        .accept_observation(delayed)
+        .unwrap_err()
+        .to_string()
+        .contains("incarnation"));
+    assert!(current.observe(0, &inventory).unwrap().is_some());
+}
+
+#[test]
+fn disposable_pairs_cannot_mix_with_fixed_nodes_or_repair_only_the_application() {
+    let fixed = config();
+    let mut pairs = fixed.clone();
+    pairs.schema_version = kuberic_fm::Lifetime::DisposablePair as u32;
+    let mut state = State::new(pairs.clone()).unwrap();
+    assert!(state.propose_observation(0, &node_up(&fixed, 0)).is_err());
+    assert!(State::new(fixed)
+        .unwrap()
+        .propose_observation(0, &node_up(&pairs, 0))
+        .is_err());
+    bootstrap(&mut state, &pairs);
+    let replies = serving(&mut state);
+    let committed = decode_do_reconfiguration_reply(&replies[3].1).unwrap().0;
+    let report = current_app_host_loss(&pairs, &committed, 1);
+    let error = state.propose_app_host_loss(1, &report).unwrap_err();
+    assert!(error.to_string().contains("verified termination"));
+    assert!(state.authority_projection().repair.is_none());
+}
+
+#[test]
 fn authority_projection_does_not_admit_created_or_ready_idle_replicas() {
     let config = config();
     let mut state = State::new(config.clone()).unwrap();

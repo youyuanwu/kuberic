@@ -12,7 +12,7 @@ use std::{
 };
 
 use kuberic_api::FrozenCohort;
-pub use kuberic_fm::{Fm, Identity, Placement};
+pub use kuberic_fm::{Fm, Identity, Lifetime, Placement};
 
 pub const RUN_ROOT: &str = "/run/fube";
 
@@ -223,8 +223,11 @@ impl Config {
     pub fn validate(&self) -> Result<()> {
         let deployment = uuid::Uuid::parse_str(&self.deployment).map_err(err)?;
         let partition = uuid::Uuid::parse_str(&self.partition).map_err(err)?;
-        if self.schema_version != 1
-            || deployment.is_nil()
+        let lifetime = Lifetime::from_schema(self.schema_version)?;
+        if lifetime == Lifetime::DisposablePair && self.authority.is_some() {
+            return Err("disposable pairs require a standalone Node without a Pod binding".into());
+        }
+        if deployment.is_nil()
             || partition.is_nil()
             || self.name.is_empty()
             || self.name.len() > 128

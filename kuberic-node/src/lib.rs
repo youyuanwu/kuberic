@@ -7,7 +7,7 @@ pub mod authority;
 pub mod config;
 pub mod observer;
 
-pub use config::{AuthorityBinding, Config, Fm, Identity, Placement, RUN_ROOT};
+pub use config::{AuthorityBinding, Config, Fm, Identity, Lifetime, Placement, RUN_ROOT};
 use fube_hosting::local::{Activation, NodeContext, Options};
 use fube_local_host::manifest::Package;
 use fube_node::{
@@ -82,6 +82,7 @@ fn activation(config: &Config) -> Result<Activation> {
 
 struct Host {
     config: Config,
+    lifetime: Lifetime,
     peers: Vec<Peer>,
     fm: Option<Link>,
     fm_incoming: Option<Incoming>,
@@ -154,6 +155,7 @@ impl Host {
             })
             .collect();
         let owner = Self {
+            lifetime: Lifetime::from_schema(config.schema_version)?,
             config,
             peers,
             fm: None,
@@ -230,7 +232,10 @@ impl Host {
             .as_ref()
             .and_then(|snapshot| snapshot.committed.as_ref());
         let status = serde_json::json!({
-            "schema_version": 1, "protocol_profile": "external-fm-volatile-configured-v1",
+            "schema_version": 1, "protocol_profile": match self.lifetime {
+                Lifetime::FixedNode => "external-fm-volatile-configured-v1",
+                Lifetime::DisposablePair => "external-fm-volatile-pair-v2",
+            },
             "replica_set": {"target": self.config.target, "minimum": self.config.minimum, "immutable": true},
             "deployment": self.config.deployment, "node": self.config.node.identity,
             "name": self.config.name, "address": self.config.node.address, "stage": stage,
@@ -371,7 +376,7 @@ impl Host {
         let version = FabricVersionInstance::native_default();
         let up = NodeUp::fresh_stateless(
             self.config.name.clone(),
-            "fube-node".into(),
+            self.lifetime.node_type().into(),
             self.config.node.address.into(),
             version,
         )

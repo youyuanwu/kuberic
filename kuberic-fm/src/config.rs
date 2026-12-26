@@ -10,6 +10,32 @@ mod types;
 use serde::{Deserialize, Serialize};
 pub use types::{Fm, Identity, Placement};
 
+/// Standalone FM and Node configurations opt into a lifetime together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lifetime {
+    FixedNode = 1,
+    DisposablePair = 2,
+}
+
+impl Lifetime {
+    pub fn from_schema(version: u32) -> Result<Self, String> {
+        match version {
+            1 => Ok(Self::FixedNode),
+            2 => Ok(Self::DisposablePair),
+            _ => Err(format!(
+                "unsupported Kuberic configuration schema {version}"
+            )),
+        }
+    }
+
+    pub fn node_type(self) -> &'static str {
+        match self {
+            Self::FixedNode => "fube-node",
+            Self::DisposablePair => "kuberic-disposable-pair",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceConfig {
@@ -108,10 +134,7 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
-        ensure!(
-            self.schema_version == 1,
-            "unsupported FM configuration schema"
-        );
+        Lifetime::from_schema(self.schema_version).map_err(anyhow::Error::msg)?;
         ensure!(
             !uuid::Uuid::parse_str(&self.deployment)?.is_nil()
                 && !uuid::Uuid::parse_str(&self.partition)?.is_nil(),

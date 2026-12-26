@@ -185,6 +185,7 @@ enum LifecycleCompletion {
 #[derive(Clone, Debug, PartialEq)]
 #[must_use]
 pub struct ObservationProposal {
+    source: NodeInstance,
     authority: ProposalAuthority,
     observation: Outbound,
     decision: ObservationDecision,
@@ -293,6 +294,7 @@ struct Repair {
 #[derive(Clone)]
 pub struct State {
     config: Config,
+    lifetime: crate::Lifetime,
     primary: usize,
     initial: AddPrimary,
     node_up: Vec<Option<NodeUp>>,
@@ -357,6 +359,8 @@ impl State {
             .map(|node| (node.replica_id, node.replica_instance))
             .collect();
         Ok(Self {
+            lifetime: crate::Lifetime::from_schema(config.schema_version)
+                .map_err(anyhow::Error::msg)?,
             config,
             primary,
             initial,
@@ -1137,7 +1141,7 @@ impl State {
                         && body.node.cluster_connection_port == u32::from(placement.address.port())
                         && body.node.version == FabricVersionInstance::native_default()
                         && !body.node.name.is_empty()
-                        && body.node.node_type == "fube-node"
+                        && body.node.node_type == self.lifetime.node_type()
                         && self.node_up[node]
                             .as_ref()
                             .is_none_or(|original| original == &body),
@@ -1327,6 +1331,10 @@ impl State {
             _ => bail!("unsupported external-FM action: {action}"),
         };
         Ok(ObservationProposal {
+            source: self.config.nodes[node]
+                .identity
+                .native()
+                .map_err(anyhow::Error::msg)?,
             authority: self.proposal_authority()?,
             observation: Outbound {
                 node,
@@ -1343,6 +1351,14 @@ impl State {
         ensure!(
             proposal.authority == self.proposal_authority()?,
             "observation proposal targets a different deployment or FM authority"
+        );
+        ensure!(
+            proposal.source
+                == self.config.nodes[proposal.observation.node]
+                    .identity
+                    .native()
+                    .map_err(anyhow::Error::msg)?,
+            "observation belongs to a different Node incarnation"
         );
         let expected =
             self.propose_observation(proposal.observation.node, &proposal.observation.message)?;
@@ -2227,6 +2243,10 @@ impl State {
     ) -> Result<Option<AppHostLossProposal>> {
         self.healthy()?;
         self.validate_app_host_loss_report(node, report)?;
+        ensure!(
+            self.lifetime == crate::Lifetime::FixedNode,
+            "disposable pair loss requires verified termination, not application-only repair"
+        );
         if let Some(original) = &self.losses[node] {
             ensure!(
                 original == report,

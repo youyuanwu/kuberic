@@ -177,6 +177,10 @@ async fn run_inner(
     mut observe: impl FnMut(&Status) -> Result<()>,
 ) -> Result<()> {
     config.validate()?;
+    ensure!(
+        control.is_none() || config.schema_version == crate::Lifetime::FixedNode as u32,
+        "disposable pairs require a standalone FM without an external authority writer"
+    );
     let listener = listener.into_listener(config.fm.address)?;
     let mut state = State::new(config.clone())?;
     let mut links = vec![None; 3];

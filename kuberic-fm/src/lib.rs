@@ -11,7 +11,7 @@ pub use authority::{
     next_replica_identity, AcceptedIntent, AuthorityProjection, CompletedConfiguration,
     PredecessorReplica, RepairIntent, ReplicaIdentity,
 };
-pub use config::{Config, ServiceConfig};
+pub use config::{Config, Lifetime, ServiceConfig};
 pub use config::{Fm, Identity, Placement};
 pub use listener::ListenerBinding;
 pub use native::{NativeProposal, NativeWork};
