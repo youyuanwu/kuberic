@@ -15,6 +15,21 @@ use crate::{
 
 const REPLAY_HISTORY: usize = 32;
 
+pub(crate) fn repair_target(placement: &crate::Placement, service: &Service) -> Result<Replica> {
+    Ok(Replica {
+        node: placement.identity.native().map_err(anyhow::Error::msg)?,
+        id: placement.replica_id,
+        instance: placement.replica_instance,
+        current_role: NativeReplicaRole::Idle,
+        state: NativeReplicaState::InBuild,
+        up: true,
+        first_lsn: -1,
+        last_lsn: -1,
+        version: service.version.clone(),
+        ..Replica::default()
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
@@ -465,12 +480,10 @@ impl State {
         })
     }
 
-    pub(crate) fn restored_configuration(
+    fn restore_nodes(
         &self,
         recovery: &crate::Recovery,
         descriptions: Vec<Option<NodeDescription>>,
-        replay: crate::recovery::Replay,
-        message: &Message,
     ) -> Result<Self> {
         let completed = &recovery.expected;
         ensure!(
@@ -479,7 +492,9 @@ impl State {
                 && descriptions
                     .iter()
                     .zip(&self.config.nodes)
-                    .all(|(d, n)| d.is_some() == completed.members.contains_key(&n.identity.id)),
+                    .all(|(d, n)| d.is_some()
+                        == (recovery.pending_build.is_some()
+                            || completed.members.contains_key(&n.identity.id))),
             "not a fresh recovery session"
         );
         let mut recovered = self.clone();
@@ -491,6 +506,55 @@ impl State {
             .context("missing committed Primary")?;
         recovered.bootstrapped = std::array::from_fn(|index| descriptions[index].is_some());
         recovered.node_up = descriptions;
+        Ok(recovered)
+    }
+
+    pub(crate) fn restored_build(
+        &self,
+        recovery: &crate::Recovery,
+        descriptions: Vec<Option<NodeDescription>>,
+        replay: crate::recovery::BuildReplay,
+        message: &Message,
+    ) -> Result<Self> {
+        let mut recovered = self.restore_nodes(recovery, descriptions)?;
+        ensure!(
+            recovered.native_action(recovered.primary, message)? == "AddReplicaReply",
+            "missing build replay"
+        );
+        let (reply, owner) = decode_add_replica_reply(message)?;
+        ensure!(
+            owner == Owner::Fm && reply == replay.expected,
+            "build reply differs from Idle inventory"
+        );
+        recovered.configured = Some(replay.baseline);
+        recovered.repair = Some(Repair {
+            node: replay.node,
+            target: replay.request.replica,
+            predecessor: RepairPredecessor::Terminated {
+                assignment: recovery
+                    .pending_build
+                    .clone()
+                    .context("missing build assignment")?,
+                started: self.now,
+            },
+            built: Some(reply),
+        });
+        ensure!(
+            recovered.completed_configuration().as_ref() == Some(&recovery.expected),
+            "build replay changed the committed voters"
+        );
+        recovered.record_completion(recovered.primary, "AddReplicaReply", message);
+        Ok(recovered)
+    }
+
+    pub(crate) fn restored_configuration(
+        &self,
+        recovery: &crate::Recovery,
+        descriptions: Vec<Option<NodeDescription>>,
+        replay: crate::recovery::Replay,
+        message: &Message,
+    ) -> Result<Self> {
+        let mut recovered = self.restore_nodes(recovery, descriptions)?;
         ensure!(
             recovered.native_action(recovered.primary, message)? == "DoReconfigurationReply",
             "missing configuration replay"
@@ -535,7 +599,7 @@ impl State {
         recovered.configuration = Some(request);
         recovered.configured = Some(reply);
         ensure!(
-            recovered.completed_configuration().as_ref() == Some(completed),
+            recovered.completed_configuration().as_ref() == Some(&recovery.expected),
             "replayed configuration differs from committed membership"
         );
         recovered.record_completion(recovered.primary, "DoReconfigurationReply", message);
@@ -2680,24 +2744,12 @@ impl State {
 
     fn fresh_repair(&self, node: usize) -> Result<Repair> {
         let next = crate::next_replica_identity(self.identities.iter().copied())?;
+        let mut placement = self.config.nodes[node].clone();
+        placement.replica_id = next.replica_id;
+        placement.replica_instance = next.replica_instance;
         Ok(Repair {
             node,
-            target: Replica {
-                node: self.config.nodes[node]
-                    .identity
-                    .native()
-                    .map_err(anyhow::Error::msg)?,
-                id: next.replica_id,
-                instance: next.replica_instance,
-                previous_role: NativeReplicaRole::None,
-                current_role: NativeReplicaRole::Idle,
-                state: NativeReplicaState::InBuild,
-                up: true,
-                first_lsn: -1,
-                last_lsn: -1,
-                version: self.initial.service.version.clone(),
-                ..Replica::default()
-            },
+            target: repair_target(&placement, &self.initial.service)?,
             predecessor: RepairPredecessor::PendingDelete,
             built: None,
         })

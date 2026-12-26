@@ -117,6 +117,11 @@ before dispatching it. If the operator exits after allocating A.2, it must
 find the same allocation on restart, not allocate A.3 on a timeout. Delayed
 traffic from A.1 cannot satisfy any operation for A.2.
 
+If native copy completed before the operator committed `admit(A.2)`,
+the [build restart](reconfiguration.md#completed-build-before-admission)
+keeps C1 and the allocation. Only a verified replay of the Primary's
+retained success allows the operator to propose that intent.
+
 If the operator exits between native completion of `admit(A.2)` and the
 C2 write, the [admission restart](reconfiguration.md#completed-admission-with-pending-status)
 keeps C1 and T through takeover. The three-member target is a condition

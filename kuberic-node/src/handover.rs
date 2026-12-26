@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use fube_node::control::wire::{self, Link, Target, Targets};
 use fube_ra::protocol::*;
+use kuberic_fm::Recovery;
 use tokio::time::Instant;
 
 use crate::{err, ra, Config, Fm, Host, Incoming, Node, Result};
@@ -43,38 +44,107 @@ fn retained_request(state: &ra::EntityState) -> Result<&Configuration> {
     Ok(&completed.request)
 }
 
+// With no retained success, even an identical AddReplica can start BuildIdle.
+fn completed_build(remote: &ra::RemoteIdle, body: &AddReplica) -> bool {
+    remote.target == body.replica.node
+        && remote.fm_request.as_deref() == Some(body)
+        && remote.build.as_ref().and_then(|b| b.result) == Some(0)
+        && remote.add_reply().is_some_and(|reply| {
+            let mut expected = body.replica.clone();
+            expected.state = NativeReplicaState::Ready;
+            expected
+                .replication_endpoint
+                .clone_from(&reply.replica.replication_endpoint);
+            reply.error == 0
+                && reply.unit == body.unit
+                && reply.replica == expected
+                && !reply.replica.replication_endpoint.is_empty()
+        })
+}
+
+#[cfg(test)]
+#[test]
+fn build_replay_needs_the_exact_terminal_success_even_for_an_opened_idle() {
+    let mut request = AddReplica::default();
+    request.replica.current_role = NativeReplicaRole::Idle;
+    request.replica.state = NativeReplicaState::InBuild;
+    let mut opened = request.replica.clone();
+    opened.replication_endpoint = "idle".into();
+    let mut remote = ra::RemoteIdle {
+        target: opened.node.clone(),
+        body: CreateReplica::new(request.clone(), Default::default()).into(),
+        fm_request: Some(request.clone().into()),
+        reply: Some(AddReplicaReply {
+            unit: request.unit.clone(),
+            replica: opened,
+            error: 0,
+        }),
+        build: Some(ra::RemoteBuild {
+            body: AddInstance::default().into(),
+            result: None,
+            detail: Default::default(),
+        }),
+        removal: None,
+        ready: false,
+    };
+    assert!(!completed_build(&remote, &request));
+    remote.ready = true;
+    for result in [None, Some(-1)] {
+        remote.build.as_mut().unwrap().result = result;
+        assert!(!completed_build(&remote, &request));
+    }
+    remote.build.as_mut().unwrap().result = Some(0);
+    assert!(completed_build(&remote, &request));
+    let mut changed = request.clone();
+    changed.replica.instance += 1;
+    assert!(!completed_build(&remote, &changed));
+    remote.reply.as_mut().unwrap().error = -1;
+    assert!(!completed_build(&remote, &request));
+    remote.reply = None;
+    assert!(!completed_build(&remote, &request));
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Replay {
+    Configuration,
+    Build,
+}
+
 #[derive(Default)]
 pub(super) enum Handover {
     #[default]
     Original,
-    Requested(Fm, i64, Option<crate::Placement>),
-    Connecting(tokio::task::JoinHandle<Result<Link>>),
-    Negotiating,
-    Updated,
-    Replay,
+    Requested(Fm, Box<Recovery>),
+    Connecting(tokio::task::JoinHandle<Result<Link>>, Replay),
+    Negotiating(Replay),
+    Updated(Replay),
+    Replay(Replay),
     Active,
     Blocked,
 }
 
 impl Handover {
-    pub fn request(&mut self, successor: Fm, epoch: i64, removed: Option<crate::Placement>) {
+    pub fn request(&mut self, successor: Fm, recovery: Box<Recovery>) {
         if matches!(self, Self::Original) {
-            *self = Self::Requested(successor, epoch, removed);
+            *self = Self::Requested(successor, recovery);
         }
     }
 
     pub fn negotiating(&self) -> bool {
-        matches!(self, Self::Negotiating | Self::Updated | Self::Replay)
+        matches!(
+            self,
+            Self::Negotiating(_) | Self::Updated(_) | Self::Replay(_)
+        )
     }
 
     pub fn admit(&mut self, node: &Node, incoming: &Incoming, config: &Config) -> Result<()> {
         match (&*self, incoming.action()?.as_str()) {
-            (Self::Negotiating, "GenerationProposal") => Ok(()),
-            (Self::Negotiating, "GenerationUpdate") => {
-                *self = Self::Updated;
+            (Self::Negotiating(_), "GenerationProposal") => Ok(()),
+            (Self::Negotiating(replay), "GenerationUpdate") => {
+                *self = Self::Updated(*replay);
                 Ok(())
             }
-            (Self::Updated, "GenerationProposal") => {
+            (Self::Updated(replay), "GenerationProposal") => {
                 let generation = config.generation()?.number;
                 let state = node.generation_state();
                 if state.receive != generation
@@ -88,13 +158,41 @@ impl Handover {
                     .committed
                     .ok_or("missing survivor")?;
                 *self = if state.body.replica.current_role == NativeReplicaRole::Primary {
-                    Self::Replay
+                    Self::Replay(*replay)
                 } else {
                     Self::Active
                 };
                 Ok(())
             }
-            (Self::Replay, "DoReconfiguration") => {
+            (Self::Replay(Replay::Build), "AddReplica") => {
+                let (body, generation) = decode_add_replica(&incoming.message).map_err(err)?;
+                let snapshot = node.snapshot(config.partition_id()?.guid.0);
+                let state = snapshot.committed.ok_or("missing Primary")?;
+                if snapshot.fenced
+                    || !state.fm_primary
+                    || state.phase != ra::Phase::Ready
+                    || state.body.replica.current_role != NativeReplicaRole::Primary
+                    || body.unit != state.body.unit
+                    || body.service != state.body.service
+                    || generation != config.generation()?
+                    || !config.peers.iter().any(|peer| {
+                        peer.identity.instance == 2
+                            && peer.identity.native().is_ok_and(|n| n == body.replica.node)
+                            && peer.replica_id == body.replica.id
+                            && peer.replica_instance == body.replica.instance
+                    })
+                    || !state
+                        .remote_idle(&body.replica.node)
+                        .is_some_and(|remote| completed_build(remote, &body))
+                {
+                    return Err(
+                        "candidate request is not an exact replay of a completed build".into(),
+                    );
+                }
+                *self = Self::Active;
+                Ok(())
+            }
+            (Self::Replay(Replay::Configuration), "DoReconfiguration") => {
                 let (body, generation) =
                     decode_do_reconfiguration(&incoming.message).map_err(err)?;
                 let snapshot = node.snapshot(config.partition_id()?.guid.0);
@@ -121,10 +219,7 @@ impl Handover {
 impl Host {
     pub(super) async fn advance_handover(&mut self) {
         match &mut self.handover {
-            Handover::Requested(successor, epoch, removed) => {
-                let removed = removed.clone();
-                let epoch = *epoch;
-                let successor = successor.clone();
+            Handover::Requested(_, _) => {
                 let node = self.node.as_ref().expect("started Node");
                 if !self.adapter.fm_quiescent(node)
                     || self.upload.is_pending()
@@ -132,7 +227,11 @@ impl Host {
                 {
                     return;
                 }
-                if let Err(error) = self.start_handover(successor, epoch, removed.as_ref()) {
+                let Handover::Requested(successor, recovery) = std::mem::take(&mut self.handover)
+                else {
+                    unreachable!()
+                };
+                if let Err(error) = self.start_handover(successor, &recovery) {
                     self.fm_loss = Some(error);
                     self.handover = Handover::Blocked;
                     if let Some(link) = self.fm.take() {
@@ -140,12 +239,12 @@ impl Host {
                     }
                 }
             }
-            Handover::Connecting(task) if task.is_finished() => {
+            Handover::Connecting(task, replay) if task.is_finished() => {
                 match task.await.map_err(err).and_then(|result| result) {
                     Ok(link) => {
                         self.fm = Some(link);
                         self.fm_loss = None;
-                        self.handover = Handover::Negotiating;
+                        self.handover = Handover::Negotiating(*replay);
                     }
                     Err(error) => {
                         self.fm_loss = Some(error);
@@ -157,48 +256,70 @@ impl Host {
         }
     }
 
-    fn start_handover(
-        &mut self,
-        successor: Fm,
-        epoch: i64,
-        removed: Option<&crate::Placement>,
-    ) -> Result<()> {
+    fn start_handover(&mut self, successor: Fm, recovery: &Recovery) -> Result<()> {
         let node = self.node.as_ref().expect("started Node");
         let snapshot = node.snapshot(self.config.partition_id()?.guid.0);
         let state = snapshot.committed.ok_or("missing stable replica")?;
-        let request = retained_request(&state)?;
+        let epoch = recovery.expected.configuration_epoch;
+        let removed = recovery.removed.as_ref().map(|r| &r.termination.placement);
+        let build = recovery.pending_build.as_deref();
+        let idle = build.is_some_and(|p| p.replacement == self.config.node);
         let failover = state
             .swap
             .as_ref()
             .is_some_and(|swap| swap.body.unit.current == state.body.unit.current);
-        if snapshot.fenced
-            || state.phase != ra::Phase::Ready
-            || state.runtime.is_none()
-            || (failover && removed.is_none())
-            || state.intermediate_configuration.is_some()
-            || state.body.unit.current.configuration != epoch
-            || removed.is_some_and(|lost| {
-                !self.peers.iter().any(|p| &p.placement == lost)
+        if idle {
+            if state.body.replica.current_role != NativeReplicaRole::Idle
+                || state.body.replica.state != NativeReplicaState::InBuild
+                || !state.peer_opened_lifetime()
+                || state.peer_terminal_report()
+                || state.reconfiguration.is_some()
+                || state.swap.is_some()
+            {
+                return Err("build recovery requires the original opened Idle".into());
+            }
+        } else {
+            let request = retained_request(&state)?;
+            let lost = recovery
+                .removed
+                .as_ref()
+                .map(|r| &r.termination)
+                .or_else(|| build.map(|p| &p.predecessor));
+            if let Some(lost) = lost {
+                let old = &lost.placement;
+                let peer = build.map_or(old, |p| &p.replacement);
+                if !self.config.peers.contains(peer)
+                    || request.unit.previous.configuration != lost.configuration_epoch
                     || (!failover
                         && !state
                             .reconfiguration
                             .as_ref()
                             .is_some_and(|r| r.secondary_loss))
                     || !request.replicas.0.iter().any(|r| {
-                        lost.identity.native().is_ok_and(|node| node == r.node)
-                            && r.id == lost.replica_id
-                            && r.instance == lost.replica_instance
+                        old.identity.native().is_ok_and(|n| n == r.node)
+                            && old.replica_id == r.id
+                            && old.replica_instance == r.instance
                             && r.previous_role
                                 == if failover {
                                     NativeReplicaRole::Primary
                                 } else {
                                     NativeReplicaRole::Secondary
                                 }
-                            && r.current_role == NativeReplicaRole::None
                             && !r.up
                             && r.state == NativeReplicaState::Dropped
+                            && r.current_role == NativeReplicaRole::None
                     })
-            })
+                {
+                    return Err("recovery changed the retained removal".into());
+                }
+            }
+        }
+        if snapshot.fenced
+            || state.phase != ra::Phase::Ready
+            || state.runtime.is_none()
+            || (failover && removed.is_none() && build.is_none())
+            || state.intermediate_configuration.is_some()
+            || state.body.unit.current.configuration != epoch
             || self.peers.iter().any(|p| {
                 let expected_live = Some(&p.placement) != removed;
                 p.link.as_ref().is_some_and(Link::is_live) != expected_live
@@ -233,14 +354,22 @@ impl Host {
         self.config.fm = next.fm;
         let old = self.fm.take();
         self.fm_loss = Some("negotiating successor FM".into());
-        self.handover = Handover::Connecting(tokio::spawn(async move {
-            if let Some(old) = old {
-                old.close().await?;
-            }
-            targets
-                .connect(&candidate.source, Instant::now() + Duration::from_secs(30))
-                .await
-        }));
+        let replay = if build.is_some() {
+            Replay::Build
+        } else {
+            Replay::Configuration
+        };
+        self.handover = Handover::Connecting(
+            tokio::spawn(async move {
+                if let Some(old) = old {
+                    old.close().await?;
+                }
+                targets
+                    .connect(&candidate.source, Instant::now() + Duration::from_secs(30))
+                    .await
+            }),
+            replay,
+        );
         Ok(())
     }
 }

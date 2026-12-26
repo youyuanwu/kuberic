@@ -910,7 +910,7 @@ async fn run_inner(
         }
     }
     drop(authority);
-    if let handover::Handover::Connecting(task) = &mut owner.handover {
+    if let handover::Handover::Connecting(task, _) = &mut owner.handover {
         task.abort();
         let _ = task.await;
     }

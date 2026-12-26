@@ -5,6 +5,8 @@ The [schema 2 healthy restart cut](replica-manager/reconfiguration.md#healthy-ad
 uses a checked native replay for initial admission or the first completed pair repair.
 The [two-survivor exception](replica-manager/reconfiguration.md#completed-pair-removal)
 requires the failed pair's Pod and its committed removal record.
+The [completed build exception](replica-manager/reconfiguration.md#completed-build-before-admission)
+requires exact retained success on the Primary before proposing `admitRepair`.
 The [admission exception](replica-manager/reconfiguration.md#completed-admission-with-pending-status)
 uses the existing repair intent and bound successor, not a persisted RA snapshot.
 The CRD now carries versioned C/T/repair and owner authority, initialized by

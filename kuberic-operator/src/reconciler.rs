@@ -135,7 +135,7 @@ impl Reconciler {
             .clone()
             .context("missing recovery allocation")?;
         crate::plan::validate_allocation(set, &allocation, &self.settings, true)?;
-        if recovery.removed.is_some() || recovery.pending_admission.is_some() {
+        if recovery.repairing() {
             ensure!(
                 policy.allows(&recovery),
                 "restart at this repair stage is disabled"
@@ -194,7 +194,7 @@ impl Reconciler {
         if native.owner != successor {
             ensure!(
                 &native.owner == predecessor
-                    && if recovery.removed.is_some() || recovery.pending_admission.is_some() {
+                    && if recovery.repairing() {
                         next.phase == ControllerPhase::Restoring
                     } else {
                         next.phase == ControllerPhase::Serving

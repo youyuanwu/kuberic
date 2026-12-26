@@ -26,6 +26,7 @@ fn healthy_replay_recovers_only_the_exact_original_admission() {
     let reply = completion(&admission.message);
     state.observe(admission.node, &reply).unwrap();
     let recovery = kuberic_fm::Recovery {
+        pending_build: None,
         pending_admission: None,
         removed: None,
         expected: state.status().completed_configuration.unwrap(),
@@ -105,6 +106,7 @@ fn healthy_replay_reproduces_first_pair_readmission_after_either_role_is_lost() 
         let reply = completion(&admission.message);
         state.observe(admission.node, &reply).unwrap();
         let mut recovery = kuberic_fm::Recovery {
+            pending_build: None,
             pending_admission: None,
             removed: None,
             expected: state.status().completed_configuration.unwrap(),
@@ -171,6 +173,74 @@ fn healthy_replay_reproduces_first_pair_readmission_after_either_role_is_lost() 
 }
 
 #[test]
+fn build_replay_matches_the_original_request_only_for_consistent_idle_views() {
+    for victim in [0, 1] {
+        let mut config = config();
+        config.schema_version = kuberic_fm::Lifetime::DisposablePair as u32;
+        let mut state = State::new(config.clone()).unwrap();
+        bootstrap(&mut state, &config);
+        let replies = serving(&mut state);
+        let initial = decode_do_reconfiguration_reply(&replies[3].1).unwrap().0;
+        let receipt = pair_termination(&config, &initial, victim);
+        state.confirm_pair_termination(receipt.clone()).unwrap();
+        let removal = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
+        let reply = completion(&removal.message);
+        state.observe(removal.node, &reply).unwrap();
+        let survivors = decode_do_reconfiguration_reply(&reply).unwrap().0;
+        state
+            .begin_pair_repair(receipt, survivors.unit.current.configuration)
+            .unwrap();
+        let pair = state.status().pair_replacement.unwrap();
+        config.nodes[victim] = pair.replacement.clone();
+        let recovery = kuberic_fm::Recovery {
+            pending_build: Some(Box::new(pair)),
+            pending_admission: None,
+            removed: None,
+            expected: state.status().completed_configuration.unwrap(),
+            names: (1..=3).map(|i| format!("node{i}")).collect(),
+        };
+        state.observe(victim, &node_up(&config, victim)).unwrap();
+        let empty = replica_up_message(
+            &ReplicaUp {
+                last: true,
+                ..Default::default()
+            },
+            Owner::Fm,
+        )
+        .unwrap();
+        state.observe(victim, &empty).unwrap();
+        let build = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
+        let original = decode_add_replica(&build.message).unwrap().0;
+        let mut idle = decode_add_replica_reply(&completion(&build.message))
+            .unwrap()
+            .0
+            .replica;
+        let primary = build.node;
+        let secondary = 3 - primary - victim;
+        let mut views = vec![survivors.replicas.0.clone(); 3];
+        views[primary].push(idle.clone());
+        views[secondary].reverse();
+        idle.state = NativeReplicaState::InBuild;
+        views[victim] = vec![idle];
+        assert_eq!(recovery.replay_build(&config, &views).unwrap(), original);
+        assert!(recovery.replay(&config, &views[primary]).is_err());
+        for fault in 0..7 {
+            let mut bad = views.clone();
+            match fault {
+                0 => bad[primary][2].state = NativeReplicaState::InBuild,
+                1 => bad[victim][0].state = NativeReplicaState::Ready,
+                2 => bad[victim][0].replication_endpoint.push('x'),
+                3 => bad[primary][2].node.instance -= 1,
+                4 => bad[secondary][0].replication_endpoint.push('x'),
+                5 => bad[victim].clear(),
+                _ => bad[primary][2].instance += 1,
+            }
+            assert!(recovery.replay_build(&config, &bad).is_err());
+        }
+    }
+}
+
+#[test]
 fn removed_pair_replay_requires_the_committed_exit_and_both_survivors() {
     let mut config = config();
     config.schema_version = kuberic_fm::Lifetime::DisposablePair as u32;
@@ -190,6 +260,7 @@ fn removed_pair_replay_requires_the_committed_exit_and_both_survivors() {
             .unwrap();
         let removed = proposal.removed_pair();
         let recovery = kuberic_fm::Recovery {
+            pending_build: None,
             pending_admission: None,
             expected: proposal.after().completed.clone().unwrap(),
             names: (1..=3).map(|i| format!("node{i}")).collect(),

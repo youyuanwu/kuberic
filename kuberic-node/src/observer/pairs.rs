@@ -147,10 +147,11 @@ pub(super) async fn run(
                     let Ok(recovery) = kuberic_api::restart_recovery(&set) else {
                         continue;
                     };
-                    if !recovery
-                        .expected
-                        .members
-                        .contains_key(&launch.allocation.nodes[local].node_id)
+                    if recovery.pending_build.is_none()
+                        && !recovery
+                            .expected
+                            .members
+                            .contains_key(&launch.allocation.nodes[local].node_id)
                     {
                         continue;
                     }
@@ -158,11 +159,7 @@ pub(super) async fn run(
                     fm.identity.instance = observed.instance;
                     fm.generation = observed.generation;
                     if tx
-                        .send(ParentUpdate::Owner(
-                            fm,
-                            recovery.expected.configuration_epoch,
-                            recovery.removed.map(|r| r.termination.placement),
-                        ))
+                        .send(ParentUpdate::Owner(fm, Box::new(recovery)))
                         .await
                         .is_err()
                     {

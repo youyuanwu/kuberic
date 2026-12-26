@@ -224,27 +224,28 @@ repair. The operator and all three Nodes must have the current implementation.
 The replay uses the current bindings, completed epoch and Primary without
 persisting RA state. The [two-survivor cut](reconfiguration.md#completed-pair-removal)
 supports the first completed Secondary removal or Primary failover before
-Pod deletion, with separate opt-ins. [Completed admission with pending
+Pod deletion, with separate opt-ins. [Completed build before admission](reconfiguration.md#completed-build-before-admission)
+replays the exact successful `AddReplica` after the old FM lost its result
+and before `admitRepair` was committed. [Completed admission with pending
 status](reconfiguration.md#completed-admission-with-pending-status) supports
 the first bound successor when all three native participants have completed
 T but its final status write was interrupted. Restart during active build
 or activation, after candidate redirection or multiple repairs, or during
 switchover or teardown remains unsupported.
 
-**Next: distinguish a lost build reply from an active copy.** The pinned
-[RA](../../fube/crates/libs/fube-ra/src/peer.rs) can return a retained
-`AddReplicaReply` for the exact completed request. If the Idle opened
-but has no terminal build result, the same request can instead issue
-`BuildIdle` again. Require an exact retained success before attempting
-that replay, and qualify the Idle's generation handover separately. The
+**Next: qualify an interruption during active copy.** Hold the native copy
+barrier across operator exit. Prove no second `BuildIdle` can run and no
+Idle can vote while the original copy is unresolved. Determine whether
+completion can drain after disconnect or an unsent report remains owned by
+the old session. The
 [control adapter](../../fube/crates/libs/fube-node/src/control/mod.rs)
-requires quiescence; do not bypass it to reconnect during active copy.
+requires quiescence; do not bypass it or discard pending work to reconnect.
 
 ## Later phases
 
 | Phase | Start only after | Required result |
 |---|---|---|
-| 5 (remaining). FM restart | Verified observation/replay for each additional cut | Recover a lost build reply, active copy or incomplete activation without duplicating work or reallocating the successor. |
+| 5 (remaining). FM restart | Verified observation/replay for each additional cut | Recover active copy or incomplete activation without duplicating work or reallocating the successor. |
 | 6. Advanced failures | Phase 5 and explicit fencing and supersession rules | Qualify partitions, stale reads, coordinator loss during swap and combined failures against the [interruption matrix](validation.md#interruption-matrix). |
 | 7. Persistent applications | Phase 5 and a provider-specific [recovery evidence contract](reconstruction.md#persistent-applications-are-a-separate-contract) | Validate exclusive storage ownership, history and copy state before rejoin. Do not infer RA authority from a checkpoint. |
 

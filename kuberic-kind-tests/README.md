@@ -100,6 +100,18 @@ two-member configuration, successor term and single admission epoch. The
 host compares survivor PIDs, runtime roots, roles and endpoints. A subsequent
 Primary host crash must promote the rebuilt member without losing writes.
 
+## Restart after build completion
+
+`build_fm_restart` rejects only the original operator's `admitRepair`
+status write with a temporary policy scoped to the sample set. The host
+waits for that rejection, proving the old FM received the native build
+reply, then kills the operator. The new FM has no copy of that reply.
+The host checks the same processes, endpoints and replica identities
+before and after restart, with just one epoch increment and the bound
+Idle becoming Secondary. The driver verifies promotion and further writes
+after another Primary crash. This does not simulate loss during active copy
+or a reply still queued at the Node.
+
 ## Restart during the admission status commit
 
 `admission_fm_restart` uses a temporary `ValidatingAdmissionPolicy` and

@@ -10,7 +10,7 @@ const PRIMARY_INCREMENT: i64 = 0x1_0000_0001;
 pub fn healthy_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
     let recovery = restart_recovery(set)?;
     ensure!(
-        recovery.removed.is_none() && recovery.pending_admission.is_none(),
+        !recovery.repairing(),
         "healthy recovery requires three live pairs"
     );
     Ok(recovery)
@@ -41,9 +41,10 @@ pub fn restart_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
             && status.switchover.is_none()
             && status.teardown.is_none()
             && status.bootstrap_wait.is_none(),
-        "FM recovery requires stable membership or exact repair admission"
+        "FM recovery requires stable membership or an exact repair"
     );
     let config = cohort.fm_config()?;
+    let mut pending_build = None;
     let removed = match (
         &projection.accepted,
         &projection.repair,
@@ -51,12 +52,10 @@ pub fn restart_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
     ) {
         (None, None, None) if status.phase != crate::ControllerPhase::Restoring => None,
         (
-            Some(AcceptedIntent::AdmitRepair {
-                configuration_epoch,
-            }),
+            intent @ (None | Some(AcceptedIntent::AdmitRepair { .. })),
             Some(repair),
             Some(retired),
-        ) => {
+        ) if repair.successor.is_some() => {
             let index = config
                 .nodes
                 .iter()
@@ -65,7 +64,7 @@ pub fn restart_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
             let successor = repair
                 .successor
                 .as_ref()
-                .context("missing admission successor")?;
+                .context("missing repair successor")?;
             ensure!(
                 status.phase != crate::ControllerPhase::Serving
                     && (status.phase == crate::ControllerPhase::Restoring
@@ -84,14 +83,41 @@ pub fn restart_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
                     && repair.predecessor.identity.replica_id
                         == cohort.allocation.nodes[index].replica_id
                     && !expected.members.contains_key(&repair.node_id),
-                "admission replay requires an exact bound first replacement"
+                "repair replay requires an exact bound first replacement"
             );
-            // T describes the only acceptable native result. Keep the original
-            // projection intact until the Primary actually replays that result.
-            expected.configuration_epoch = *configuration_epoch;
-            expected
-                .members
-                .insert(repair.node_id.clone(), successor.clone());
+            if let Some(AcceptedIntent::AdmitRepair {
+                configuration_epoch,
+            }) = intent
+            {
+                // T describes the only acceptable native result. Keep the original
+                // projection intact until the Primary actually replays that result.
+                expected.configuration_epoch = *configuration_epoch;
+                expected
+                    .members
+                    .insert(repair.node_id.clone(), successor.clone());
+            } else {
+                let replay = retired
+                    .removal_replay
+                    .as_ref()
+                    .context("missing predecessor receipt")?;
+                let mut previous = cohort.clone();
+                previous.bindings[index] = retired.predecessor.clone();
+                pending_build = Some(Box::new(kuberic_fm::PairReplacement {
+                    predecessor: kuberic_fm::PairTermination {
+                        deployment: config.deployment.clone(),
+                        partition: config.partition.clone(),
+                        placement: previous.fm_config()?.nodes[index].clone(),
+                        configuration_epoch: repair.predecessor.configuration_epoch,
+                        host_pid: replay.host_pid,
+                        application_pid: replay.application_pid,
+                    },
+                    removal_epoch: expected.configuration_epoch,
+                    replacement: config.nodes[index].clone(),
+                    survivors: std::array::from_fn(|i| {
+                        config.nodes[if i < index { i } else { i + 1 }].clone()
+                    }),
+                }));
+            }
             None
         }
         (None, Some(repair), Some(retired)) => {
@@ -132,6 +158,7 @@ pub fn restart_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
         _ => anyhow::bail!("incomplete recovery lineage"),
     };
     let recovery = kuberic_fm::Recovery {
+        pending_build,
         pending_admission: projection.accepted.is_some().then(|| Box::new(projection)),
         removed,
         expected,

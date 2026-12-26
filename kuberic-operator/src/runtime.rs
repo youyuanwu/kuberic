@@ -62,12 +62,15 @@ pub struct Operator {
 pub(crate) struct RepairRecoveryPolicy {
     primary: bool,
     secondary: bool,
+    build: bool,
     admission: bool,
 }
 
 impl RepairRecoveryPolicy {
     pub(crate) fn allows(self, recovery: &kuberic_fm::Recovery) -> bool {
-        if recovery.pending_admission.is_some() {
+        if recovery.pending_build.is_some() {
+            self.build
+        } else if recovery.pending_admission.is_some() {
             self.admission
         } else if recovery.primary_removed() {
             self.primary
@@ -134,6 +137,11 @@ impl Operator {
 
     pub fn with_admission_restart(mut self) -> Self {
         self.repair_restart.admission = true;
+        self
+    }
+
+    pub fn with_build_restart(mut self) -> Self {
+        self.repair_restart.build = true;
         self
     }
 

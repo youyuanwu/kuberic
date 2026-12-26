@@ -132,6 +132,10 @@ in the current fixed-Node profile or evidence that an RA store is required.
   It restarts the operator, checks the committed Primary and both surviving
   processes, and requires one admission followed by successful promotion of
   the rebuilt member and further writes.
+- [x] **Build completed before admission intent:** [KinD](../../kuberic-kind-tests/README.md#restart-after-build-completion)
+  rejects the first `admitRepair` write after Primary replacement. The
+  successor must recover the build result, admit that Idle once and
+  preserve acknowledged writes through its subsequent promotion.
 - [x] **Admission completed before status commit:** [KinD](../../kuberic-kind-tests/README.md#restart-during-the-admission-status-commit)
   rejects the original operator's final write after Primary replacement.
   The new FM must prove the same admission, retain all three processes and

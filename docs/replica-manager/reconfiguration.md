@@ -182,6 +182,33 @@ Only the reply supplies progress omitted by LFUM. No progress is persisted,
 no GetLSN round is repeated, and a redirected candidate or incomplete
 failover cannot use this path.
 
+### Completed build before admission
+
+The [build opt-in](../../kuberic-operator/README.md#restart-after-copy-before-admission)
+covers the first bound replacement when C contains two voters and there is
+no `admitRepair` intent yet. Losing the FM loses any in-memory build reply.
+The parent retains the predecessor, removal epoch and exact successor, not
+the reply or an RA snapshot.
+
+1. Withdraw routing and negotiate a new generation on all three current
+   Nodes. The [control adapter](../../fube/crates/libs/fube-node/src/control/mod.rs)
+   must be quiescent. The survivors must retain the completed removal, and
+   the replacement must still own its original opened Idle.
+2. Check LFUM at C's epoch with no intermediate configuration. Both voters
+   must agree on C. Only the Primary also reports a Ready Idle; the replacement
+   reports just itself as InBuild Idle at the same replication endpoint.
+   These views establish consistency, **not** build completion.
+3. Reconstruct `AddReplica` with the original empty endpoint, InBuild state
+   and bound identity. Before dispatch, the Primary checks its retained
+   request, successful build result and replayable reply. This guard matters:
+   the [RA](../../fube/crates/libs/fube-ra/src/peer.rs) can issue `BuildIdle`
+   again for an opened Idle with no retained result. Never retry that case.
+4. Require the exact successful `AddReplicaReply` matching both Idle views.
+   Restore the completed build, not a third vote. The normal reconciler must
+   commit `admitRepair` before dispatching admission at C's next epoch.
+   The surviving Primary can serve during normal repair; only the final
+   native result and status CAS admit the replacement.
+
 ### Completed admission with pending status
 
 The [admission opt-in](../../kuberic-operator/README.md#restart-before-the-admission-status-commit)

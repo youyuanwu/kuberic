@@ -620,8 +620,25 @@ mod tests {
             let native = status.native_authority.as_mut().unwrap();
             native.repair.as_mut().unwrap().successor = Some(successor);
             let epoch = status.configuration_epoch.unwrap() + 1;
-            // Bound or building is not the same as accepted admission.
-            assert!(kuberic_api::restart_recovery(&set).is_err());
+            let build = kuberic_api::restart_recovery(&set).unwrap();
+            assert!(!crate::runtime::RepairRecoveryPolicy::default().allows(&build));
+            assert!(kuberic_api::healthy_recovery(&set).is_err());
+            assert!(build.pending_admission.is_none());
+            assert_eq!(build.expected.members.len(), 2);
+            assert_eq!(build.expected.configuration_epoch, epoch - 1);
+            let pair = build.pending_build.unwrap();
+            assert_eq!(pair.replacement.replica_id, 31);
+            assert_eq!(pair.predecessor.placement.identity.instance, 1);
+            let mut missing = set.clone();
+            missing
+                .status
+                .as_mut()
+                .unwrap()
+                .pair_retirement
+                .as_mut()
+                .unwrap()
+                .removal_replay = None;
+            assert!(kuberic_api::restart_recovery(&missing).is_err());
             set.status
                 .as_mut()
                 .unwrap()

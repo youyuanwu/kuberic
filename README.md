@@ -66,6 +66,9 @@ opt-in supports a single takeover after initial admission or the first completed
 With [role-specific restart flags](kuberic-operator/README.md#restart-after-pair-removal),
 two survivors can also resume repair after committed Secondary removal or
 Primary failover, before the failed Pod is deleted.
+A [build restart](kuberic-operator/README.md#restart-after-copy-before-admission)
+can replay a completed copy before the first replacement's admission intent
+is committed. It cannot restart an active copy.
 An [admission restart](kuberic-operator/README.md#restart-before-the-admission-status-commit)
 can recover the first replacement's completed native result if the parent
 status write was interrupted.

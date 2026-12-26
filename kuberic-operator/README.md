@@ -71,6 +71,20 @@ configuration. The current Primary must replay its exact native result before
 the controller can release the failed Pod and resume cold replacement.
 See the [replay contract](../docs/replica-manager/reconfiguration.md#completed-pair-removal).
 
+## Restart after copy, before admission
+
+`--experimental-build-restart` requires `--experimental-healthy-fm-restart`,
+`--experimental-disposable-pairs` and `spec.disposablePairs: true`. Use it
+when the first replacement has completed native copy but the operator
+exited before committing `admitRepair`. The two voters and the bound Idle
+must still be running. Neither removal nor admission restart flags are needed.
+
+The successor disables routing and checks all three inventories. The Primary
+must retain the exact successful build and return the same `AddReplicaReply`.
+Only then can normal repair commit the admission intent and serve through
+the two-member quorum. An opened Idle or active copy is insufficient; see
+the [replay contract](../docs/replica-manager/reconfiguration.md#completed-build-before-admission).
+
 ## Restart before the admission status commit
 
 `--experimental-admission-restart` requires `--experimental-healthy-fm-restart`,

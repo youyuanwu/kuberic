@@ -321,13 +321,13 @@ impl Cluster {
         let namespace = format!("kuberic-e2e-{}", uuid::Uuid::new_v4().simple());
         let resources = scenario_resources(&namespace, &self.name, image, scenario)?;
         let result = (|| {
-            if scenario == Scenario::AdmissionFmRestart {
-                self.hold_admission_commit(&namespace)?;
+            if scenario.interrupts_repair() {
+                self.hold_repair_commit(&namespace, scenario)?;
             }
             self.apply(&resources)?;
             self.wait_for_scenario(&namespace, scenario)
         })();
-        if scenario == Scenario::AdmissionFmRestart {
+        if scenario.interrupts_repair() {
             for kind in [
                 "validatingadmissionpolicybinding",
                 "validatingadmissionpolicy",
@@ -351,9 +351,13 @@ impl Cluster {
         Ok(())
     }
 
-    fn hold_admission_commit(&self, namespace: &str) -> Result<()> {
-        // Block only the first owner's final repair CAS, never its admission
-        // intent, the owner's successor, or objects outside this test.
+    fn hold_repair_commit(&self, namespace: &str, scenario: Scenario) -> Result<()> {
+        // Reject only the first owner's admission intent or final membership CAS.
+        let cut = if scenario == Scenario::BuildFmRestart {
+            "has(object.status.nativeAuthority.accepted) && object.status.nativeAuthority.accepted != null && object.status.nativeAuthority.accepted.kind == 'admitRepair'"
+        } else {
+            "object.status.configurationEpoch == 8589934596"
+        };
         self.apply(&json!({
             "apiVersion":"admissionregistration.k8s.io/v1", "kind":"ValidatingAdmissionPolicy",
             "metadata":{"name":namespace},
@@ -365,7 +369,7 @@ impl Cluster {
                 }]},
                 "matchConditions":[{"name":"test-set","expression":format!("request.namespace == '{namespace}' && request.name == 'sample'")}],
                 "validations":[{
-                    "expression":"!(has(object.status.configurationEpoch) && object.status.configurationEpoch == 8589934596 && object.status.nativeAuthority.owner.generation == 1)",
+                    "expression":format!("!(has(object.status.configurationEpoch) && object.status.nativeAuthority.owner.generation == 1 && {cut})"),
                     "message":"kuberic admission commit held"
                 }]
             }
@@ -504,7 +508,7 @@ impl Cluster {
                             && event["event"] == "restart_ready"
                             && restart.is_none()
                         {
-                            if scenario == Scenario::AdmissionFmRestart
+                            if scenario.interrupts_repair()
                                 && !self
                                     .kubectl(&[
                                         "-n",
@@ -517,7 +521,7 @@ impl Cluster {
                                 continue;
                             }
                             let cohort = serde_json::from_value(event["cohort"].clone())?;
-                            restart = Some(self.pair_processes(namespace, &cohort, 1, missing)?);
+                            restart = Some(self.pair_processes(namespace, &cohort, 1, scenario)?);
                             let operator = self.operator_uid(namespace, 0)?;
                             ensure!(
                                 original_operator
@@ -556,7 +560,7 @@ impl Cluster {
                             let cohort = serde_json::from_value(event["cohort"].clone())?;
                             ensure!(
                                 restart.as_ref()
-                                    == Some(&self.pair_processes(namespace, &cohort, 2, missing)?),
+                                    == Some(&self.pair_processes(namespace, &cohort, 2, scenario)?),
                                 "operator restart changed original processes"
                             );
                             self.apply(&json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"namespace":namespace,"name":"host-restored-2"},
@@ -812,8 +816,10 @@ impl Cluster {
         namespace: &str,
         cohort: &kuberic_operator::FrozenCohort,
         generation: i64,
-        missing: Option<usize>,
+        scenario: Scenario,
     ) -> Result<Vec<Value>> {
+        let missing = scenario.removed_slot();
+        let build = scenario == Scenario::BuildFmRestart;
         let mut processes = Vec::new();
         for (index, node) in cohort.allocation.nodes.iter().enumerate() {
             if missing == Some(index) {
@@ -851,7 +857,20 @@ impl Cluster {
                     && status["fm_connected"] == true,
                 "incomplete FM fence: {status}"
             );
-            if let Some(slot) = missing {
+            if build {
+                let role = match index {
+                    0 => 4,                    // promoted Primary
+                    1 if generation == 1 => 2, // opened Idle
+                    _ => 3,
+                };
+                ensure!(
+                    status["replica_epoch"]["data_loss"] == 1
+                        && status["replica_epoch"]["configuration"]
+                            == 0x2_0000_0002_i64 + generation
+                        && status["replica_role"] == role,
+                    "unexpected build or admission state: {status}"
+                );
+            } else if let Some(slot) = missing {
                 let removal_epoch = if slot == cohort.fm_config()?.primary_index()? {
                     if generation == 1 {
                         ensure!(
@@ -876,10 +895,14 @@ impl Cluster {
                 status["runtime_root"],
                 status["replica_id"],
                 status["replica_instance"],
-                status["replica_role"],
+                if build {
+                    Value::Null
+                } else {
+                    status["replica_role"].clone()
+                },
                 status["service_endpoint"],
                 status["replication_endpoint"],
-                if missing.is_some() {
+                if missing.is_some() || build {
                     Value::Null
                 } else {
                     status["replica_epoch"].clone()
@@ -1305,6 +1328,7 @@ fn scenario_resources(
             vec!["run", "--disposable-pairs", "--after-primary-removal"]
         }
         Scenario::AdmissionFmRestart => vec!["run", "--disposable-pairs", "--admission-restart"],
+        Scenario::BuildFmRestart => vec!["run", "--disposable-pairs", "--build-restart"],
         Scenario::RepairedFmRestart | Scenario::SecondaryRepairedFmRestart => vec![
             "run",
             "--disposable-pairs",
@@ -1405,12 +1429,16 @@ fn scenario_resources(
                 .find(|item| item["kind"] == "Deployment")
                 .context("missing operator")?;
             deployment["spec"]["template"]["spec"]["containers"][0]["args"] =
-                if scenario == Scenario::AdmissionFmRestart {
+                if scenario.interrupts_repair() {
                     json!([
                         "run",
                         "--experimental-disposable-pairs",
                         "--experimental-healthy-fm-restart",
-                        "--experimental-admission-restart"
+                        if scenario == Scenario::BuildFmRestart {
+                            "--experimental-build-restart"
+                        } else {
+                            "--experimental-admission-restart"
+                        }
                     ])
                 } else if scenario.removed_slot().is_some() {
                     json!([

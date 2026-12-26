@@ -6,8 +6,8 @@ use fubst::serde::ObjectArray;
 use tokio::net::TcpListener;
 
 use crate::{
-    AcceptedIntent, AuthorityProjection, CompletedConfiguration, Config, Lifetime, PairTermination,
-    State,
+    AcceptedIntent, AuthorityProjection, CompletedConfiguration, Config, Lifetime, PairReplacement,
+    PairTermination, State,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,6 +23,7 @@ pub struct Recovery {
     pub expected: CompletedConfiguration,
     pub names: Vec<String>,
     pub removed: Option<RemovedPair>,
+    pub pending_build: Option<Box<PairReplacement>>,
     pub pending_admission: Option<Box<AuthorityProjection>>,
 }
 
@@ -32,7 +33,18 @@ pub(crate) struct Replay {
     pub expected: ConfigurationReply,
 }
 
+pub(crate) struct BuildReplay {
+    pub request: AddReplica,
+    pub expected: AddReplicaReply,
+    pub baseline: ConfigurationReply,
+    pub node: usize,
+}
+
 impl Recovery {
+    pub fn repairing(&self) -> bool {
+        self.removed.is_some() || self.pending_build.is_some() || self.pending_admission.is_some()
+    }
+
     pub fn primary_removed(&self) -> bool {
         self.removed
             .as_ref()
@@ -48,11 +60,16 @@ impl Recovery {
         ensure!(
             config.schema_version == Lifetime::DisposablePair as u32
                 && self.names.len() == 3
-                && self.expected.members.len() == 3 - usize::from(self.removed.is_some())
+                && self.expected.members.len()
+                    == 3 - usize::from(self.removed.is_some() || self.pending_build.is_some())
                 && config.nodes.iter().all(|node| self
                     .removed
                     .as_ref()
                     .is_some_and(|r| r.termination.placement == *node)
+                    || self
+                        .pending_build
+                        .as_ref()
+                        .is_some_and(|p| p.replacement == *node)
                     || self
                         .expected
                         .members
@@ -117,7 +134,26 @@ impl Recovery {
         } else {
             (original, initial_epoch)
         };
-        if replacement.is_some() {
+        if let Some(pair) = &self.pending_build {
+            let index = replacement.context("build has no bound replacement")?;
+            pair.validate(&config.deployment, &config.partition)?;
+            let old = &pair.predecessor;
+            ensure!(
+                self.pending_admission.is_none()
+                    && pair.replacement == config.nodes[index]
+                    && pair.survivors
+                        == std::array::from_fn(
+                            |i| config.nodes[if i < index { i } else { i + 1 }].clone()
+                        )
+                    && pair.removal_epoch == epoch
+                    && old.configuration_epoch == initial_epoch
+                    && old.placement.replica_instance == 1
+                    && old.host_pid > 1
+                    && old.application_pid > 1
+                    && old.host_pid != old.application_pid,
+                "build changed the first repair assignment"
+            );
+        } else if replacement.is_some() {
             epoch += 1;
         }
         ensure!(
@@ -157,11 +193,19 @@ impl Recovery {
         Ok(self.reconstruct(config, members)?.request)
     }
 
-    fn reconstruct(&self, config: &Config, members: &[Replica]) -> Result<Replay> {
-        let (primary, replacement) = self.layout(config)?;
-        let service = config.service.native();
+    /// Reconstruct only the candidate request. The Primary must independently
+    /// verify the retained successful build before dispatch to the RA.
+    pub fn replay_build(
+        &self,
+        config: &Config,
+        inventories: &[Vec<Replica>],
+    ) -> Result<AddReplica> {
+        Ok(self.build_replay(config, inventories)?.request)
+    }
+
+    fn unit(&self, config: &Config) -> Result<FailoverUnit> {
         let partition = config.partition_id()?;
-        let unit = FailoverUnit {
+        Ok(FailoverUnit {
             id: partition.clone(),
             consistency: ConsistencyUnit {
                 id: partition,
@@ -171,17 +215,62 @@ impl Recovery {
                 data_loss: 1,
                 configuration: self.expected.configuration_epoch,
             },
-            previous: Epoch {
-                data_loss: 1,
-                configuration: self
-                    .removed
-                    .as_ref()
-                    .map_or(self.expected.configuration_epoch - 1, |removed| {
-                        removed.termination.configuration_epoch
-                    }),
-            },
+            previous: Epoch::default(),
             target: 3,
             minimum: 2,
+        })
+    }
+
+    fn stable_replica(
+        &self,
+        config: &Config,
+        index: usize,
+        members: &[Replica],
+    ) -> Result<Replica> {
+        let placement = &config.nodes[index];
+        let identity = placement.identity.native().map_err(anyhow::Error::msg)?;
+        let replica = members
+            .iter()
+            .find(|r| r.node == identity)
+            .context("inventory omitted exact Node incarnation")?;
+        ensure!(
+            replica.id == placement.replica_id
+                && replica.instance == placement.replica_instance
+                && replica.up
+                && replica.state == NativeReplicaState::Ready
+                && replica.version == config.service.native().version
+                && replica.previous_role == NativeReplicaRole::None
+                && !replica.replication_endpoint.is_empty()
+                && replica.first_lsn == -1
+                && replica.last_lsn == -1
+                && if placement.identity.id == self.expected.primary_node_id {
+                    replica.current_role == NativeReplicaRole::Primary
+                        && !replica.service_endpoint.is_empty()
+                } else {
+                    replica.current_role == NativeReplicaRole::Secondary
+                        && replica.service_endpoint.is_empty()
+                },
+            "inventory does not describe the exact stable replica at slot {index}"
+        );
+        Ok(replica.clone())
+    }
+
+    fn reconstruct(&self, config: &Config, members: &[Replica]) -> Result<Replay> {
+        let (primary, replacement) = self.layout(config)?;
+        ensure!(
+            self.pending_build.is_none(),
+            "build requires AddReplica replay"
+        );
+        let service = config.service.native();
+        let mut unit = self.unit(config)?;
+        unit.previous = Epoch {
+            data_loss: 1,
+            configuration: self
+                .removed
+                .as_ref()
+                .map_or(self.expected.configuration_epoch - 1, |removed| {
+                    removed.termination.configuration_epoch
+                }),
         };
         ensure!(
             members.len() == self.expected.members.len(),
@@ -226,30 +315,7 @@ impl Recovery {
                 });
                 continue;
             }
-            let mut replica = members
-                .iter()
-                .find(|r| r.node == identity)
-                .context("inventory omitted exact Node incarnation")?
-                .clone();
-            ensure!(
-                replica.id == placement.replica_id
-                    && replica.instance == placement.replica_instance
-                    && replica.up
-                    && replica.state == NativeReplicaState::Ready
-                    && replica.version == service.version
-                    && replica.previous_role == NativeReplicaRole::None
-                    && !replica.replication_endpoint.is_empty()
-                    && replica.first_lsn == -1
-                    && replica.last_lsn == -1
-                    && if index == primary {
-                        replica.current_role == NativeReplicaRole::Primary
-                            && !replica.service_endpoint.is_empty()
-                    } else {
-                        replica.current_role == NativeReplicaRole::Secondary
-                            && replica.service_endpoint.is_empty()
-                    },
-                "inventory does not describe the exact stable replica at slot {index}"
-            );
+            let mut replica = self.stable_replica(config, index, members)?;
             stable.push(replica.clone());
             replica.previous_role = if self.primary_removed() {
                 // The promoted endpoint was an election result, not an input.
@@ -285,7 +351,7 @@ impl Recovery {
         })
     }
 
-    fn inventory(&self, config: &Config, index: usize, body: &LfumUpload) -> Result<Replay> {
+    fn inventory(&self, config: &Config, index: usize, body: &LfumUpload) -> Result<Vec<Replica>> {
         let expected = NodeUp::fresh_stateless(
             self.names[index].clone(),
             Lifetime::DisposablePair.node_type().into(),
@@ -306,11 +372,10 @@ impl Recovery {
             .iter()
             .map(|r| r.description.clone())
             .collect();
-        let replay = self.reconstruct(config, &members)?;
         ensure!(
             !info.local_deleted
-                && info.service == replay.request.configuration.service
-                && info.unit == replay.expected.unit
+                && info.service == config.service.native()
+                && info.unit == self.unit(config)?
                 && info.intermediate == Epoch::default()
                 && info.report_from_primary
                     == (config.nodes[index].identity.id == self.expected.primary_node_id)
@@ -321,7 +386,69 @@ impl Recovery {
                     .all(|r| r.intermediate_role == NativeReplicaRole::None),
             "incomplete or conflicting native configuration at slot {index}"
         );
-        Ok(replay)
+        Ok(members)
+    }
+
+    fn build_replay(&self, config: &Config, inventories: &[Vec<Replica>]) -> Result<BuildReplay> {
+        let (primary, replacement) = self.layout(config)?;
+        let node = replacement.context("missing build slot")?;
+        let pair = self
+            .pending_build
+            .as_ref()
+            .context("missing build assignment")?;
+        let secondary = (0..3)
+            .find(|i| *i != primary && *i != node)
+            .context("missing Secondary")?;
+        ensure!(
+            inventories.len() == 3
+                && inventories[primary].len() == 3
+                && inventories[secondary].len() == 2
+                && inventories[node].len() == 1,
+            "unexpected build inventories"
+        );
+        let mut voters = Vec::new();
+        for index in [primary, secondary] {
+            let voter = self.stable_replica(config, index, &inventories[primary])?;
+            ensure!(
+                voter == self.stable_replica(config, index, &inventories[secondary])?,
+                "build survivors disagree"
+            );
+            voters.push(voter);
+        }
+        let unit = self.unit(config)?;
+        let service = config.service.native();
+        let target = crate::state::repair_target(&pair.replacement, &service)?;
+        // Copy completion changes the Primary's view, not the local Idle's.
+        let mut idle = target.clone();
+        idle.replication_endpoint
+            .clone_from(&inventories[node][0].replication_endpoint);
+        ensure!(
+            !idle.replication_endpoint.is_empty() && inventories[node][0] == idle,
+            "replacement is not the exact opened Idle"
+        );
+        idle.state = NativeReplicaState::Ready;
+        ensure!(
+            inventories[primary].contains(&idle),
+            "Primary lacks matching Ready Idle"
+        );
+        Ok(BuildReplay {
+            request: AddReplica {
+                unit: unit.clone(),
+                service,
+                replica: target,
+            },
+            expected: AddReplicaReply {
+                unit: unit.clone(),
+                replica: idle,
+                error: 0,
+            },
+            baseline: ConfigurationReply {
+                unit,
+                replicas: ObjectArray(voters),
+                error: 0,
+            },
+            node,
+        })
     }
 
     pub(crate) async fn negotiate(
@@ -334,8 +461,9 @@ impl Recovery {
         let (primary_index, _) = self.layout(config)?;
         let generation = config.generation()?;
         let mut descriptions = vec![None; 3];
+        let mut inventories = vec![Vec::new(); 3];
         let mut replay = None;
-        for _ in 0..self.expected.members.len() {
+        for _ in 0..3 - usize::from(self.removed.is_some()) {
             let (stream, source) = listener.accept().await?;
             let index = config
                 .nodes
@@ -343,9 +471,11 @@ impl Recovery {
                 .position(|p| source.ip() == *p.address.ip())
                 .context("foreign recovery source")?;
             ensure!(
-                self.expected
-                    .members
-                    .contains_key(&config.nodes[index].identity.id)
+                (self.pending_build.is_some()
+                    || self
+                        .expected
+                        .members
+                        .contains_key(&config.nodes[index].identity.id))
                     && links[index].is_none(),
                 "retired or duplicate recovery channel"
             );
@@ -383,12 +513,15 @@ impl Recovery {
                 .prepare_lfum_upload(link)
                 .await
                 .map_err(anyhow::Error::msg)?;
-            let request = self.inventory(config, index, &body)?;
-            ensure!(
-                replay.as_ref().is_none_or(|old| old == &request),
-                "survivor LFUM views disagree"
-            );
-            replay = Some(request);
+            inventories[index] = self.inventory(config, index, &body)?;
+            if self.pending_build.is_none() {
+                let request = self.reconstruct(config, &inventories[index])?;
+                ensure!(
+                    replay.as_ref().is_none_or(|old| old == &request),
+                    "survivor LFUM views disagree"
+                );
+                replay = Some(request);
+            }
             descriptions[index] = Some(body.node);
             ensure!(
                 reply
@@ -401,22 +534,43 @@ impl Recovery {
             // The host holds this probe until its RA has consumed the LFUM ACK.
             confirm_generation(link, &generation).await?;
         }
-        let replay = replay.context("missing recovery inventory")?;
         let primary = links[primary_index].as_ref().context("missing Primary")?;
-        primary
-            .send(do_reconfiguration_message(&replay.request, &generation)?)
-            .await
-            .map_err(anyhow::Error::msg)?;
+        let build = self
+            .pending_build
+            .as_ref()
+            .map(|_| self.build_replay(config, &inventories))
+            .transpose()?;
+        let request = if let Some(build) = &build {
+            add_replica_message(&build.request, &generation)?
+        } else {
+            do_reconfiguration_message(
+                &replay
+                    .as_ref()
+                    .context("missing recovery inventory")?
+                    .request,
+                &generation,
+            )?
+        };
+        primary.send(request).await.map_err(anyhow::Error::msg)?;
         let incoming = primary
             .receive(wire::deadline())
             .await
             .map_err(anyhow::Error::msg)?
-            .context("configuration replay deadline")?;
+            .context("native replay deadline")?;
         ensure!(
             incoming.reply.is_none() && links.iter().flatten().all(Link::is_live),
             "lost a survivor before replay"
         );
-        state.restored_configuration(self, descriptions, replay, &incoming.message)
+        if let Some(build) = build {
+            state.restored_build(self, descriptions, build, &incoming.message)
+        } else {
+            state.restored_configuration(
+                self,
+                descriptions,
+                replay.context("missing configuration")?,
+                &incoming.message,
+            )
+        }
     }
 }
 

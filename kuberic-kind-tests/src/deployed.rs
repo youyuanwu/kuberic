@@ -348,7 +348,8 @@ pub async fn run(scenario: Scenario) -> Result<()> {
             {
                 let secondary = fixed_secondary || (scenario.secondary_first() && cycle == 0);
                 let missing = scenario.removed_slot() == Some(victim) && cycle == 0;
-                let interrupt_admission = scenario == Scenario::AdmissionFmRestart && cycle == 0;
+                let interrupt_admission = scenario.interrupts_repair() && cycle == 0;
+                let interrupt_build = scenario == Scenario::BuildFmRestart && cycle == 0;
                 let promoted_endpoint = format!(
                     "{}:{}",
                     cohort.bindings[primary].ip, started.spec.client_port
@@ -408,6 +409,14 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                             .as_ref()
                             .context("missing admission owner")?;
                         if let Some(before) = &admission {
+                            let resumed_admission = interrupt_build
+                                && native.owner != *owner
+                                && matches!(
+                                    native.accepted,
+                                    Some(kuberic_api::AcceptedNativeIntent::AdmitRepair {
+                                        configuration_epoch: 0x2_0000_0004
+                                    })
+                                );
                             let original = before
                                 .native_authority
                                 .as_ref()
@@ -424,15 +433,24 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                             &native.owner,
                                             &cohort.allocation.fm
                                         )
-                                        && (status.phase == ControllerPhase::Serving
-                                            || status.service_endpoint.is_none()),
-                                    "unfenced admission takeover"
+                                        && (status.service_endpoint.is_none()
+                                            || (status.service_endpoint.as_ref()
+                                                == Some(&promoted_endpoint)
+                                                && (status.phase == ControllerPhase::Serving
+                                                    || (interrupt_build
+                                                        && status.phase
+                                                            == ControllerPhase::Restoring
+                                                        && (resumed_admission
+                                                            || status.configuration_epoch
+                                                                == Some(0x2_0000_0004)))))),
+                                    "unfenced admission takeover: {status:?}"
                                 );
                             }
                             if status.configuration_epoch == before.configuration_epoch {
                                 ensure!(
                                     native.members == original.members
-                                        && native.accepted == original.accepted
+                                        && (native.accepted == original.accepted
+                                            || resumed_admission)
                                         && native.repair == original.repair
                                         && status.pair_retirement == before.pair_retirement,
                                     "lost committed intent before replay"
@@ -448,16 +466,27 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                     "unexpected membership after admission replay"
                                 );
                             }
-                        } else if matches!(
-                            native.accepted,
-                            Some(kuberic_api::AcceptedNativeIntent::AdmitRepair { .. })
-                        ) {
+                        } else if (interrupt_build
+                            && native.accepted.is_none()
+                            && status
+                                .cohort()
+                                .is_some_and(|c| c.bindings[victim] != cohort.bindings[victim]))
+                            || matches!(
+                                native.accepted,
+                                Some(kuberic_api::AcceptedNativeIntent::AdmitRepair { .. })
+                            )
+                        {
                             let replay = kuberic_api::restart_recovery(&current)?;
                             ensure!(
                                 native.owner == *owner
                                     && native.members.len() == 2
-                                    && replay.pending_admission.is_some()
-                                    && replay.expected.configuration_epoch == 0x2_0000_0004,
+                                    && if interrupt_build {
+                                        replay.pending_build.is_some()
+                                            && replay.expected.configuration_epoch == 0x2_0000_0003
+                                    } else {
+                                        replay.pending_admission.is_some()
+                                            && replay.expected.configuration_epoch == 0x2_0000_0004
+                                    },
                                 "unexpected repair admission"
                             );
                             admission = Some(status.clone());
