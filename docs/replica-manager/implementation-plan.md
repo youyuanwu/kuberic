@@ -9,11 +9,34 @@ acknowledged write, reconfigure and admit a fresh third pair without any
 local RA recovery data. Prove this with Linux processes before extending
 the Kubernetes API.
 
-This is a proposed sequence, not a statement of current support. Keep the
+This is a proposed sequence. Keep the
 completed FM proposal/acceptance, status CAS, discovery and observer work
 from the [earlier plan](../move-forward-proposal.md). Defer its remaining
 all-original-Node takeover work: a dead pair cannot participate in handover.
 Do not revive the archived runtime or introduce a second FM.
+
+## Standalone prototype
+
+For a **fresh local deployment only**, set `schema_version: 2` on the FM
+and all three Node configurations. A distinct `NodeUp` type prevents mixed
+lifetimes. Version 1 keeps the fixed-Node behavior; the operator still uses
+version 1. No CRD schema or Pod binding changes are required.
+
+The FM checks the source Node incarnation when accepting a queued report.
+The Node stops admission on observed child exit, drains the owned process
+group and exits unsuccessfully instead of restarting the application. Linux
+parent-death signaling covers the reverse direction for the direct child.
+The [process tests](../../kuberic-tests/tests/processes/fm.rs) cover both
+directions during registration and on serving partitions, unexpected zero
+exit before attach, and normal native deletion.
+
+Premature disconnect still fails the FM. Survivor reconfiguration, pair
+replacement, a stalled RA with healthy IPC, and container-wide containment
+remain unqualified. A stopped child alone is not FM termination evidence.
+
+```sh
+cargo test --locked -p kuberic-tests --test reconciliation --test processes disposable_pair
+```
 
 ## Initial scope and constraints
 

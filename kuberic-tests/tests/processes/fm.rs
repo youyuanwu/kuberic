@@ -6,8 +6,9 @@ use std::{
 };
 
 use kuberic_tests::process::{
-    application, assert_application_stopped, crash_application, finish, fm::Cluster, reap,
-    terminate, wait_application_stopped, wait_replicated,
+    application, assert_application_stopped, crash_application, finish,
+    fm::{Cluster, Startup},
+    reap, terminate, wait_application_stopped, wait_replicated,
 };
 use serde_json::Value;
 
@@ -18,34 +19,91 @@ async fn real_fm_and_fube_nodes_create_serve_delete_and_join_owned_processes() {
 
 #[tokio::test]
 async fn disposable_pairs_preserve_normal_native_deletion_and_cleanup() {
-    lifecycle(Cluster::start_pairs(None), Fault::None).await;
+    lifecycle(Cluster::start_pairs(Startup::Normal), Fault::None).await;
+}
+
+#[tokio::test]
+async fn disposable_pair_unexpected_zero_exit_is_not_normal_cleanup() {
+    let mut cluster = Cluster::start_pairs(Startup::ExitZero(1));
+    assert_eq!(reap(&mut cluster.nodes[1]).await.code(), Some(1));
+    let status = cluster.node_status(1);
+    assert_eq!(status["cleanup"]["clean"], false, "{status}");
+    assert!(
+        status["error"]
+            .as_str()
+            .unwrap()
+            .contains("application exited"),
+        "{status}"
+    );
+    assert_eq!(status["host_replacement_count"], 0);
+    cluster.until_failed().await;
+    cluster.cleanup_failed_except(Some(1)).await;
 }
 
 #[tokio::test]
 async fn disposable_pair_host_death_stops_child_during_registration_and_serving() {
-    for registering in [true, false] {
-        let victim = 1;
-        let mut cluster = Cluster::start_pairs(registering.then_some(victim));
-        let endpoint = if registering {
-            cluster.until_registration_held(victim).await;
-            None
-        } else {
-            let status = cluster.until("serving").await;
-            let endpoint = status["service_endpoint"].as_str().unwrap().to_owned();
-            assert!(application(&endpoint, "write").await.starts_with("OK"));
-            Some(endpoint)
-        };
-        let pair = cluster.pair(victim);
-        pair.crash_host();
-        assert_eq!(reap(&mut cluster.nodes[victim]).await.signal(), Some(9));
-        wait_application_stopped(pair.application).await;
-        if let Some(endpoint) = endpoint {
-            assert!(tokio::net::TcpStream::connect(endpoint).await.is_err());
+    pair_loss(PairFault::Host, Startup::HoldRegistration(1), 1).await;
+    pair_loss(PairFault::Host, Startup::Normal, 1).await;
+    pair_loss(PairFault::Host, Startup::Normal, 0).await;
+}
+
+#[tokio::test]
+async fn disposable_pair_child_death_stops_host_during_registration_and_serving() {
+    pair_loss(PairFault::Application, Startup::HoldRegistration(1), 1).await;
+    pair_loss(PairFault::Application, Startup::Normal, 1).await;
+    pair_loss(PairFault::Application, Startup::Normal, 0).await;
+}
+
+enum PairFault {
+    Host,
+    Application,
+}
+
+async fn pair_loss(fault: PairFault, startup: Startup, victim: usize) {
+    let mut cluster = Cluster::start_pairs(startup);
+    let endpoint = if startup == Startup::HoldRegistration(victim) {
+        cluster.until_registration_held(victim).await;
+        None
+    } else {
+        let status = cluster.until("serving").await;
+        let endpoint = status["service_endpoint"].as_str().unwrap().to_owned();
+        assert!(application(&endpoint, "write").await.starts_with("OK"));
+        (status["primary_node_id"] == cluster.configs[victim].node.identity.id).then_some(endpoint)
+    };
+    let pair = cluster.pair(victim);
+    match fault {
+        PairFault::Host => {
+            pair.crash_host();
+            assert_eq!(reap(&mut cluster.nodes[victim]).await.signal(), Some(9));
+            wait_application_stopped(pair.application).await;
+            assert!(cluster.node_status(victim)["cleanup"].is_null());
         }
-        assert!(cluster.node_status(victim)["cleanup"].is_null());
-        assert!(cluster.until_failed().await["service_endpoint"].is_null());
-        cluster.cleanup_failed_except(Some(victim)).await;
+        PairFault::Application => {
+            let mut helper = GroupHelper::join(pair.application);
+            pair.crash_application();
+            let exit = reap(&mut cluster.nodes[victim]).await;
+            assert_eq!(exit.code(), Some(1), "{pair:?}: {}", cluster.diagnostics());
+            assert!(helper.0.try_wait().unwrap().is_some());
+            assert!(!Path::new(&format!("/proc/{}", pair.application)).exists());
+            let status = cluster.node_status(victim);
+            assert_eq!(status["stage"], "stopped", "{status}");
+            assert_eq!(status["cleanup"]["clean"], false, "{status}");
+            assert!(
+                status["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("application exited"),
+                "{status}"
+            );
+            assert_eq!(status["application_pid"], pair.application);
+            assert_eq!(status["host_replacement_count"], 0);
+        }
     }
+    if let Some(endpoint) = endpoint {
+        assert!(tokio::net::TcpStream::connect(endpoint).await.is_err());
+    }
+    assert!(cluster.until_failed().await["service_endpoint"].is_null());
+    cluster.cleanup_failed_except(Some(victim)).await;
 }
 
 #[tokio::test]

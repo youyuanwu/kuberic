@@ -178,6 +178,11 @@ impl Host {
 
     fn fail(&mut self, error: String) {
         if self.error.is_none() {
+            if self.lifetime == Lifetime::DisposablePair {
+                if let Some(node) = &self.node {
+                    node.stop_admission();
+                }
+            }
             self.error = Some(error);
             if let Err(error) = emit(
                 &mut std::io::stderr().lock(),
@@ -447,11 +452,22 @@ impl Host {
         Ok(())
     }
 
+    fn drive_node(&mut self, stopping: bool) -> Result<()> {
+        let node = self.node.as_mut().expect("started Node");
+        // drive polls the owned child even before registration or after IPC loss.
+        let result = node.drive();
+        if self.lifetime == Lifetime::DisposablePair {
+            if let Some(process) = node.activation().process_status() {
+                if process.exit_observed && !(stopping && process.termination_requested) {
+                    return Err(format!("paired application exited: pid={}", process.pid));
+                }
+            }
+        }
+        result.map_err(err)
+    }
+
     async fn step(&mut self, stopping: bool) -> Result<()> {
-        let Some(node) = self.node.as_mut() else {
-            return Ok(());
-        };
-        node.drive().map_err(err)?;
+        self.drive_node(stopping)?;
         self.observe_channels(stopping)?;
         let control_unknown = self.error.is_some() || self.control_error().is_some();
         let node = self.node.as_mut().expect("retained Node");
@@ -589,16 +605,8 @@ impl Host {
         Ok(())
     }
 
-    async fn cleanup_node(&mut self, deadline: Instant) -> Result<()> {
+    async fn close_replica(&mut self, deadline: Instant) -> Result<()> {
         let partition = self.config.partition_id()?;
-        let Some(node) = &self.node else {
-            return Ok(());
-        };
-        let app_pid = node
-            .activation()
-            .process_status()
-            .map(|process| process.pid);
-        let root = node.activation().root().map(Path::to_path_buf);
         let graceful = deadline.min(Instant::now() + Duration::from_secs(8));
         let mut requested = false;
         loop {
@@ -621,6 +629,22 @@ impl Host {
             self.step(true).await?;
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
+        Ok(())
+    }
+
+    async fn cleanup_node(&mut self, deadline: Instant) -> Result<()> {
+        let Some(node) = &self.node else {
+            return Ok(());
+        };
+        let app_pid = node
+            .activation()
+            .process_status()
+            .map(|process| process.pid);
+        let root = node.activation().root().map(Path::to_path_buf);
+        let failed_pair = self.lifetime == Lifetime::DisposablePair && self.error.is_some();
+        if !failed_pair {
+            self.close_replica(deadline).await?;
+        }
         loop {
             let node = self.node.as_mut().expect("retained Node");
             let terminated = match node.terminate() {
@@ -633,7 +657,12 @@ impl Host {
             if terminated && node.quiescent() {
                 break;
             }
-            self.step(true).await?;
+            if failed_pair {
+                // Drain local Hosting releases without dispatching or admitting repairs.
+                node.drive().map_err(err)?;
+            } else {
+                self.step(true).await?;
+            }
             if Instant::now() >= deadline {
                 return Err("original Node physical cleanup incomplete".into());
             }
@@ -755,7 +784,8 @@ fn channel_loss(
 }
 
 /// Run once. Losing an admitted session never reconnects or grants promotion;
-/// the original owner stays alive until the caller requests local shutdown.
+/// the fixed owner stays alive until the caller requests local shutdown.
+/// Disposable pairs also stop on unexpected application exit or fatal drive error.
 /// The standalone native driver supplies no Kubernetes authority consumer.
 pub async fn run(
     config: Config,
@@ -782,6 +812,9 @@ pub async fn run(
             tokio::select! {
                 result = &mut stop => {
                     if let Err(error) = result { owner.fail(error); }
+                    if owner.lifetime == Lifetime::DisposablePair {
+                        if let Err(error) = owner.drive_node(true) { owner.fail(error); }
+                    }
                     break;
                 }
                 _ = tokio::time::sleep(Duration::from_millis(2)) => {
@@ -796,6 +829,9 @@ pub async fn run(
                     if Instant::now() >= status_at {
                         if let Err(error) = owner.status("running", None) { owner.fail(error); }
                         status_at = Instant::now() + Duration::from_millis(50);
+                    }
+                    if owner.lifetime == Lifetime::DisposablePair && owner.error.is_some() {
+                        break;
                     }
                 }
             }

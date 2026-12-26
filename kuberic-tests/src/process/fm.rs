@@ -17,6 +17,13 @@ pub struct Cluster {
     _root: tempfile::TempDir,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Startup {
+    Normal,
+    HoldRegistration(usize),
+    ExitZero(usize),
+}
+
 #[derive(Debug)]
 pub struct Pair {
     pub placement: Placement,
@@ -53,18 +60,14 @@ impl Cluster {
     }
 
     pub fn start_with_timeout(timeout: Duration) -> Self {
-        Self::launch(timeout, Lifetime::FixedNode, None)
+        Self::launch(timeout, Lifetime::FixedNode, Startup::Normal)
     }
 
-    pub fn start_pairs(hold_registration: Option<usize>) -> Self {
-        Self::launch(
-            Duration::from_secs(30),
-            Lifetime::DisposablePair,
-            hold_registration,
-        )
+    pub fn start_pairs(startup: Startup) -> Self {
+        Self::launch(Duration::from_secs(30), Lifetime::DisposablePair, startup)
     }
 
-    fn launch(timeout: Duration, lifetime: Lifetime, hold_registration: Option<usize>) -> Self {
+    fn launch(timeout: Duration, lifetime: Lifetime, startup: Startup) -> Self {
         let binaries = binaries();
         let root = tempfile::tempdir().unwrap();
         let package = stage_gated_package(root.path(), &binaries.app);
@@ -83,6 +86,10 @@ impl Cluster {
         config.retry_interval_ms = 1_000;
         for node in &mut config.nodes {
             node.address = reserve(*node.address.ip());
+        }
+        if let Startup::ExitZero(index) = startup {
+            let ip = config.nodes[index].address.ip();
+            fs::write(controls.path().join(format!("exit-zero-{ip}")), b"").unwrap();
         }
         config.validate().unwrap();
         let path = root.path().join("fm.json");
@@ -112,7 +119,7 @@ impl Cluster {
                     ("Arguments".into(), format!(
                         "--kuberic-test-control-root {} --stateful-lifecycle --data-replicator --replication-listen {}:0 --service-listen {}:0{}",
                         controls.path().display(), placement.address.ip(), placement.address.ip(),
-                        if hold_registration == Some(index) { " --block-registration" } else { "" }
+                        if startup == Startup::HoldRegistration(index) { " --block-registration" } else { "" }
                     )),
                 ],
                 run_directory: root.path().join(format!("node{}", index + 1)),
