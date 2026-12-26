@@ -1,6 +1,6 @@
 # Replica management without a persistent RA store
 
-**Design proposal with a standalone Linux prototype.** This is an alternative to the
+**Design proposal with standalone and mock-controller Linux prototypes.** This is an alternative to the
 [original-Node restart design](../operator-restart-design.md), not a change
 to [current support](../../README.md#current-scope). The first target is one
 volatile Service Fabric (SF) partition, three replicas, a write quorum of two,
@@ -9,7 +9,10 @@ and one confirmed replica failure from stable membership.
 The [prototype](implementation-plan.md#standalone-prototype) implements
 shared process fate, survivor reconfiguration and a cold rebuild back to three.
 The real unequal-progress election case is still [open](validation.md#required-variant-responsive-survivors-with-unequal-progress).
-The diagram below describes the target, not the current Kubernetes implementation.
+The [local controller journey](implementation-plan.md#local-controller-prototype)
+uses the production reconciler with a mock API and real child processes.
+The diagram below describes the target; the deployed operator still requires
+the fixed-Node profile.
 
 **Reconstruct the assignment, not the lost agent.** Kubernetes remembers
 which configuration the Failover Manager (FM) accepted. A surviving

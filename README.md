@@ -80,7 +80,9 @@ application binaries automatically. Its process journeys verify application
 write/readback, application-crash failover/restoration and lifecycle cleanup.
 The [standalone schema 2 prototype](docs/replica-manager/implementation-plan.md#standalone-prototype)
 also exercises confirmed pair loss, two-survivor writes, cold replacement
-and later promotion of a rebuilt replica. It does not recover a restarted FM.
+and later promotion of a rebuilt replica. The [local controller prototype](docs/replica-manager/implementation-plan.md#local-controller-prototype)
+also drives replacement through mock Pod and ConfigMap UIDs. The deployed
+backend remains fixed-Node only. Neither prototype recovers a restarted FM.
 Use `cargo test --workspace -- --list` for the live inventory.
 
 Real-process safety journeys also pause an owned Secondary before a

@@ -18,6 +18,7 @@ pub const NODE_ID: &str = "operator.kuberic.io/node-id";
 pub const POD_UID: &str = "operator.kuberic.io/pod-uid";
 pub const DEPLOYMENT: &str = "operator.kuberic.io/deployment";
 pub const SPEC: &str = "operator.kuberic.io/frozen-spec";
+pub const REPLACES: &str = "operator.kuberic.io/replaces";
 pub const CONTROLLER: &str = "kuberic-controller";
 pub const FINALIZER: &str = "operator.kuberic.io/owned-teardown";
 pub use kuberic_node::RUN_ROOT;
@@ -71,6 +72,23 @@ pub(crate) fn metadata(
             .context("child creation requires a committed owner fence")?
             .owner,
     );
+    if let Some(retired) = set
+        .status
+        .as_ref()
+        .and_then(|status| status.pair_retirement.as_ref())
+    {
+        if retired.vacated
+            && allocation
+                .nodes
+                .iter()
+                .any(|slot| slot.node_id == retired.node_id && slot.pod_name == name)
+        {
+            metadata
+                .annotations
+                .get_or_insert_default()
+                .insert(REPLACES.into(), retired.predecessor.pod_uid.clone());
+        }
+    }
     Ok(metadata)
 }
 
@@ -181,4 +199,34 @@ pub fn service(set: &KubericSet, allocation: &Allocation) -> Result<Service> {
 
 pub fn runner_config(cohort: &FrozenCohort, index: usize) -> Result<kuberic_node::Config> {
     kuberic_node::Config::for_cohort(cohort, index)
+}
+
+pub(crate) fn matches_config(map: &ConfigMap, cohort: &FrozenCohort, index: usize) -> Result<bool> {
+    let Some(json) = map
+        .data
+        .as_ref()
+        .filter(|data| data.len() == 1)
+        .and_then(|data| data.get("node.json"))
+    else {
+        return Ok(false);
+    };
+    let mut expected = runner_config(cohort, index)?;
+    if cohort.allocation.spec.disposable_pairs {
+        // A survivor's immutable launch map predates any live peer updates.
+        let launched: kuberic_node::Config = serde_json::from_str(json)?;
+        launched.validate().map_err(anyhow::Error::msg)?;
+        for (peer, original) in expected.peers.iter_mut().zip(&launched.peers) {
+            if peer.identity.id != original.identity.id
+                || peer.address != original.address
+                || (peer != original
+                    && !(peer.identity.instance > original.identity.instance
+                        && peer.replica_id > original.replica_id
+                        && peer.replica_instance > original.replica_instance))
+            {
+                return Ok(false);
+            }
+            *peer = original.clone();
+        }
+    }
+    Ok(map.immutable == Some(true) && *json == serde_json::to_string(&expected)?)
 }

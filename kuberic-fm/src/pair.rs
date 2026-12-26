@@ -6,7 +6,7 @@ use tokio::sync::mpsc;
 
 use crate::{next_replica_identity, PairTermination, Placement};
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum PairEvent {
     Terminated(PairTermination),

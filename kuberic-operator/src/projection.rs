@@ -241,8 +241,26 @@ fn original(target: ProjectionTarget, metadata: &ObjectMeta, set: &KubericSet) -
         ProjectionTarget::FmService => allocation.fm.service_uid.as_ref(),
         ProjectionTarget::FmEndpointSlice | ProjectionTarget::NodeAccess(_) => None,
     };
+    let successor = match target {
+        ProjectionTarget::Pod(index) | ProjectionTarget::ConfigMap(index) => {
+            status.pair_retirement.as_ref().is_some_and(|retired| {
+                retired.vacated
+                    && allocation.nodes[index].node_id == retired.node_id
+                    && status
+                        .bindings
+                        .as_ref()
+                        .is_some_and(|bindings| bindings[index] == retired.predecessor)
+                    && metadata
+                        .annotations
+                        .as_ref()
+                        .and_then(|a| a.get(resources::REPLACES))
+                        == Some(&retired.predecessor.pod_uid)
+            })
+        }
+        _ => false,
+    };
     ensure!(
-        expected.is_none_or(|uid| metadata.uid.as_ref() == Some(uid)),
+        expected.is_none_or(|uid| metadata.uid.as_ref() == Some(uid)) || successor,
         "projection barrier cannot adopt a replacement child"
     );
     Ok(())

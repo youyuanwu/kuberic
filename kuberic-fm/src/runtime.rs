@@ -17,6 +17,7 @@ use std::sync::Arc;
 pub struct NativeControl {
     pub work: mpsc::Sender<NativeWork>,
     pub notify: Arc<dyn Fn() -> Result<()> + Send + Sync>,
+    pub pair_events: Option<mpsc::Receiver<Result<PairEvent>>>,
 }
 
 struct Acceptance {
@@ -204,9 +205,17 @@ pub async fn run_controlled(
     shutdown: impl Future<Output = Result<()>>,
     invalidated: impl Future<Output = String>,
     requests: mpsc::Receiver<SwitchoverRequest>,
-    control: NativeControl,
+    mut control: NativeControl,
     observe: impl FnMut(&Status) -> Result<()>,
 ) -> Result<()> {
+    ensure!(
+        (config.schema_version == Lifetime::DisposablePair as u32) == control.pair_events.is_some(),
+        "pair owner channel must match the FM lifetime"
+    );
+    let events = control
+        .pair_events
+        .take()
+        .unwrap_or_else(|| mpsc::channel(1).1);
     run_inner(
         config,
         listener.into(),
@@ -215,7 +224,7 @@ pub async fn run_controlled(
         Controls {
             requests,
             native: Some(control),
-            events: mpsc::channel(1).1,
+            events,
         },
         observe,
     )
@@ -231,10 +240,6 @@ async fn run_inner(
     mut observe: impl FnMut(&Status) -> Result<()>,
 ) -> Result<()> {
     config.validate()?;
-    ensure!(
-        controls.native.is_none() || config.schema_version == Lifetime::FixedNode as u32,
-        "disposable pairs require a standalone FM without an external authority writer"
-    );
     let listener = listener.into_listener(config.fm.address)?;
     let mut state = State::new(config.clone())?;
     let mut links = vec![None; 3];
@@ -354,23 +359,36 @@ async fn drive(
         }
         tokio::select! {
             Some(event) = events.recv(), if !stopping => {
-                match event? {
-                    PairEvent::Terminated(ref predecessor) | PairEvent::Replace { ref predecessor, .. }
-                        if state.superseded(predecessor) => {
-                            eprintln!("ignored retired pair event for {:?}", predecessor.placement.identity);
-                        }
-                    PairEvent::Terminated(receipt) => {
-                        let node = state.confirm_pair_termination(receipt)?;
+                let event = event?;
+                let (receipt, replacing) = match &event {
+                    PairEvent::Terminated(receipt) => (receipt, false),
+                    PairEvent::Replace { predecessor, .. } => (predecessor, true),
+                };
+                if state.superseded(receipt) {
+                    continue;
+                }
+                let node = config.nodes.iter().position(|node| node.identity.id == receipt.placement.identity.id)
+                    .context("foreign pair event")?;
+                let proposal = state.propose_native_pair(acceptance.next()?, event, started.elapsed())?;
+                let permit = if acceptance.control.is_some() {
+                    Some(acceptance.permit(proposal.clone()).await?)
+                } else { None };
+                let result = async {
+                    state.accept_native_proposal(proposal, started.elapsed())?;
+                    if replacing {
+                        ensure!(links[node].is_none(), "predecessor link still retained");
+                        admitted[node] = false;
+                    } else {
                         if let Some(link) = links[node].take() {
                             link.close().await.map_err(anyhow::Error::msg)?;
                         }
                     }
-                    PairEvent::Replace { predecessor, removal_epoch } => {
-                        if let Some(node) = state.begin_pair_repair(predecessor, removal_epoch)? {
-                            ensure!(links[node].is_none(), "predecessor link still retained");
-                            admitted[node] = false;
-                        }
-                    }
+                    publish(state, previous, observe)
+                }.await;
+                if let Some(permit) = permit {
+                    finish_native(permit, result)?;
+                } else {
+                    result?;
                 }
             }
             Some(request) = requests.recv(), if !stopping => {

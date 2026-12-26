@@ -111,11 +111,15 @@ in the current fixed-Node profile or evidence that an RA store is required.
   `building=true`, `configured=false` observation. Complete admission,
   replay the old termination, fail over to the rebuilt member, rebuild
   again and shut down all three. This qualifies bounded local cycles only.
-- [ ] **Kuberic operator:** implement [abnormal retirement](lifetime.md#abnormal-retirement)
-  for the new profile. The [planner](../../kuberic-operator/src/plan.rs) uses
-  fixed Pod names and rejects failed originals. [Teardown](../../kuberic-operator/src/teardown.rs)
-  requires all original clean receipts. Keep [existing refusal tests](../../kuberic-tests/tests/teardown.rs)
-  for the current profile; test UID-fenced release and parent deletion separately.
+- [x] **Local controller:** [abnormal retirement](lifetime.md#abnormal-retirement)
+  with a trusted process owner. The [mock journeys](../../kuberic-tests/tests/processes/controller.rs)
+  inject a status conflict and a lost response, replace a Primary and a
+  Secondary, replay the old finalizer action and delete the parent between
+  removal and release. Survivor-only teardown requires both real native and
+  cleanup receipts.
+- [ ] **Deployment:** qualify kubelet termination, container containment,
+  changed Pod IPs, Node-side observation and live routing before enabling
+  this profile in `PodProcesses`.
 - [ ] **Kuberic integration tests:** qualify the unequal-progress variant.
   Fube [models history-aware redirection](../../fube/crates/libs/fube-ra/tests/entity.rs),
   but its [restart journey](../../fube/crates/tools/fube-cluster/src/tests/restart.rs)

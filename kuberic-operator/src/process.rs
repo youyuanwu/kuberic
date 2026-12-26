@@ -44,8 +44,30 @@ pub struct ProcessObservation {
     pub nodes: Vec<NodeCleanup>,
 }
 
+/// Independently verified physical exit, never a successful native cleanup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairExit {
+    pub pod_uid: String,
+    pub placement: kuberic_fm::Placement,
+    pub host_pid: u32,
+    pub application_pid: u32,
+}
+
 #[async_trait]
 pub trait ProcessApi: Send + Sync {
+    fn supports_pairs(&self) -> bool {
+        false
+    }
+    async fn pair_exit(&self) -> Result<Option<PairExit>> {
+        Ok(None)
+    }
+    async fn bind_pair(
+        &self,
+        _cohort: &FrozenCohort,
+        _assignment: &kuberic_fm::PairReplacement,
+    ) -> Result<()> {
+        anyhow::bail!("process backend cannot replace disposable pairs")
+    }
     /// Reserve only before first allocation persistence and resource creation.
     async fn reserve(&self, allocation: &Allocation) -> Result<()>;
     async fn allocation(&self) -> Result<Option<Allocation>>;

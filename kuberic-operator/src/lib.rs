@@ -9,6 +9,7 @@ pub mod deploy;
 pub mod discovery;
 mod fm;
 pub mod node;
+mod pairs;
 mod plan;
 mod process;
 pub mod processes;
@@ -25,11 +26,13 @@ pub use fm::{FmApi, FmObservation, ProcessFm};
 pub use kuberic_api::{
     AcceptedNativeIntent, Allocation, Binding, BootstrapWait, ControllerPhase, FmAuthority,
     FrozenCohort, KubericSet, KubericSetSpec, KubericSetStatus, NativeAuthorityV1, NativeOwner,
-    NativePredecessor, NativeRepairIntent, NativeReplicaIdentity, NodeAllocation, ServiceTemplate,
-    SwitchoverStatus, Teardown, TeardownStage,
+    NativePredecessor, NativeRepairIntent, NativeReplicaIdentity, NodeAllocation, PairIdentity,
+    PairRetirement, ServiceTemplate, SwitchoverStatus, Teardown, TeardownStage,
 };
 pub use plan::{evaluate, Observation, Plan};
-pub use process::{CleanupReceipt, CleanupState, NodeCleanup, ProcessApi, ProcessObservation};
+pub use process::{
+    CleanupReceipt, CleanupState, NodeCleanup, PairExit, ProcessApi, ProcessObservation,
+};
 pub use projection::ProjectionTarget;
 pub use reconciler::{ReconcileOutcome, Reconciler, StaleObservation};
 pub use runtime::{Config, Operator};

@@ -88,6 +88,32 @@ impl<'a> AuthorityView<'a> {
                 .as_mut()
                 .context("missing versioned native authority")?
                 .update(proposal.after());
+            if cohort.allocation.spec.disposable_pairs {
+                if let Some(kuberic_fm::PairEvent::Terminated(receipt)) = proposal.pair_event() {
+                    let index = cohort
+                        .fm_config()?
+                        .nodes
+                        .iter()
+                        .position(|node| *node == receipt.placement)
+                        .context("foreign terminated placement")?;
+                    next.pair_retirement = Some(crate::PairRetirement {
+                        node_id: receipt.placement.identity.id.clone(),
+                        predecessor: cohort.bindings[index].clone(),
+                        removal_epoch: None,
+                        vacated: false,
+                    });
+                }
+                if let Some(completed) = &proposal.after().completed {
+                    if completed.members.len() == 2 {
+                        next.pair_retirement
+                            .as_mut()
+                            .context("missing confirmed predecessor")?
+                            .removal_epoch = Some(completed.configuration_epoch);
+                    } else if proposal.after().repair.is_none() {
+                        next.pair_retirement = None;
+                    }
+                }
+            }
             next.configuration_epoch = proposal
                 .after()
                 .completed
@@ -115,7 +141,9 @@ impl<'a> AuthorityView<'a> {
                 match proposal.status().phase {
                     kuberic_fm::Phase::Reconfiguring => ControllerPhase::Reconfiguring,
                     kuberic_fm::Phase::Switching => ControllerPhase::Switching,
-                    kuberic_fm::Phase::Restoring => ControllerPhase::Restoring,
+                    kuberic_fm::Phase::Restoring | kuberic_fm::Phase::Degraded => {
+                        ControllerPhase::Restoring
+                    }
                     _ => self.status.phase,
                 }
             };

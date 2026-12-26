@@ -50,7 +50,7 @@ impl Pair {
         );
     }
 
-    fn assert_drained(&self) {
+    pub(super) fn assert_drained(&self) {
         assert_application_stopped(self.application);
         for entry in fs::read_dir("/proc").unwrap() {
             let entry = entry.unwrap();

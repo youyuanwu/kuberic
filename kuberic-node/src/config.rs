@@ -134,7 +134,7 @@ impl Config {
             .get(index)
             .context("missing original Pod binding")?;
         let config = Self {
-            schema_version: 1,
+            schema_version: fm.schema_version,
             replacement: None,
             deployment: allocation.deployment.clone(),
             name: allocation.nodes[index].pod_name.clone(),
@@ -160,10 +160,12 @@ impl Config {
             startup_timeout_ms: 30_000,
             shutdown_timeout_ms: 20_000,
             remote_replica_progress_query_wait_ms: 30_000,
-            authority: Some(Box::new(AuthorityBinding {
-                cohort: cohort.clone(),
-                pod_uid: binding.pod_uid.clone(),
-            })),
+            authority: (!allocation.spec.disposable_pairs).then(|| {
+                Box::new(AuthorityBinding {
+                    cohort: cohort.clone(),
+                    pod_uid: binding.pod_uid.clone(),
+                })
+            }),
         };
         config.validate().map_err(anyhow::Error::msg)?;
         Ok(config)

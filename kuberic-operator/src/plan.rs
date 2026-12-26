@@ -15,6 +15,8 @@ use crate::{
 
 #[derive(Clone, Debug)]
 pub struct Observation {
+    pub pair_exit: Option<crate::PairExit>,
+    pub supports_pairs: bool,
     pub set: KubericSet,
     pub pods: Vec<Option<Pod>>,
     pub config_maps: Vec<Option<ConfigMap>>,
@@ -35,6 +37,8 @@ pub struct Observation {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Plan {
+    PairEvent(Box<kuberic_fm::PairEvent>),
+    BindPair(Box<kuberic_fm::PairReplacement>),
     AddFinalizer,
     RemoveFinalizer,
     Allocate,
@@ -216,9 +220,10 @@ pub(crate) fn validate_allocation(
         bindings: (0..3)
             .map(|index| Binding {
                 pod_uid: format!("validation-{index}"),
-                config_map_uid: format!("validation-{index}"),
+                config_map_uid: format!("validation-map-{index}"),
                 ip: format!("127.0.0.{}", index + 2),
                 control_port: settings.node_port,
+                pair: crate::pairs::initial(allocation, index),
             })
             .collect(),
     };
@@ -349,6 +354,22 @@ pub(crate) fn metadata(
     Ok(())
 }
 
+pub(crate) fn validate_service(
+    set: &KubericSet,
+    allocation: &Allocation,
+    service: &Service,
+) -> Result<()> {
+    metadata(&service.metadata, set, allocation, false)?;
+    let expected = resources::service(set, allocation)?;
+    let spec = service.spec.as_ref().context("owned Service has no spec")?;
+    ensure!(
+        spec.ports == expected.spec.context("missing desired Service spec")?.ports
+            && spec.type_.as_deref() == Some("ClusterIP"),
+        "client Service ports changed"
+    );
+    Ok(())
+}
+
 pub fn evaluate(observation: &Observation, settings: &Settings) -> Plan {
     match evaluate_inner(observation, settings) {
         Ok(plan) => plan,
@@ -358,6 +379,10 @@ pub fn evaluate(observation: &Observation, settings: &Settings) -> Plan {
 
 fn evaluate_inner(observation: &Observation, settings: &Settings) -> Result<Plan> {
     let set = &observation.set;
+    ensure!(
+        !set.spec.disposable_pairs || observation.supports_pairs,
+        "disposable pairs require a qualified process owner"
+    );
     ensure!(
         observation.pods.len() == 3 && observation.config_maps.len() == 3,
         "incomplete resource observation"
@@ -369,6 +394,9 @@ fn evaluate_inner(observation: &Observation, settings: &Settings) -> Result<Plan
     {
         AuthorityView::new(set)?;
         if let Some(plan) = crate::projection::plan(observation)? {
+            return Ok(plan);
+        }
+        if let Some(plan) = crate::pairs::plan(observation, settings)? {
             return Ok(plan);
         }
     }
@@ -511,21 +539,7 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
         );
     }
     if let Some(service) = &observation.service {
-        metadata(&service.metadata, set, allocation, false)?;
-        let expected = resources::service(set, allocation)?;
-        ensure!(
-            service
-                .spec
-                .as_ref()
-                .context("owned Service has no spec")?
-                .ports
-                == expected.spec.context("missing desired Service spec")?.ports
-                && service
-                    .spec
-                    .as_ref()
-                    .is_some_and(|spec| spec.type_.as_deref() == Some("ClusterIP")),
-            "client Service ports changed"
-        );
+        validate_service(set, allocation, service)?;
     }
     if let Some(cohort) = &cohort {
         ensure!(cohort.bindings.len() == 3, "incomplete frozen Pod bindings");
@@ -606,6 +620,7 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
                     .context("ConfigMap has no UID")?,
                 ip: ip.clone(),
                 control_port: settings.node_port,
+                pair: crate::pairs::initial(allocation, bindings.len()),
             });
         }
         FrozenCohort {
@@ -647,11 +662,7 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
     };
     for (index, map) in observation.config_maps.iter().enumerate() {
         let map = map.as_ref().context("missing ConfigMap")?;
-        let expected = BTreeMap::from([(
-            "node.json".into(),
-            serde_json::to_string(&resources::runner_config(&cohort, index)?)?,
-        )]);
-        if map.data.as_ref() == Some(&expected) && map.immutable == Some(true) {
+        if resources::matches_config(map, &cohort, index)? {
             continue;
         }
         ensure!(

@@ -682,6 +682,15 @@ impl State {
             .transpose()
     }
 
+    pub fn propose_native_pair(
+        &self,
+        serial: u64,
+        event: crate::PairEvent,
+        now: Duration,
+    ) -> Result<NativeProposal> {
+        self.native_proposal(serial, NativeDecision::Pair(event), now)
+    }
+
     pub fn propose_native_observation(
         &self,
         serial: u64,
@@ -726,6 +735,25 @@ impl State {
         now: Duration,
     ) -> Result<NativeOutcome> {
         match decision {
+            NativeDecision::Pair(event) => {
+                self.validate_time(now)?;
+                self.clock(now)?;
+                match event {
+                    crate::PairEvent::Terminated(receipt) => {
+                        self.confirm_pair_termination(receipt)?;
+                    }
+                    crate::PairEvent::Replace {
+                        predecessor,
+                        removal_epoch,
+                    } => {
+                        self.begin_pair_repair(predecessor, removal_epoch)?;
+                    }
+                }
+                Ok(NativeOutcome {
+                    outbound: Vec::new(),
+                    response: None,
+                })
+            }
             NativeDecision::Operation(proposal) => {
                 self.accept_operation(*proposal, now)?;
                 Ok(NativeOutcome {

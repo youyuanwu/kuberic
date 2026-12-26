@@ -7,6 +7,7 @@ use crate::{
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum NativeDecision {
+    Pair(crate::PairEvent),
     Operation(Box<OperationProposal>),
     Observation(ObservationProposal),
     Retry(Outbound),
@@ -39,6 +40,13 @@ impl PartialEq for NativeProposal {
 impl Eq for NativeProposal {}
 
 impl NativeProposal {
+    pub fn pair_event(&self) -> Option<&crate::PairEvent> {
+        match &self.decision {
+            NativeDecision::Pair(event) => Some(event),
+            _ => None,
+        }
+    }
+
     pub(crate) fn new(
         serial: u64,
         config: &Config,

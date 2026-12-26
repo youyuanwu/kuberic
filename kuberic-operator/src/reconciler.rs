@@ -155,6 +155,8 @@ impl Reconciler {
         };
         let node_access = self.access.observe(&name).await?;
         Ok(Observation {
+            pair_exit: self.processes.pair_exit().await?,
+            supports_pairs: self.processes.supports_pairs(),
             set,
             pods,
             config_maps,
@@ -394,6 +396,15 @@ impl Reconciler {
         let accepted = set.status.as_ref().cloned().unwrap_or_default();
         let allocation = accepted.allocation.as_ref();
         match plan {
+            Plan::PairEvent(event) => {
+                let cohort = accepted.cohort().context("missing pair cohort")?;
+                self.fm.pair_event(&cohort, *event).await?;
+            }
+            Plan::BindPair(assignment) => {
+                let cohort = accepted.cohort().context("missing replacement binding")?;
+                self.fm.bind_pair(&cohort, &assignment).await?;
+                self.processes.bind_pair(&cohort, &assignment).await?;
+            }
             Plan::FenceProjection(target) => {
                 Box::pin(self.fence_projection(&current, target)).await?;
             }
@@ -575,6 +586,8 @@ impl Reconciler {
             }
             Plan::Status(status) => {
                 if status.allocation != accepted.allocation
+                    || status.pair_retirement != accepted.pair_retirement
+                    || status.bindings != accepted.bindings
                     || status.native_authority != accepted.native_authority
                     || status.primary_node_id != accepted.primary_node_id
                     || status.configuration_epoch != accepted.configuration_epoch
@@ -635,7 +648,8 @@ impl Reconciler {
                     .as_mut()
                     .context("missing retained teardown")?;
                 teardown.stage = stage;
-                if stage == TeardownStage::Pods {
+                if stage == TeardownStage::Pods && !teardown.cohort.allocation.spec.disposable_pairs
+                {
                     teardown.native_deleted = teardown
                         .cohort
                         .allocation

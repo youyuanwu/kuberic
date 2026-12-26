@@ -63,6 +63,20 @@ impl FmObservation {
 
 #[async_trait]
 pub trait FmApi: Send + Sync {
+    async fn pair_event(
+        &self,
+        _cohort: &FrozenCohort,
+        _event: kuberic_fm::PairEvent,
+    ) -> Result<()> {
+        bail!("FM does not support pair events")
+    }
+    async fn bind_pair(
+        &self,
+        _cohort: &FrozenCohort,
+        _assignment: &kuberic_fm::PairReplacement,
+    ) -> Result<()> {
+        bail!("FM does not support replacement bindings")
+    }
     fn holder_id(&self) -> String;
     /// Pin the first observed owner per UID; re-reading cannot adopt a newer term.
     async fn owner_scope(
@@ -90,6 +104,8 @@ pub trait FmApi: Send + Sync {
 }
 
 struct Session {
+    events: mpsc::Sender<Result<kuberic_fm::PairEvent>>,
+    queued: Option<kuberic_fm::PairEvent>,
     listener_address: SocketAddrV4,
     cohort: FrozenCohort,
     status: watch::Receiver<Status>,
@@ -237,6 +253,47 @@ impl ProcessFm {
 
 #[async_trait]
 impl FmApi for ProcessFm {
+    async fn pair_event(&self, cohort: &FrozenCohort, event: kuberic_fm::PairEvent) -> Result<()> {
+        let mut guard = self.session.lock().await;
+        let session = guard.as_mut().context("missing pair session")?;
+        ensure!(
+            cohort.allocation.spec.disposable_pairs
+                && &session.cohort == cohort
+                && session.failure.is_none(),
+            "foreign pair session"
+        );
+        if session.queued.as_ref() == Some(&event) {
+            return Ok(());
+        }
+        ensure!(
+            session.pending_native.is_none(),
+            crate::StaleObservation::Premise
+        );
+        session
+            .events
+            .try_send(Ok(event.clone()))
+            .map_err(|_| crate::StaleObservation::Premise)?;
+        session.queued = Some(event);
+        Ok(())
+    }
+
+    async fn bind_pair(
+        &self,
+        cohort: &FrozenCohort,
+        assignment: &kuberic_fm::PairReplacement,
+    ) -> Result<()> {
+        let mut guard = self.session.lock().await;
+        let session = guard.as_mut().context("missing pair session")?;
+        ensure!(
+            session.status.borrow().pair_replacement.as_ref() == Some(assignment)
+                && session.failure.is_none(),
+            "FM assignment is no longer current"
+        );
+        crate::pairs::validate_rebind(&session.cohort, cohort, assignment)?;
+        session.cohort = cohort.clone();
+        Ok(())
+    }
+
     async fn owner_scope(
         &self,
         uid: &str,
@@ -544,6 +601,7 @@ impl FmApi for ProcessFm {
         let (invalidation, invalidated) = oneshot::channel();
         let (switchover, requests) = mpsc::channel(1);
         let (work, native_work) = mpsc::channel(1);
+        let (events, pair_events) = mpsc::channel(1);
         let notify = self.notify.clone();
         let task = tokio::spawn(kuberic_fm::run_controlled(
             config,
@@ -560,6 +618,11 @@ impl FmApi for ProcessFm {
             },
             requests,
             kuberic_fm::NativeControl {
+                pair_events: cohort
+                    .allocation
+                    .spec
+                    .disposable_pairs
+                    .then_some(pair_events),
                 work,
                 notify: notify.clone(),
             },
@@ -569,6 +632,8 @@ impl FmApi for ProcessFm {
             },
         ));
         *session = Some(Session {
+            events,
+            queued: None,
             listener_address,
             cohort: cohort.clone(),
             status: observed,

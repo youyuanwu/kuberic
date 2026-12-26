@@ -8,13 +8,37 @@ their named parent and report observations over the control channel. They
 cannot patch status, issue a grant or elect an FM. A separate per-replica CRD
 would not make a lost RA's evidence more trustworthy.
 
+## Local version 2 records
+
+`spec.disposablePairs` selects `nativeAuthority.schemaVersion: 2` only for
+a new allocation. The version 1 path keeps its original immutable bindings.
+In version 2, `bindings[i].pair` carries the current Node instance and
+replica identity alongside the Pod UID, ConfigMap UID, IP and control port.
+`allocation.nodes[i]` remains the stable slot and initial seed.
+
+1. The process owner verifies physical exit for the bound UID. The loss
+   status CAS retains `pairRetirement.predecessor` and the Node ID alongside
+   the accepted transition. Raw PIDs stay with the local owner.
+2. Exact two-survivor completion commits `removalEpoch`. Only then can the
+   operator delete the old Pod, release its cleanup finalizer and remove
+   its immutable ConfigMap. `vacated` records observation of both names
+   absent. Neither normal receipt set credits the terminated pair.
+3. New resources carry the retired UID in the `operator.kuberic.io/replaces`
+   annotation. The operator commits the successor allocation and exact new
+   bindings before publishing a launch configuration. The local supervisor
+   relays the committed assignment to both survivors. The final three-member
+   completion clears the outstanding retirement.
+
+This is a local, live-owner protocol. The deployed backend must additionally
+identify the exact container incarnation and qualify its termination evidence.
+
 ## Proposed durable state
 
 Start with the [existing authority contract](../operator-restart-state.md).
 Its `nativeAuthority` version 1 assumes immutable original Node and Pod
 bindings. Replacing those bindings requires a new version, not a different
-interpretation of an existing object. The following is a logical layout,
-not a schema accepted by today's operator.
+interpretation of an existing object. The following is the target logical
+layout, including the remaining deployment requirements.
 
 | Record | Minimum meaning |
 |---|---|

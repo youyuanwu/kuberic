@@ -229,6 +229,28 @@ async fn missing_cleanup_retention_after_publication_blocks_without_reinstalling
 }
 
 #[tokio::test]
+async fn deployed_process_backend_cannot_enable_local_pair_recovery() {
+    let fixture = Fixture::new().await;
+    let mut set = fixture.set().await;
+    set.spec.disposable_pairs = true;
+    Api::<KubericSet>::namespaced(fixture.client.clone(), NAMESPACE)
+        .replace(NAME, &PostParams::default(), &set)
+        .await
+        .unwrap();
+    let controller = Reconciler::new(
+        fixture.client.clone(),
+        support::settings(),
+        fixture.fm.clone(),
+        Arc::new(PodProcesses::new(fixture.client.clone(), NAMESPACE)),
+    )
+    .unwrap();
+    let outcome = controller.reconcile(NAME).await.unwrap();
+    assert!(outcome.blocked.unwrap().contains("qualified process owner"));
+    assert!(fixture.fm.allocation().await.unwrap().is_none());
+    assert!(fixture.pods().await.is_empty());
+}
+
+#[tokio::test]
 async fn deployed_receipts_are_original_cached_evidence_and_failures_withdraw_routing() {
     let fixture = Fixture::new().await;
     fixture.serving().await;

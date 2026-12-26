@@ -19,8 +19,8 @@ Do not revive the archived runtime or introduce a second FM.
 
 For a **fresh local deployment only**, set `schema_version: 2` on the FM
 and all three Node configurations. A distinct `NodeUp` type prevents mixed
-lifetimes. Version 1 keeps the fixed-Node behavior; the operator still uses
-version 1. No CRD schema or Pod binding changes are required.
+lifetimes. Version 1 keeps the fixed-Node behavior. Standalone runs do not
+require a CRD or Pod binding.
 
 The FM checks the source Node incarnation when accepting a queued report.
 The Node stops admission on observed child exit, drains the owned process
@@ -63,6 +63,27 @@ containment.
 
 ```sh
 cargo test --locked -p kuberic-tests --test reconciliation --test wire --test processes disposable_pair
+```
+
+## Local controller prototype
+
+The [Phase 4a journeys](../../kuberic-tests/tests/processes/controller.rs)
+opt fresh sets into `spec.disposablePairs: true`. The production reconciler
+requires a process backend capable of verifying pair exit and delivering
+replacement assignments. Only the [local supervisor](../../kuberic-tests/src/process/controller.rs)
+provides this today. `PodProcesses` refuses the profile before allocation;
+the flag alone cannot authorize replacement on a cluster.
+
+The FM submits loss and allocation decisions through the same retained
+native-work channel as configuration completions. The reconciler commits
+the [version 2 bindings and retirement](authority.md#local-version-2-records)
+before dependent effects. The replacement gets a fresh Pod UID, ConfigMap UID
+and runtime directory at the **same name and loopback IP**. Changing the
+address, proving container termination and using Node-side API observation
+for live peer updates remain deployment work. No restart adoption is implied.
+
+```sh
+cargo test --locked -p kuberic-tests --test processes controller::disposable_pair
 ```
 
 ## Initial scope and constraints
