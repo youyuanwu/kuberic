@@ -359,7 +359,9 @@ impl Cluster {
 
     fn hold_repair_commit(&self, namespace: &str, scenario: Scenario) -> Result<()> {
         // Reject only the first owner's selected intent or membership CAS.
-        let cut = if scenario == Scenario::PendingRemovalFmRestart {
+        let cut = if scenario == Scenario::PendingPromotionFmRestart {
+            "object.status.configurationEpoch == 8589934595 && size(object.status.nativeAuthority.members) == 2"
+        } else if scenario == Scenario::PendingRemovalFmRestart {
             "object.status.configurationEpoch == 4294967299 && size(object.status.nativeAuthority.members) == 2"
         } else if scenario == Scenario::BuildFmRestart {
             "has(object.status.nativeAuthority.accepted) && object.status.nativeAuthority.accepted != null && object.status.nativeAuthority.accepted.kind == 'admitRepair'"
@@ -615,7 +617,7 @@ impl Cluster {
                                 "not the owned operator"
                             );
                             self.kubectl(&[&cmd[..], &["/bin/kill", "-KILL", &pid]].concat())?;
-                            if missing.is_some() && scenario != Scenario::PendingRemovalFmRestart {
+                            if missing.is_some() && !scenario.pending_removal() {
                                 self.apply(&json!({
                                     "apiVersion":"rbac.authorization.k8s.io/v1", "kind":"Role",
                                     "metadata":{"namespace":namespace,"name":"kuberic-operator"},
@@ -963,6 +965,39 @@ impl Cluster {
                 );
                 processes.push(status["add_replica_submissions"].clone());
             }
+            if matches!(
+                scenario,
+                Scenario::PendingPromotionFmRestart | Scenario::PromotedActivationFmRestart
+            ) {
+                if index == 0 {
+                    ensure!(
+                        status["primary_swap_stage"] == "Complete"
+                            && status["replica_role"] == 4
+                            && status["failover_progress"]["local"]
+                                .as_i64()
+                                .is_some_and(|lsn| lsn >= 0)
+                            && status["failover_progress"]["remote"]
+                                .as_array()
+                                .is_some_and(|lsns| lsns.len() == 1
+                                    && lsns[0].as_i64().is_some_and(|lsn| lsn >= 0))
+                            && status["service_endpoint"]
+                                == format!(
+                                    "{}:{}",
+                                    cohort.bindings[index].ip, cohort.allocation.spec.client_port
+                                ),
+                        "missing completed promotion: {status}"
+                    );
+                    processes.push(status["failover_progress"].clone());
+                } else if index == 2 {
+                    ensure!(
+                        status["replica_role"] == 3
+                            && status["get_lsn_submissions"]
+                                .as_u64()
+                                .is_some_and(|n| n > 0),
+                        "surviving Secondary never received the original election query"
+                    );
+                }
+            }
             if let Some((fresh, primary)) = scenario.activation_slots() {
                 let promoted = scenario == Scenario::PromotedActivationFmRestart;
                 let epoch = if promoted {
@@ -985,33 +1020,6 @@ impl Cluster {
                         && status["add_replica_submissions"].is_u64(),
                     "unexpected native activation: {status}"
                 );
-                if promoted && index == primary {
-                    ensure!(
-                        status["primary_swap_stage"] == "Complete"
-                            && status["failover_progress"]["local"]
-                                .as_i64()
-                                .is_some_and(|lsn| lsn >= 0)
-                            && status["failover_progress"]["remote"]
-                                .as_array()
-                                .is_some_and(|lsns| lsns.len() == 1
-                                    && lsns[0].as_i64().is_some_and(|lsn| lsn >= 0))
-                            && status["service_endpoint"]
-                                == format!(
-                                    "{}:{}",
-                                    cohort.bindings[primary].ip, cohort.allocation.spec.client_port
-                                ),
-                        "missing committed promotion: {status}"
-                    );
-                    processes.push(status["failover_progress"].clone());
-                }
-                if promoted && index != primary && index != fresh {
-                    ensure!(
-                        status["get_lsn_submissions"]
-                            .as_u64()
-                            .is_some_and(|n| n > 0),
-                        "survivor never received the original election query"
-                    );
-                }
                 processes.push(status["get_lsn_submissions"].clone());
                 processes.push(status["add_replica_submissions"].clone());
                 // The Node's native retry timer may resend Activate. Count
@@ -1061,6 +1069,13 @@ impl Cluster {
                     "unexpected build or admission state: {status}"
                 );
             } else if let Some(slot) = missing {
+                if scenario == Scenario::PendingPromotionFmRestart {
+                    ensure!(
+                        status["get_lsn_submissions"].is_u64(),
+                        "missing election count"
+                    );
+                    processes.push(status["get_lsn_submissions"].clone());
+                }
                 if scenario == Scenario::PendingRemovalFmRestart {
                     ensure!(
                         status["local_configuration_complete"] == true
@@ -1602,6 +1617,12 @@ fn scenario_resources(
             "--after-secondary-removal",
             "--pending-removal",
         ],
+        Scenario::PendingPromotionFmRestart => vec![
+            "run",
+            "--disposable-pairs",
+            "--after-primary-removal",
+            "--pending-promotion",
+        ],
         Scenario::RemovedPrimaryFmRestart => {
             vec!["run", "--disposable-pairs", "--after-primary-removal"]
         }
@@ -1698,7 +1719,7 @@ fn scenario_resources(
     if !scripted {
         let mut installation = kuberic_operator::deploy::installation(namespace, image)?;
         if scenario.disposable_pairs() {
-            if scenario.removed_slot().is_some() && scenario != Scenario::PendingRemovalFmRestart {
+            if scenario.removed_slot().is_some() && !scenario.pending_removal() {
                 // Keep the failed Pod and its crash evidence until the original
                 // operator is gone. No fault-injection hook in the operator.
                 let role = installation["items"]
@@ -1747,6 +1768,8 @@ fn scenario_resources(
                         match scenario {
                             Scenario::PendingRemovalFmRestart =>
                                 "--experimental-pending-removal-restart",
+                            Scenario::PendingPromotionFmRestart =>
+                                "--experimental-pending-promotion-restart",
                             Scenario::AdmissionFmRestart => "--experimental-admission-restart",
                             _ => "--experimental-build-restart",
                         }

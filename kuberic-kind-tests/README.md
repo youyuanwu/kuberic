@@ -113,6 +113,17 @@ the same retained predecessor and no replacement. Normal repair must then
 preserve the Primary endpoint and writes, and the rebuilt member must
 take over after a subsequent Primary crash.
 
+## Restart during the promotion status commit
+
+`pending_promotion_fm_restart` rejects the original operator's first
+two-voter status write after Primary loss. Both survivors must have
+completed the native swap while the parent still names the failed Primary.
+The driver checks the original loss, old endpoint and disabled Service,
+then requires the successor to commit the nominated Primary and removal
+epoch before replacement. The host compares the promoted endpoint, both
+progress samples and `GetLSN` counts across restart and repair. A second
+Primary crash must promote the rebuilt member and preserve writes.
+
 ## Restart during active copy
 
 `active_copy_fm_restart` uses the build-restart flag but expects a safe

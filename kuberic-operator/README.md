@@ -85,6 +85,20 @@ both survivors agree and the Primary replays the exact completed request.
 Only the [two-voter status commit](../docs/replica-manager/reconfiguration.md#pending-secondary-removal)
 permits retirement. This flag does not resume an in-progress removal or election.
 
+## Restart before the promotion status commit
+
+`--experimental-pending-promotion-restart` requires healthy FM restart and
+disposable pairs. It is independent of the Secondary and committed-removal
+flags. The parent must still name the failed Primary, all three original
+voters and the first nominated candidate in the accepted loss. The retained
+loss must include both old Primary endpoints and the original crash evidence.
+
+The successor requires a [completed native promotion](../docs/replica-manager/reconfiguration.md#pending-primary-promotion)
+with matching inventories, election progress and an exact replay from that
+candidate. It does not rerun the election or accept a redirected winner.
+The failed Pod stays retained and routing stays disabled until the two-voter
+configuration and new Primary commit together.
+
 ## Restart after copy, before admission
 
 `--experimental-build-restart` requires `--experimental-healthy-fm-restart`,

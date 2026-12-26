@@ -26,6 +26,8 @@ enum Operation {
         #[arg(long, requires = "experimental_healthy_fm_restart")]
         experimental_pending_removal_restart: bool,
         #[arg(long, requires = "experimental_healthy_fm_restart")]
+        experimental_pending_promotion_restart: bool,
+        #[arg(long, requires = "experimental_healthy_fm_restart")]
         experimental_admission_restart: bool,
         #[arg(long, requires = "experimental_admission_restart")]
         experimental_activation_restart: bool,
@@ -72,6 +74,7 @@ async fn main() -> Result<()> {
             experimental_removed_secondary_restart,
             experimental_removed_primary_restart,
             experimental_pending_removal_restart,
+            experimental_pending_promotion_restart,
             experimental_admission_restart,
             experimental_activation_restart,
             experimental_promoted_activation_restart,
@@ -121,6 +124,11 @@ async fn main() -> Result<()> {
             };
             let operator = if experimental_pending_removal_restart {
                 operator.with_pending_removal_restart()
+            } else {
+                operator
+            };
+            let operator = if experimental_pending_promotion_restart {
+                operator.with_pending_promotion_restart()
             } else {
                 operator
             };

@@ -203,6 +203,25 @@ then commits the two voters, clears the loss and sets `removalEpoch`
 together. A retry can accept the identical committed result. Only after
 acceptance does the FM publish `Degraded` and allow predecessor deletion.
 
+### Pending Primary promotion
+
+The [promotion opt-in](../../kuberic-operator/README.md#restart-before-the-promotion-status-commit)
+uses the same commit barrier for the first failed Primary. C still names
+the original Primary at `0x1_0000_0002`. T nominates the first surviving
+slot at `0x2_0000_0003`. A different candidate or another epoch, even one
+that redirects back to that slot, cannot use this path.
+
+The candidate is a constraint on the result, not proof of election. Both
+survivors must retain a completed native failover and deactivation at T.
+The candidate must also retain successful local and remote progress for
+those exact voter incarnations. The FM does not compare LSNs to select a
+winner or send `GetLSN`. Both inventories must agree on the promoted
+endpoint. Reconstruct the request with the **failed** Primary's endpoints
+and no service endpoint on the candidate. Only an exact replay of that
+swap returning the two voters, new endpoint and initialized native progress
+allows the successor to commit T. The old Primary, three voters and pending
+intent remain unchanged until that single status write.
+
 ### Completed build before admission
 
 The [build opt-in](../../kuberic-operator/README.md#restart-after-copy-before-admission)

@@ -225,8 +225,10 @@ The replay uses the current bindings, completed epoch and Primary without
 persisting RA state. The [two-survivor cut](reconfiguration.md#completed-pair-removal)
 supports the first completed Secondary removal or Primary failover before
 Pod deletion, with separate opt-ins. [Pending Secondary removal](reconfiguration.md#pending-secondary-removal)
-also covers a lost two-voter status write when the accepted loss retains
-the dropped endpoint and supervisor evidence.
+and [pending Primary promotion](reconfiguration.md#pending-primary-promotion)
+cover a lost two-voter status write when the accepted loss retains the
+dropped endpoints and supervisor evidence. Promotion requires the first
+nominated candidate's completed swap and original progress exchange.
 [Completed build before admission](reconfiguration.md#completed-build-before-admission)
 replays the exact successful `AddReplica` after the old FM lost its result
 and before `admitRepair` was committed. [Completed admission with pending
@@ -243,18 +245,17 @@ disconnect but its unsent reply prevents Primary handover. Review the
 [narrow adapter proposal](validation.md#unsent-build-reply-at-handover)
 before changing fube. Do not relax quiescence in Kuberic.
 
-**Next: completed promotion before the two-voter status commit.** Hold the
-first two-voter write after native Primary failover. Determine whether the
-original candidate and surviving Secondary can prove the exact completed
-swap, including the new endpoint and native progress, while the parent
-still records the original Primary. Do not infer a winner from a role or
-repeat the election. Keep redirected or unfinished swaps blocked.
+**Next: interrupted promotion before native completion.** Hold the first
+candidate's role change across operator restart. Verify that an unfinished
+swap cannot satisfy the completed-promotion path, even if the candidate
+already reports the Primary role. Require disabled routing, retained loss
+and predecessor, and no new election or replacement without exact proof.
 
 ## Later phases
 
 | Phase | Start only after | Required result |
 |---|---|---|
-| 5 (remaining). FM restart | Verified observation/replay for each additional cut | Recover interrupted promotion commits or active copy without duplicating work or reallocating the successor. |
+| 5 (remaining). FM restart | Verified observation/replay for each additional cut | Qualify interrupted promotions and active copy without duplicating work or reallocating the successor. |
 | 6. Advanced failures | Phase 5 and explicit fencing and supersession rules | Qualify partitions, stale reads, coordinator loss during swap and combined failures against the [interruption matrix](validation.md#interruption-matrix). |
 | 7. Persistent applications | Phase 5 and a provider-specific [recovery evidence contract](reconstruction.md#persistent-applications-are-a-separate-contract) | Validate exclusive storage ownership, history and copy state before rejoin. Do not infer RA authority from a checkpoint. |
 

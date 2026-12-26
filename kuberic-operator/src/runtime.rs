@@ -63,6 +63,7 @@ pub(crate) struct RepairRecoveryPolicy {
     primary: bool,
     secondary: bool,
     pending_removal: bool,
+    pending_promotion: bool,
     build: bool,
     admission: bool,
     activation: kuberic_fm::ActivationRecovery,
@@ -70,7 +71,9 @@ pub(crate) struct RepairRecoveryPolicy {
 
 impl RepairRecoveryPolicy {
     pub(crate) fn allows(self, recovery: &kuberic_fm::Recovery) -> bool {
-        if recovery.pending_removal.is_some() {
+        if recovery.pending_removal.is_some() && recovery.primary_removed() {
+            self.pending_promotion
+        } else if recovery.pending_removal.is_some() {
             self.pending_removal
         } else if recovery.pending_build.is_some() {
             self.build
@@ -141,6 +144,11 @@ impl Operator {
 
     pub fn with_pending_removal_restart(mut self) -> Self {
         self.repair_restart.pending_removal = true;
+        self
+    }
+
+    pub fn with_pending_promotion_restart(mut self) -> Self {
+        self.repair_restart.pending_promotion = true;
         self
     }
 

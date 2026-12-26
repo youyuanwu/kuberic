@@ -348,7 +348,7 @@ pub async fn run(scenario: Scenario) -> Result<()> {
             {
                 let secondary = fixed_secondary || (scenario.secondary_first() && cycle == 0);
                 let missing = scenario.removed_slot() == Some(victim) && cycle == 0;
-                let pending_removal = missing && scenario == Scenario::PendingRemovalFmRestart;
+                let pending_removal = missing && scenario.pending_removal();
                 let activation =
                     scenario.activation_slots() == Some((victim, primary)) && cycle == 0;
                 let interrupt_admission =
@@ -579,6 +579,8 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                         && status.pair_retirement == before.pair_retirement
                                         && status.cohort().as_ref() == Some(&cohort)
                                         && status.primary_node_id == before.primary_node_id
+                                        && status.target_primary_node_id
+                                            == before.target_primary_node_id
                                         && status.service_endpoint.is_none()
                                         && !removal_committed,
                                     "uncommitted removal changed the retained loss or bindings"
@@ -596,6 +598,9 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                         native.owner != *owner
                                             && native.accepted.is_none()
                                             && status.phase == ControllerPhase::Restoring
+                                            && status.target_primary_node_id
+                                                == status.primary_node_id
+                                            && status.service_endpoint.is_none()
                                             && status.pair_retirement.as_ref() == Some(&expected)
                                             && status.cohort().as_ref() == Some(&cohort)
                                             && native.repair
@@ -665,6 +670,12 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                         && survivors.remove(&retired.node_id).is_some()
                                         && retired.removal_epoch.is_none()
                                         && status.configuration_epoch == Some(0x1_0000_0002)
+                                        && status.primary_node_id.as_ref()
+                                            == Some(&cohort.allocation.nodes[1].node_id)
+                                        && (secondary
+                                            || retired.removal_replay.as_ref().is_some_and(|r| r
+                                                .service_endpoint
+                                                == previous_endpoint))
                                         && services
                                             .get(&resources::write_service_name(&name))
                                             .await?

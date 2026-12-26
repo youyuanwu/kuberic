@@ -122,15 +122,7 @@ pub fn restart_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
             }
             None
         }
-        (
-            intent @ (None
-            | Some(AcceptedIntent::Loss {
-                candidate_node_id: None,
-                ..
-            })),
-            Some(repair),
-            Some(retired),
-        ) => {
+        (intent @ (None | Some(AcceptedIntent::Loss { .. })), Some(repair), Some(retired)) => {
             let replay = retired
                 .removal_replay
                 .as_ref()
@@ -149,14 +141,17 @@ pub fn restart_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
             );
             if let Some(AcceptedIntent::Loss {
                 configuration_epoch,
-                ..
+                candidate_node_id,
             }) = intent
             {
                 expected.configuration_epoch = *configuration_epoch;
+                if let Some(candidate) = candidate_node_id {
+                    expected.primary_node_id.clone_from(candidate);
+                }
                 expected
                     .members
                     .remove(&repair.node_id)
-                    .context("missing lost Secondary")?;
+                    .context("missing lost pair")?;
             }
             let placement = config
                 .nodes
@@ -623,17 +618,16 @@ fn validate_pairs(
             && if loss {
                 retired.removal_epoch.is_none()
                     && retired.removal_replay.as_ref().is_none_or(|evidence| {
-                        matches!(
-                            authority.accepted,
-                            Some(AcceptedNativeIntent::Loss {
-                                candidate_node_id: None,
-                                ..
-                            })
-                        ) && retired
+                        retired
                             .container_id
                             .as_ref()
                             .is_some_and(|id| !id.is_empty())
-                            && evidence.service_endpoint.is_none()
+                            && evidence.service_endpoint.is_some()
+                                == (status.primary_node_id.as_ref() == Some(&repair.node_id))
+                            && evidence
+                                .service_endpoint
+                                .as_ref()
+                                .is_none_or(|e| !e.is_empty())
                             && !evidence.replication_endpoint.is_empty()
                             && evidence.host_pid > 1
                             && evidence.application_pid > 1

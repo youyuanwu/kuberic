@@ -705,6 +705,67 @@ mod tests {
     }
 
     #[test]
+    fn pending_promotion_requires_the_initial_candidate_and_retained_primary() {
+        let mut set = removed_set(1);
+        let status = set.status.as_mut().unwrap();
+        status.phase = crate::ControllerPhase::Reconfiguring;
+        status.configuration_epoch = Some(0x1_0000_0002);
+        let native = status.native_authority.as_mut().unwrap();
+        let retired = status.pair_retirement.as_mut().unwrap();
+        let candidate = status
+            .primary_node_id
+            .replace(retired.node_id.clone())
+            .unwrap();
+        status
+            .target_primary_node_id
+            .clone_from(&status.primary_node_id);
+        native.accepted = Some(crate::AcceptedNativeIntent::Loss {
+            configuration_epoch: retired.removal_epoch.take().unwrap(),
+            candidate_node_id: Some(candidate.clone()),
+        });
+        native.members.insert(
+            retired.node_id.clone(),
+            retired.predecessor.pair.as_ref().unwrap().replica.clone(),
+        );
+        let recovery = kuberic_api::restart_recovery(&set).unwrap();
+        assert!(recovery.primary_removed());
+        assert!(!crate::runtime::RepairRecoveryPolicy::default().allows(&recovery));
+        assert_eq!(recovery.expected.primary_node_id, candidate);
+        assert_eq!(recovery.expected.configuration_epoch, 0x2_0000_0003);
+        assert_eq!(
+            *recovery.pending_removal.unwrap(),
+            kuberic_api::validate_authority(&set).unwrap()
+        );
+        for fault in 0..6 {
+            let mut changed = set.clone();
+            let status = changed.status.as_mut().unwrap();
+            let retired = status.pair_retirement.as_mut().unwrap();
+            let Some(crate::AcceptedNativeIntent::Loss {
+                configuration_epoch,
+                candidate_node_id,
+            }) = &mut status.native_authority.as_mut().unwrap().accepted
+            else {
+                unreachable!()
+            };
+            match fault {
+                0 => retired.removal_replay.as_mut().unwrap().service_endpoint = None,
+                1 => retired.removal_replay = None,
+                2 => *candidate_node_id = None,
+                3 => {
+                    *candidate_node_id =
+                        Some(status.allocation.as_ref().unwrap().nodes[2].node_id.clone())
+                }
+                4 => *configuration_epoch += 0x1_0000_0001,
+                _ => status.target_primary_node_id = Some(candidate.clone()),
+            }
+            assert!(
+                kuberic_api::restart_recovery(&changed).is_err(),
+                "fault {fault}"
+            );
+        }
+    }
+
+    #[test]
     fn pending_removal_preserves_three_voters_and_requires_the_original_secondary_loss() {
         let mut set = removed_set(0);
         let status = set.status.as_mut().unwrap();

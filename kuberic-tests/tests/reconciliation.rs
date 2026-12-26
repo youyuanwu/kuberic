@@ -355,42 +355,37 @@ fn removed_pair_replay_requires_the_committed_exit_and_both_survivors() {
         assert_eq!(recovery.replay(&config, &members).unwrap(), original);
         let mut pending = recovery.clone();
         pending.pending_removal = Some(Box::new(loss.after().clone()));
-        if recovery.primary_removed() {
-            assert!(loss.lost_secondary_endpoint().is_none());
-            assert!(pending.replay(&config, &members).is_err());
-        } else {
-            assert_eq!(
-                loss.lost_secondary_endpoint(),
-                Some(
-                    recovery
-                        .removed
-                        .as_ref()
+        assert_eq!(loss.loss_replay(), recovery.removed.as_ref());
+        assert_eq!(pending.replay(&config, &members).unwrap(), original);
+        for fault in 0..7 {
+            let mut changed = pending.clone();
+            let before = changed.pending_removal.as_mut().unwrap();
+            match fault {
+                0 => before.accepted = None,
+                1 => before.completed.as_mut().unwrap().configuration_epoch += 1,
+                2 => {
+                    before
+                        .repair
+                        .as_mut()
                         .unwrap()
-                        .replication_endpoint
-                        .as_str()
-                )
-            );
-            assert_eq!(pending.replay(&config, &members).unwrap(), original);
-            for fault in 0..5 {
-                let mut changed = pending.clone();
-                let before = changed.pending_removal.as_mut().unwrap();
-                match fault {
-                    0 => before.accepted = None,
-                    1 => before.completed.as_mut().unwrap().configuration_epoch += 1,
-                    2 => {
-                        before
-                            .repair
-                            .as_mut()
-                            .unwrap()
-                            .predecessor
-                            .identity
-                            .replica_instance += 1
-                    }
-                    3 => before.repair.as_mut().unwrap().predecessor_deleted = true,
-                    _ => before.completed.as_mut().unwrap().members.clear(),
+                        .predecessor
+                        .identity
+                        .replica_instance += 1
                 }
-                assert!(changed.replay(&config, &members).is_err());
+                3 => before.repair.as_mut().unwrap().predecessor_deleted = true,
+                4 => before.completed.as_mut().unwrap().members.clear(),
+                5 => {
+                    before.completed.as_mut().unwrap().primary_node_id =
+                        config.nodes[2].identity.id.clone()
+                }
+                _ => {
+                    before.accepted = Some(kuberic_fm::AcceptedIntent::Loss {
+                        configuration_epoch: recovery.expected.configuration_epoch,
+                        candidate_node_id: Some(config.nodes[2].identity.id.clone()),
+                    })
+                }
             }
+            assert!(changed.replay(&config, &members).is_err());
         }
         assert!(recovery.replay(&config, &members[..1]).is_err());
         assert!(recovery.replay(&config, &baseline.replicas.0).is_err());

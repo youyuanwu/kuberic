@@ -137,6 +137,10 @@ in the current fixed-Node profile or evidence that an RA store is required.
   and accepted three-voter loss until both survivors prove removal. Require
   the successor's exact two-voter commit before replacement, unchanged
   Primary routing after repair and later promotion of the rebuilt member.
+- [x] **Primary promotion before status commit:** [KinD](../../kuberic-kind-tests/README.md#restart-during-the-promotion-status-commit)
+  rejects the original owner's two-voter write after a completed swap.
+  Require the same winner, progress, endpoint and `GetLSN` counts across
+  takeover, followed by cold replacement, a second failover and writes.
 - [x] **FM exit during active copy (refusal only):** [KinD](../../kuberic-kind-tests/README.md#restart-during-active-copy)
   holds the Primary's copy-state enumeration across restart. Completion
   leaves an unsent reply on the fenced session. No additional `AddReplica`

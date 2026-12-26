@@ -9,7 +9,7 @@ use crate::{
 pub(crate) enum NativeDecision {
     ReplayedAdmission,
     ReplayedRemoval(Box<crate::RemovedPair>),
-    Pair(crate::PairEvent, Option<String>),
+    Pair(crate::PairEvent, Option<Box<crate::RemovedPair>>),
     Operation(Box<OperationProposal>),
     Observation(ObservationProposal),
     Retry(Outbound),
@@ -53,9 +53,9 @@ impl NativeProposal {
         }
     }
 
-    pub fn lost_secondary_endpoint(&self) -> Option<&str> {
+    pub fn loss_replay(&self) -> Option<&crate::RemovedPair> {
         match &self.decision {
-            NativeDecision::Pair(_, endpoint) => endpoint.as_deref(),
+            NativeDecision::Pair(_, removed) => removed.as_deref(),
             _ => None,
         }
     }

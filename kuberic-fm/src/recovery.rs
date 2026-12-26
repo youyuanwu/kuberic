@@ -77,10 +77,9 @@ impl Recovery {
         ensure!(
             self.pending_removal.is_none()
                 || (self.removed.is_some()
-                    && !self.primary_removed()
                     && self.pending_build.is_none()
                     && self.pending_admission.is_none()),
-            "only an interrupted Secondary removal can replay a pending loss"
+            "a pending loss requires a retained predecessor and no replacement"
         );
         ensure!(
             config.schema_version == Lifetime::DisposablePair as u32
@@ -134,14 +133,18 @@ impl Recovery {
                 let mut baseline = self.expected.clone();
                 baseline.configuration_epoch = initial_epoch;
                 baseline
+                    .primary_node_id
+                    .clone_from(&config.nodes[original].identity.id);
+                baseline
                     .members
                     .insert(repair.node_id.clone(), repair.predecessor.identity.clone());
                 ensure!(
                     before.completed.as_ref() == Some(&baseline)
                         && before.accepted
                             == Some(AcceptedIntent::Loss {
-                                configuration_epoch: initial_epoch + 1,
-                                candidate_node_id: None,
+                                configuration_epoch: self.expected.configuration_epoch,
+                                candidate_node_id: failover
+                                    .then(|| self.expected.primary_node_id.clone()),
                             })
                         && repair.node_id == receipt.placement.identity.id
                         && repair.predecessor.configuration_epoch == initial_epoch
@@ -150,7 +153,7 @@ impl Recovery {
                             == receipt.placement.replica_instance
                         && !repair.predecessor_deleted
                         && repair.successor.is_none(),
-                    "replay changed the original membership or Secondary loss intent"
+                    "replay changed the original membership, candidate or loss intent"
                 );
             }
         }

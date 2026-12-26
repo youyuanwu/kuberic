@@ -265,18 +265,22 @@ impl NativeProposal {
         let LossCompletion::Pair(termination) = &completion.loss else {
             return None;
         };
-        let replica = completion
-            .configuration
-            .configuration
-            .replicas
-            .0
-            .iter()
-            .find(|r| {
-                r.previous_role.is_active()
-                    && r.current_role == NativeReplicaRole::None
-                    && r.id == termination.placement.replica_id
-            })?;
-        Some(crate::RemovedPair {
+        crate::RemovedPair::from_request(termination, &completion.configuration)
+    }
+}
+
+impl crate::RemovedPair {
+    fn from_request(termination: &PairTermination, request: &DoReconfiguration) -> Option<Self> {
+        let placement = &termination.placement;
+        let node = placement.identity.native().ok()?;
+        let replica = request.configuration.replicas.0.iter().find(|r| {
+            r.previous_role.is_active()
+                && r.current_role == NativeReplicaRole::None
+                && r.node == node
+                && r.id == placement.replica_id
+                && r.instance == placement.replica_instance
+        })?;
+        Some(Self {
             termination: termination.clone(),
             replication_endpoint: replica.replication_endpoint.clone(),
             service_endpoint: (replica.previous_role == NativeReplicaRole::Primary)
@@ -820,12 +824,24 @@ impl State {
     fn native_proposal(
         &self,
         serial: u64,
-        decision: NativeDecision,
+        mut decision: NativeDecision,
         now: Duration,
     ) -> Result<NativeProposal> {
         let mut prospective = self.clone();
         let outcome = prospective.accept_native_decision(decision.clone(), now)?;
         drop(outcome);
+        // Stable survivor inventories omit the dropped replica. Freeze its
+        // original endpoints from the validated request, never from the winner.
+        if let NativeDecision::Pair(crate::PairEvent::Terminated(receipt), replay) = &mut decision {
+            let request = prospective
+                .configuration
+                .as_ref()
+                .context("missing loss request")?;
+            *replay = Some(Box::new(
+                crate::RemovedPair::from_request(receipt, request)
+                    .context("loss request omitted the predecessor")?,
+            ));
+        }
         let deletion_receipt = self
             .deleted
             .iter()
@@ -861,28 +877,7 @@ impl State {
         event: crate::PairEvent,
         now: Duration,
     ) -> Result<NativeProposal> {
-        // The dropped Secondary is absent from both survivors' stable LFUM.
-        // Freeze its endpoint with the loss intent, before sending the request.
-        let endpoint = match &event {
-            crate::PairEvent::Terminated(receipt) => self.configured.as_ref().and_then(|c| {
-                c.replicas
-                    .0
-                    .iter()
-                    .find(|r| {
-                        r.current_role == NativeReplicaRole::Secondary
-                            && receipt
-                                .placement
-                                .identity
-                                .native()
-                                .is_ok_and(|n| n == r.node)
-                            && r.id == receipt.placement.replica_id
-                            && r.instance == receipt.placement.replica_instance
-                    })
-                    .map(|r| r.replication_endpoint.clone())
-            }),
-            _ => None,
-        };
-        self.native_proposal(serial, NativeDecision::Pair(event, endpoint), now)
+        self.native_proposal(serial, NativeDecision::Pair(event, None), now)
     }
 
     pub fn propose_native_observation(

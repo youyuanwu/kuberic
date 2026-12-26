@@ -44,6 +44,29 @@ fn retained_request(state: &ra::EntityState) -> Result<&Configuration> {
     Ok(&completed.request)
 }
 
+// The new owner has no committed winner yet. Require the original candidate's
+// successful progress exchange, not a new GetLSN round or a role alone.
+fn promotion_progress(result: &Configuration, local: &Replica, remote: &Replica) -> bool {
+    result.replicas.0.len() == 2
+        && [
+            (NativeReplicaRole::Primary, local),
+            (NativeReplicaRole::Secondary, remote),
+        ]
+        .into_iter()
+        .all(|(role, sample)| {
+            sample.first_lsn >= 0
+                && sample.last_lsn >= 0
+                && result.replicas.0.iter().any(|voter| {
+                    voter.current_role == role
+                        && voter.node == sample.node
+                        && voter.id == sample.id
+                        && voter.instance == sample.instance
+                        && voter.first_lsn >= 0
+                        && voter.last_lsn >= 0
+                })
+        })
+}
+
 // The completed swap retains election progress. The subsequent admission
 // deliberately omits those samples, but must preserve both voters and endpoints.
 fn promotion_matches(
@@ -181,6 +204,16 @@ fn promotion_history_binds_both_voters_and_the_retired_primary() {
         r.last_lsn = 7;
     }
     let mut request = result.clone();
+    let local = &result.replicas.0[0];
+    let remote = &result.replicas.0[1];
+    assert!(promotion_progress(&result, local, remote));
+    assert!(!promotion_progress(&result, remote, local));
+    let mut stale = remote.clone();
+    stale.instance += 1;
+    assert!(!promotion_progress(&result, local, &stale));
+    let mut missing = local.clone();
+    missing.last_lsn = -1;
+    assert!(!promotion_progress(&result, &missing, remote));
     request.unit.previous = result.unit.current;
     request.unit.current.configuration += 1;
     for r in &mut request.replicas.0 {
@@ -592,6 +625,26 @@ impl Host {
             }
         } else {
             let request = retained_request(&state)?;
+            if recovery.pending_removal.is_some() && recovery.primary_removed() {
+                let swap = state
+                    .swap
+                    .as_ref()
+                    .filter(|_| failover)
+                    .ok_or("missing completed promotion")?;
+                if self.config.node.identity.id == recovery.expected.primary_node_id {
+                    let (Some(local), [remote]) =
+                        (&swap.local_progress, swap.remote_progress.as_slice())
+                    else {
+                        return Err("missing original promotion progress".into());
+                    };
+                    if !state.fm_primary
+                        || remote.replica.error != 0
+                        || !promotion_progress(&swap.body, local, &remote.replica.replica)
+                    {
+                        return Err("promotion progress contradicts the two survivors".into());
+                    }
+                }
+            }
             let lost = recovery
                 .removed
                 .as_ref()
