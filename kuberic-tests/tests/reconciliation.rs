@@ -130,7 +130,7 @@ fn healthy_replay_reproduces_first_pair_readmission_after_either_role_is_lost() 
 }
 
 #[test]
-fn removed_secondary_replay_requires_the_committed_exit_and_both_survivors() {
+fn removed_pair_replay_requires_the_committed_exit_and_both_survivors() {
     let mut config = config();
     config.schema_version = kuberic_fm::Lifetime::DisposablePair as u32;
     let mut initial = State::new(config.clone()).unwrap();
@@ -147,17 +147,17 @@ fn removed_secondary_replay_requires_the_committed_exit_and_both_survivors() {
         let proposal = state
             .propose_native_observation(1, removal.node, &reply, Duration::ZERO)
             .unwrap();
-        let removed = proposal.removed_secondary();
-        if victim == config.primary_index().unwrap() {
-            assert!(removed.is_none());
-            continue;
-        }
+        let removed = proposal.removed_pair();
         let recovery = kuberic_fm::Recovery {
             completed: proposal.after().completed.clone().unwrap(),
             names: (1..=3).map(|i| format!("node{i}")).collect(),
             removed,
         };
         assert_eq!(recovery.removed.as_ref().unwrap().termination, receipt);
+        assert_eq!(
+            recovery.primary_removed(),
+            victim == config.primary_index().unwrap()
+        );
         let mut members = decode_do_reconfiguration_reply(&reply)
             .unwrap()
             .0
@@ -167,15 +167,24 @@ fn removed_secondary_replay_requires_the_committed_exit_and_both_survivors() {
         assert_eq!(recovery.replay(&config, &members).unwrap(), original);
         assert!(recovery.replay(&config, &members[..1]).is_err());
         assert!(recovery.replay(&config, &baseline.replicas.0).is_err());
-        for fault in 0..6 {
+        for fault in 0..9 {
             let mut changed = recovery.clone();
             let record = changed.removed.as_mut().unwrap();
             match fault {
                 0 => record.termination.configuration_epoch += 1,
                 1 => record.termination.placement.identity.instance += 1,
-                2 => record.termination.placement = config.nodes[1].clone(),
+                2 => record.termination.placement = config.nodes[(victim + 1) % 3].clone(),
                 3 => record.replication_endpoint.clear(),
                 4 => changed.completed.configuration_epoch += 1,
+                5 => {
+                    record.service_endpoint = if record.service_endpoint.is_some() {
+                        None
+                    } else {
+                        Some("foreign".into())
+                    }
+                }
+                6 => changed.completed.primary_node_id = config.nodes[2].identity.id.clone(),
+                7 => changed.completed.configuration_epoch += 0x1_0000_0001,
                 _ => changed.removed = None,
             }
             assert!(changed.replay(&config, &members).is_err());

@@ -90,14 +90,15 @@ repair. In the Secondary case the rebuilt member must become Primary.
 
 ## Restart with two survivors
 
-`removed_secondary_fm_restart` additionally enables the removed-Secondary
-flag. The host temporarily withholds deletion permission for the operator's
-Pod rule in the test namespace. Once the first Secondary removal commits,
-it checks both surviving processes, kills the operator and restores the
-normal Role. The driver checks the retirement, two-member configuration,
-successor term and single admission epoch. The host checks survivor PIDs,
-runtime roots, native sessions and epochs. A subsequent Primary host crash
-must promote the rebuilt Secondary without losing acknowledged writes.
+`removed_secondary_fm_restart` and `removed_primary_fm_restart` enable
+only the corresponding removal flag in addition to healthy restart. The
+host temporarily withholds deletion permission for the operator's Pod rule
+in the test namespace. Once the removal commits, it checks both surviving
+processes and, for Primary loss, native failover completion. It kills the
+operator and restores the normal Role. The driver checks the retirement,
+two-member configuration, successor term and single admission epoch. The
+host compares survivor PIDs, runtime roots, roles and endpoints. A subsequent
+Primary host crash must promote the rebuilt member without losing writes.
 
 ## What is exercised
 

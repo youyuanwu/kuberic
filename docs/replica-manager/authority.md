@@ -32,12 +32,13 @@ replica identity alongside the Pod UID, ConfigMap UID, IP and control port.
 
 The deployed backend additionally checks the
 running and terminated container IDs and retains `pairRetirement.containerId`
-in the loss CAS. On completed Secondary removal, `removalReplay` records the
-dropped replica's replication endpoint and the two supervisor-reported PIDs.
-The endpoint is absent from stable survivor inventory. The PIDs are only
+in the loss CAS. On completed removal, `removalReplay` records the dropped
+replica's replication endpoint, its old service endpoint **only for Primary
+loss**, and the two supervisor-reported PIDs. The old endpoints are absent
+from stable survivor inventory and never authorize routing. The PIDs are only
 cross-checks against the retained crash report, never proof of termination.
 The local supervisor does not write this record. Older records without it
-cannot authorize [two-survivor replay](reconfiguration.md#completed-secondary-removal).
+cannot authorize [two-survivor replay](reconfiguration.md#completed-pair-removal).
 
 ## Proposed durable state
 

@@ -240,7 +240,7 @@ enum ObservationDecision {
 }
 
 impl NativeProposal {
-    pub fn removed_secondary(&self) -> Option<crate::RemovedSecondary> {
+    pub fn removed_pair(&self) -> Option<crate::RemovedPair> {
         let NativeDecision::Observation(observation) = &self.decision else {
             return None;
         };
@@ -257,13 +257,15 @@ impl NativeProposal {
             .0
             .iter()
             .find(|r| {
-                r.previous_role == NativeReplicaRole::Secondary
+                r.previous_role.is_active()
                     && r.current_role == NativeReplicaRole::None
                     && r.id == termination.placement.replica_id
             })?;
-        Some(crate::RemovedSecondary {
+        Some(crate::RemovedPair {
             termination: termination.clone(),
             replication_endpoint: replica.replication_endpoint.clone(),
+            service_endpoint: (replica.previous_role == NativeReplicaRole::Primary)
+                .then(|| replica.service_endpoint.clone()),
         })
     }
 }
@@ -467,7 +469,7 @@ impl State {
         &mut self,
         recovery: &crate::Recovery,
         descriptions: Vec<Option<NodeDescription>>,
-        request: DoReconfiguration,
+        replay: crate::recovery::Replay,
         message: &Message,
     ) -> Result<()> {
         let completed = &recovery.completed;
@@ -494,7 +496,10 @@ impl State {
             "missing configuration replay"
         );
         let (reply, owner) = decode_do_reconfiguration_reply(message)?;
-        let mut expected = Self::completion_membership(&request.configuration);
+        let crate::recovery::Replay {
+            request,
+            mut expected,
+        } = replay;
         if let Some(removed) = &recovery.removed {
             let node = recovered
                 .node_up
@@ -510,16 +515,21 @@ impl State {
                 termination: Some(removed.termination.clone()),
             });
             recovered.disconnected[node] = true;
-            expected
-                .replicas
-                .0
-                .retain(|replica| replica.current_role.is_active());
+        }
+        if recovery.primary_removed() {
+            // LFUM omits progress. Only the retained final failover reply
+            // supplies it; never use these samples to select a Primary.
+            for (stable, actual) in expected.replicas.0.iter_mut().zip(&reply.replicas.0) {
+                ensure!(
+                    actual.first_lsn >= 0 && actual.last_lsn >= 0,
+                    "failover replay omitted native progress"
+                );
+                stable.first_lsn = actual.first_lsn;
+                stable.last_lsn = actual.last_lsn;
+            }
         }
         ensure!(
-            owner == Owner::Fm
-                && reply.error == 0
-                && reply.unit == expected.unit
-                && reply.replicas == expected.replicas,
+            owner == Owner::Fm && reply == expected,
             "replayed configuration differs from stable inventory"
         );
         recovered.configuration = Some(request);

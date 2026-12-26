@@ -127,10 +127,11 @@ in the current fixed-Node profile or evidence that an RA store is required.
   endpoint and acknowledged data across generation negotiation. Each then
   requires another repair and Service write. In the Secondary case the
   rebuilt member takes over from the failed Primary.
-- [x] **FM restart with one removed Secondary:** [KinD](../../kuberic-kind-tests/README.md#restart-with-two-survivors)
-  holds the failed Pod after removal, restarts the operator, checks the
-  unchanged two-survivor epoch and identities, and requires one admission
-  followed by successful promotion of the rebuilt member and further writes.
+- [x] **FM restart with one removed pair:** [KinD](../../kuberic-kind-tests/README.md#restart-with-two-survivors)
+  holds the failed Pod after Secondary removal or completed Primary failover.
+  It restarts the operator, checks the committed Primary and both surviving
+  processes, and requires one admission followed by successful promotion of
+  the rebuilt member and further writes.
 - [ ] **Kuberic integration tests:** qualify the unequal-progress variant.
   Fube [models history-aware redirection](../../fube/crates/libs/fube-ra/tests/entity.rs),
   but its [restart journey](../../fube/crates/tools/fube-cluster/src/tests/restart.rs)

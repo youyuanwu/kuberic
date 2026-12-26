@@ -347,7 +347,11 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                 cycles.into_iter().zip(writes).enumerate()
             {
                 let secondary = fixed_secondary || (scenario.secondary_first() && cycle == 0);
-                let missing = scenario == Scenario::RemovedSecondaryFmRestart && cycle == 0;
+                let missing = scenario.removed_slot() == Some(victim) && cycle == 0;
+                let promoted_endpoint = format!(
+                    "{}:{}",
+                    cohort.bindings[primary].ip, started.spec.client_port
+                );
                 let deadline = Instant::now() + Duration::from_secs(30);
                 loop {
                     let state: serde_json::Value =
@@ -409,7 +413,7 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                             &native.owner,
                                             &cohort.allocation.fm
                                         ),
-                                    "wrong owner after Secondary removal"
+                                    "wrong owner after pair removal"
                                 );
                             }
                             if status.configuration_epoch == Some(*epoch) {
@@ -419,7 +423,8 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                     (status.service_endpoint.is_none()
                                         || (native.owner != *owner
                                             && status.phase == ControllerPhase::Restoring
-                                            && status.service_endpoint == previous_endpoint
+                                            && status.service_endpoint.as_ref()
+                                                == Some(&promoted_endpoint)
                                             && status.cohort().is_some_and(|next| next.bindings
                                                 [victim]
                                                 != *retired)))
@@ -451,9 +456,12 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                             ensure!(
                                 native.owner == *owner
                                     && replay.removed.is_some()
+                                    && replay.primary_removed() != secondary
+                                    && replay.completed.primary_node_id
+                                        == cohort.allocation.nodes[primary].node_id
                                     && status.cohort().as_ref() == Some(&cohort)
                                     && retired.predecessor == cohort.bindings[victim],
-                                "missed original Secondary removal"
+                                "missed original pair removal"
                             );
                             removal = Some((
                                 replay.completed.configuration_epoch,
@@ -497,6 +505,10 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                         .status
                         .as_ref()
                         .context("missing restored status")?;
+                    ensure!(
+                        !missing || status.service_endpoint.as_ref() == Some(&promoted_endpoint),
+                        "replay did not retain the committed Primary's endpoint"
+                    );
                     let next = status.cohort().context("missing new cohort")?;
                     let old = &cohort.bindings[victim];
                     let new = &next.bindings[victim];

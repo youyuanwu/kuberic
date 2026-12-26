@@ -114,14 +114,15 @@ impl Reconciler {
         set: &KubericSet,
         predecessor: &crate::NativeOwner,
     ) -> Result<()> {
-        self.claim_recovery(set, predecessor, false).await
+        self.claim_recovery(set, predecessor, Default::default())
+            .await
     }
 
     pub(crate) async fn claim_recovery(
         &self,
         set: &KubericSet,
         predecessor: &crate::NativeOwner,
-        allow_removed: bool,
+        policy: crate::runtime::RemovalPolicy,
     ) -> Result<()> {
         ensure!(
             self.sets.get(&set.name_any()).await? == *set,
@@ -135,7 +136,10 @@ impl Reconciler {
             .context("missing recovery allocation")?;
         crate::plan::validate_allocation(set, &allocation, &self.settings, true)?;
         if let Some(removed) = &recovery.removed {
-            ensure!(allow_removed, "removed Secondary restart is disabled");
+            ensure!(
+                policy.allows(&recovery),
+                "restart for this removed role is disabled"
+            );
             let retired = next
                 .pair_retirement
                 .as_ref()

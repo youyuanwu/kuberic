@@ -141,14 +141,18 @@ election samples. This changes neither GetLSN nor the election. It lets
 the FM reproduce the exact request without storing sampled progress.
 A differently encoded retained request fails the Primary's equality check.
 
-### Completed Secondary removal
+### Completed pair removal
 
-The [additional opt-in](../../kuberic-operator/README.md#restart-after-secondary-removal)
-covers **one** failed Secondary from the initial configuration. The parent
-must already contain the two-member C at `0x1_0000_0003`, the original
-Primary, the exact predecessor at `0x1_0000_0002` and its [retirement
-record](authority.md#local-version-2-records). No pending T, vacated slot,
-successor allocation, handoff or deletion is allowed.
+The [role-specific opt-ins](../../kuberic-operator/README.md#restart-after-pair-removal)
+cover **one** failed pair from the initial configuration. The parent must
+already contain the two-member C, the exact predecessor at `0x1_0000_0002`
+and its [retirement record](authority.md#local-version-2-records). No pending
+T, vacated slot, successor allocation, handoff or deletion is allowed.
+
+| Failed role | Required C | Replayed roles in initial admission order |
+|---|---|---|
+| Secondary | `0x1_0000_0003`, original Primary | P/P, S/S for the survivor, S/None for the failed Secondary |
+| Primary | `0x2_0000_0003`, first nominated survivor | P/None, S/P, S/S |
 
 1. Before the owner CAS and again before FM launch, check the retained
    failed Pod, container ID, kubelet termination and supervisor report.
@@ -158,22 +162,32 @@ successor allocation, handoff or deletion is allowed.
    two survivors. Each requires the other peer live and the removed peer
    disconnected and marked Dropped in its completed request. Reject a
    connection from the removed slot. Both LFUM uploads must agree on C.
-3. Recreate P/P, S/S and S/None in initial admission order, using the
-   retained replication endpoint for the dropped Secondary. The Primary
-   compares the full request and returns the native duplicate reply.
-   Require exactly the two active replicas and the committed epoch.
+3. Recreate the original role transition, including the dropped replica's
+   endpoints. The current Primary checks the full request against its
+   retained intent. Its native duplicate reply must match both inventories,
+   including the two active replicas, roles, endpoints and committed epoch.
 4. Restore `Degraded`, not `Serving`. Keep the removed slot closed until
-   normal replacement allocation. After binding, the unchanged Primary
+   normal replacement allocation. After binding, the committed Primary
    may serve with the surviving quorum during copy. Only final admission
-   advances C again, to `0x1_0000_0004`.
+   advances C again, by one.
+
+**Primary failover is not an admission replay.** Both RAs must retain a
+completed failover and deactivation history at C. Their ordinary admission
+record still describes the earlier configuration. The promoted RA instead
+checks the [original swap intent](../../fube/crates/libs/fube-ra/src/swap.rs).
+That request contains the **failed** Primary's old service endpoint and no
+service endpoint for the candidate. The promoted endpoint belongs to the
+**result** and must agree across both inventories and the native reply.
+Only the reply supplies progress omitted by LFUM. No progress is persisted,
+no GetLSN round is repeated, and a redirected candidate or incomplete
+failover cannot use this path.
 
 ### Remaining recovery cuts
 
 The [existing handover proposal](../operator-restart-design.md#6-recovery-is-normal-reconciliation-after-ownership-handover)
-requires all three original Nodes. The completed Secondary removal above
-is a narrow exception. A missing Primary instead requires evidence for
-the native election and the chosen candidate. The two active descriptions
-alone do not reconstruct that operation. For further cases:
+requires all three original Nodes. The completed removals above are narrow
+exceptions. Two active descriptions alone do not prove an interrupted
+operation completed. For further cases:
 
 1. Claim a new FM owner by CAS without changing C, T or a pending allocation.
    Fence the old control session on each participating survivor, even if

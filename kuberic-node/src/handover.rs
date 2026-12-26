@@ -6,6 +6,43 @@ use tokio::time::Instant;
 
 use crate::{err, ra, Config, Fm, Host, Incoming, Node, Result};
 
+// A completed failover keeps the earlier admission in `reconfiguration`.
+// Only the swap intent can replay that epoch without starting new work.
+fn retained_request(state: &ra::EntityState) -> Result<&Configuration> {
+    let completed = state
+        .reconfiguration
+        .as_ref()
+        .filter(|r| r.stage == ra::ConfigurationStage::Complete && r.error == 0)
+        .ok_or("missing completed configuration")?;
+    let epoch = state.body.unit.current;
+    if let Some(swap) = &state.swap {
+        if !swap.failover
+            || swap.stage != ra::SwapStage::Complete
+            || swap.error != 0
+            || swap.body.unit.current.configuration > epoch.configuration
+        {
+            return Err("unresolved or conflicting Primary transition".into());
+        }
+        if swap.body.unit.current == epoch {
+            if swap.intent.unit.current != epoch
+                || swap.intent.unit.previous != completed.request.unit.current
+                || swap.body.unit != state.body.unit
+                || swap.body.replicas.0.len() != 2
+                || state
+                    .primary_deactivation
+                    .is_none_or(|(e, lsn)| e != epoch || lsn < 0)
+            {
+                return Err("missing completed failover history".into());
+            }
+            return Ok(&swap.intent);
+        }
+    }
+    if completed.request.unit.current != epoch {
+        return Err("stale completed configuration".into());
+    }
+    Ok(&completed.request)
+}
+
 #[derive(Default)]
 pub(super) enum Handover {
     #[default]
@@ -62,13 +99,9 @@ impl Handover {
                     decode_do_reconfiguration(&incoming.message).map_err(err)?;
                 let snapshot = node.snapshot(config.partition_id()?.guid.0);
                 let state = snapshot.committed.ok_or("missing Primary")?;
-                let retained = state
-                    .reconfiguration
-                    .as_ref()
-                    .ok_or("missing completed configuration")?;
                 if snapshot.fenced
-                    || retained.stage != ra::ConfigurationStage::Complete
-                    || retained.request != body.configuration
+                    || state.body.replica.current_role != NativeReplicaRole::Primary
+                    || retained_request(&state)? != &body.configuration
                     || body.phase0_duration != i64::MAX
                     || generation != config.generation()?
                 {
@@ -133,31 +166,34 @@ impl Host {
         let node = self.node.as_ref().expect("started Node");
         let snapshot = node.snapshot(self.config.partition_id()?.guid.0);
         let state = snapshot.committed.ok_or("missing stable replica")?;
-        let completed = state
-            .reconfiguration
+        let request = retained_request(&state)?;
+        let failover = state
+            .swap
             .as_ref()
-            .ok_or("missing completed configuration")?;
+            .is_some_and(|swap| swap.body.unit.current == state.body.unit.current);
         if snapshot.fenced
             || state.phase != ra::Phase::Ready
             || state.runtime.is_none()
-            || state.swap.as_ref().is_some_and(|swap| {
-                swap.stage != ra::SwapStage::Complete
-                    || !swap.failover
-                    || swap.body.unit.current.configuration >= epoch
-            })
+            || (failover && removed.is_none())
             || state.intermediate_configuration.is_some()
-            || completed.stage != ra::ConfigurationStage::Complete
-            || completed.error != 0
             || state.body.unit.current.configuration != epoch
-            || completed.request.unit.current != state.body.unit.current
             || removed.is_some_and(|lost| {
                 !self.peers.iter().any(|p| &p.placement == lost)
-                    || !completed.secondary_loss
-                    || !completed.request.replicas.0.iter().any(|r| {
+                    || (!failover
+                        && !state
+                            .reconfiguration
+                            .as_ref()
+                            .is_some_and(|r| r.secondary_loss))
+                    || !request.replicas.0.iter().any(|r| {
                         lost.identity.native().is_ok_and(|node| node == r.node)
                             && r.id == lost.replica_id
                             && r.instance == lost.replica_instance
-                            && r.previous_role == NativeReplicaRole::Secondary
+                            && r.previous_role
+                                == if failover {
+                                    NativeReplicaRole::Primary
+                                } else {
+                                    NativeReplicaRole::Secondary
+                                }
                             && r.current_role == NativeReplicaRole::None
                             && !r.up
                             && r.state == NativeReplicaState::Dropped

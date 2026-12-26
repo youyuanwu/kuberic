@@ -16,7 +16,7 @@ pub fn healthy_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
     Ok(recovery)
 }
 
-/// Validate the parent only. A removed Secondary also requires independent
+/// Validate the parent only. A removed pair also requires independent
 /// revalidation of the retained Pod's termination by the process owner.
 pub fn restart_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
     let projection = validate_authority(set)?;
@@ -50,7 +50,7 @@ pub fn restart_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
             let replay = retired
                 .removal_replay
                 .as_ref()
-                .context("missing Secondary removal replay")?;
+                .context("missing pair removal replay")?;
             ensure!(
                 status.phase != crate::ControllerPhase::Serving
                     && status.service_endpoint.is_none()
@@ -61,14 +61,14 @@ pub fn restart_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
                         .as_ref()
                         .is_some_and(|id| !id.is_empty())
                     && repair.successor.is_none(),
-                "restart requires a retained terminated Secondary before replacement"
+                "restart requires a retained terminated pair before replacement"
             );
             let placement = config
                 .nodes
                 .iter()
                 .find(|p| p.identity.id == repair.node_id)
                 .context("missing removed placement")?;
-            Some(kuberic_fm::RemovedSecondary {
+            Some(kuberic_fm::RemovedPair {
                 termination: kuberic_fm::PairTermination {
                     deployment: config.deployment.clone(),
                     partition: config.partition.clone(),
@@ -78,6 +78,7 @@ pub fn restart_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
                     application_pid: replay.application_pid,
                 },
                 replication_endpoint: replay.replication_endpoint.clone(),
+                service_endpoint: replay.service_endpoint.clone(),
             })
         }
         _ => anyhow::bail!("incomplete recovery lineage"),

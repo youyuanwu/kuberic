@@ -1,4 +1,4 @@
-//! Stable membership or the first completed Secondary removal. Never complete pending
+//! Stable membership or the first completed pair removal. Never complete pending
 //! work from inventory or run fresh bootstrap on a surviving Node.
 use anyhow::{ensure, Context, Result};
 use fube_node::control::wire::{self, Link, NodeClient, NodeRequest};
@@ -9,19 +9,32 @@ use tokio::net::TcpListener;
 use crate::{CompletedConfiguration, Config, Lifetime, PairTermination, State};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RemovedSecondary {
+pub struct RemovedPair {
     pub termination: PairTermination,
     pub replication_endpoint: String,
+    pub service_endpoint: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Recovery {
     pub completed: CompletedConfiguration,
     pub names: Vec<String>,
-    pub removed: Option<RemovedSecondary>,
+    pub removed: Option<RemovedPair>,
+}
+
+#[derive(PartialEq)]
+pub(crate) struct Replay {
+    pub request: DoReconfiguration,
+    pub expected: ConfigurationReply,
 }
 
 impl Recovery {
+    pub fn primary_removed(&self) -> bool {
+        self.removed
+            .as_ref()
+            .is_some_and(|r| r.service_endpoint.is_some())
+    }
+
     pub fn validate(&self, config: &Config) -> Result<()> {
         self.layout(config).map(|_| ())
     }
@@ -45,28 +58,31 @@ impl Recovery {
             "recovery requires the exact surviving pairs"
         );
         let original = config.primary_index()?;
-        let mut primary = original;
         let mut replacement = None;
-        let mut epoch = 0x1_0000_0002;
+        let initial_epoch = 0x1_0000_0002;
         if let Some(removed) = &self.removed {
             let receipt = &removed.termination;
+            let failover = receipt.placement == config.nodes[original];
             ensure!(
                 receipt.deployment == config.deployment
                     && receipt.partition == config.partition
-                    && receipt.configuration_epoch == epoch
+                    && receipt.configuration_epoch == initial_epoch
                     && receipt.host_pid > 1
                     && receipt.application_pid > 1
                     && receipt.host_pid != receipt.application_pid
                     && !removed.replication_endpoint.is_empty()
-                    && receipt.placement.identity.id != config.primary_node_id
+                    && removed.service_endpoint.is_some() == failover
+                    && removed
+                        .service_endpoint
+                        .as_ref()
+                        .is_none_or(|e| !e.is_empty())
                     && config.nodes.contains(&receipt.placement)
                     && !self
                         .completed
                         .members
                         .contains_key(&receipt.placement.identity.id),
-                "invalid completed Secondary removal"
+                "invalid completed pair removal"
             );
-            epoch += 1;
         }
         for (index, node) in config.nodes.iter().enumerate() {
             if node.identity.instance == 1 && node.replica_instance == 1 {
@@ -85,17 +101,25 @@ impl Recovery {
                 "recovery supports only the first completed pair replacement"
             );
             replacement = Some(index);
-            if index == original {
-                primary = if original == 0 { 1 } else { 0 };
-                epoch += 0x1_0000_0002;
-            } else {
-                epoch += 2;
-            }
+        }
+        let (primary, mut epoch) = if self.primary_removed() || replacement == Some(original) {
+            // Only the first candidate is replayable; never infer a redirection.
+            let candidate = (0..3)
+                .find(|i| *i != original)
+                .context("missing failover candidate")?;
+            (candidate, initial_epoch + 0x1_0000_0001)
+        } else if self.removed.is_some() || replacement.is_some() {
+            (original, initial_epoch + 1)
+        } else {
+            (original, initial_epoch)
+        };
+        if replacement.is_some() {
+            epoch += 1;
         }
         ensure!(
             self.completed.configuration_epoch == epoch
                 && self.completed.primary_node_id == config.nodes[primary].identity.id,
-            "unexpected admission epoch or Primary"
+            "unexpected completed epoch or Primary"
         );
         Ok((primary, replacement))
     }
@@ -103,6 +127,10 @@ impl Recovery {
     /// The primary must also compare this request to its retained, completed
     /// RA request before admitting replay. LFUM deliberately omits LSNs.
     pub fn replay(&self, config: &Config, members: &[Replica]) -> Result<DoReconfiguration> {
+        Ok(self.reconstruct(config, members)?.request)
+    }
+
+    fn reconstruct(&self, config: &Config, members: &[Replica]) -> Result<Replay> {
         let (primary, replacement) = self.layout(config)?;
         let service = config.service.native();
         let partition = config.partition_id()?;
@@ -118,7 +146,12 @@ impl Recovery {
             },
             previous: Epoch {
                 data_loss: 1,
-                configuration: self.completed.configuration_epoch - 1,
+                configuration: self
+                    .removed
+                    .as_ref()
+                    .map_or(self.completed.configuration_epoch - 1, |removed| {
+                        removed.termination.configuration_epoch
+                    }),
             },
             target: 3,
             minimum: 2,
@@ -128,8 +161,15 @@ impl Recovery {
             "incomplete stable inventory"
         );
         let mut replicas = Vec::new();
-        for index in std::iter::once(primary)
-            .chain((0..3).filter(|i| *i != primary && Some(*i) != replacement))
+        let mut stable = Vec::new();
+        // Loss intent retains the old admission order, even after promotion.
+        let first = if self.primary_removed() {
+            config.primary_index()?
+        } else {
+            primary
+        };
+        for index in std::iter::once(first)
+            .chain((0..3).filter(|i| *i != first && Some(*i) != replacement))
             .chain(replacement)
         {
             let placement = &config.nodes[index];
@@ -139,17 +179,22 @@ impl Recovery {
                 .as_ref()
                 .filter(|r| r.termination.placement == *placement)
             {
-                // Stable LFUM omits the dropped Secondary. Only the Primary's
+                // Stable LFUM omits the dropped replica. Only the Primary's
                 // retained request can authorize replay of this description.
                 replicas.push(Replica {
                     node: identity,
                     id: placement.replica_id,
                     instance: placement.replica_instance,
-                    previous_role: NativeReplicaRole::Secondary,
+                    previous_role: if self.primary_removed() {
+                        NativeReplicaRole::Primary
+                    } else {
+                        NativeReplicaRole::Secondary
+                    },
                     state: NativeReplicaState::Dropped,
                     up: false,
                     version: service.version.clone(),
                     replication_endpoint: removed.replication_endpoint.clone(),
+                    service_endpoint: removed.service_endpoint.clone().unwrap_or_default(),
                     ..Replica::default()
                 });
                 continue;
@@ -178,7 +223,12 @@ impl Recovery {
                     },
                 "inventory does not describe the exact stable replica at slot {index}"
             );
-            replica.previous_role = if index == primary {
+            stable.push(replica.clone());
+            replica.previous_role = if self.primary_removed() {
+                // The promoted endpoint was an election result, not an input.
+                replica.service_endpoint.clear();
+                NativeReplicaRole::Secondary
+            } else if index == primary {
                 NativeReplicaRole::Primary
             } else if self.removed.is_some()
                 || (replacement.is_some() && replacement != Some(index))
@@ -189,22 +239,26 @@ impl Recovery {
             };
             replicas.push(replica);
         }
-        Ok(DoReconfiguration {
-            configuration: Configuration {
-                service,
-                unit,
-                replicas: ObjectArray(replicas),
+        let mut expected_unit = unit.clone();
+        expected_unit.previous = Epoch::default();
+        Ok(Replay {
+            expected: ConfigurationReply {
+                unit: expected_unit,
+                replicas: ObjectArray(stable),
+                error: 0,
             },
-            phase0_duration: i64::MAX,
+            request: DoReconfiguration {
+                configuration: Configuration {
+                    service,
+                    unit,
+                    replicas: ObjectArray(replicas),
+                },
+                phase0_duration: i64::MAX,
+            },
         })
     }
 
-    fn inventory(
-        &self,
-        config: &Config,
-        index: usize,
-        body: &LfumUpload,
-    ) -> Result<DoReconfiguration> {
+    fn inventory(&self, config: &Config, index: usize, body: &LfumUpload) -> Result<Replay> {
         let expected = NodeUp::fresh_stateless(
             self.names[index].clone(),
             Lifetime::DisposablePair.node_type().into(),
@@ -225,13 +279,11 @@ impl Recovery {
             .iter()
             .map(|r| r.description.clone())
             .collect();
-        let replay = self.replay(config, &members)?;
-        let mut stable = replay.configuration.unit.clone();
-        stable.previous = Epoch::default();
+        let replay = self.reconstruct(config, &members)?;
         ensure!(
             !info.local_deleted
-                && info.service == replay.configuration.service
-                && info.unit == stable
+                && info.service == replay.request.configuration.service
+                && info.unit == replay.expected.unit
                 && info.intermediate == Epoch::default()
                 && info.report_from_primary
                     == (config.nodes[index].identity.id == self.completed.primary_node_id)
@@ -322,10 +374,10 @@ impl Recovery {
             // The host holds this probe until its RA has consumed the LFUM ACK.
             confirm_generation(link, &generation).await?;
         }
-        let request = replay.context("missing recovery inventory")?;
+        let replay = replay.context("missing recovery inventory")?;
         let primary = links[primary_index].as_ref().context("missing Primary")?;
         primary
-            .send(do_reconfiguration_message(&request, &generation)?)
+            .send(do_reconfiguration_message(&replay.request, &generation)?)
             .await
             .map_err(anyhow::Error::msg)?;
         let incoming = primary
@@ -337,7 +389,7 @@ impl Recovery {
             incoming.reply.is_none() && links.iter().flatten().all(Link::is_live),
             "lost a survivor before replay"
         );
-        state.restore_configuration(self, descriptions, request, &incoming.message)
+        state.restore_configuration(self, descriptions, replay, &incoming.message)
     }
 }
 

@@ -182,6 +182,8 @@ pub struct PairRetirement {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RemovalReplay {
     pub replication_endpoint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_endpoint: Option<String>,
     pub host_pid: u32,
     pub application_pid: u32,
 }

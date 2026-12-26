@@ -50,19 +50,26 @@ This is not HA leader election, a rolling upgrade, repeated restart, or
 recovery during a configuration change. See the [recovery cut](../docs/replica-manager/reconfiguration.md#healthy-admitted-membership)
 and [KinD journey](../kuberic-kind-tests/README.md#healthy-fm-restart).
 
-## Restart after Secondary removal
+## Restart after pair removal
 
-`--experimental-removed-secondary-restart` requires both flags above and
-the current generated CRD. It adds one restart point: the first Secondary
-has been removed from native membership, but its failed Pod and ConfigMap
-are still retained and no successor has been allocated. This is not a way
-to recover from an absent Pod, worker loss or an interrupted election.
+Two independent flags extend healthy restart. Each requires both flags
+above, a fresh disposable-pair set and the current generated CRD:
+
+- `--experimental-removed-secondary-restart` covers the first completed
+  Secondary removal with the original Primary still serving the quorum.
+- `--experimental-removed-primary-restart` covers the first completed
+  Primary failover to the original candidate. It does not resume an
+  interrupted election or a redirected promotion.
+
+In either case, the two-member configuration must already be committed,
+the failed Pod and ConfigMap retained and no replacement allocated.
+Neither flag covers an absent Pod or worker loss.
 
 The new owner rechecks kubelet and supervisor evidence before claiming the
 next term. Both surviving Nodes must report the same completed two-member
-configuration. The Primary must replay its exact native removal reply before
+configuration. The current Primary must replay its exact native result before
 the controller can release the failed Pod and resume cold replacement.
-See the [replay contract](../docs/replica-manager/reconfiguration.md#completed-secondary-removal).
+See the [replay contract](../docs/replica-manager/reconfiguration.md#completed-pair-removal).
 
 ## Fixed-Node lifecycle
 

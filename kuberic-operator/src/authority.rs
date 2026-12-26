@@ -120,11 +120,12 @@ impl<'a> AuthorityView<'a> {
                             .context("missing confirmed predecessor")?;
                         retired.removal_epoch = Some(completed.configuration_epoch);
                         if let Some(removed) = proposal
-                            .removed_secondary()
+                            .removed_pair()
                             .filter(|_| retired.container_id.is_some())
                         {
                             retired.removal_replay = Some(kuberic_api::RemovalReplay {
                                 replication_endpoint: removed.replication_endpoint,
+                                service_endpoint: removed.service_endpoint,
                                 host_pid: removed.termination.host_pid,
                                 application_pid: removed.termination.application_pid,
                             });

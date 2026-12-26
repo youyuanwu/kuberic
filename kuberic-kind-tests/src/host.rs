@@ -422,7 +422,7 @@ impl Cluster {
         let mut node_access_verified = false;
         let mut restart = None;
         let mut recovered = false;
-        let missing = scenario == Scenario::RemovedSecondaryFmRestart;
+        let missing = scenario.removed_slot();
         loop {
             let job: Value = serde_json::from_str(
                 &self.kubectl(&["-n", namespace, "get", "job", "driver", "-o", "json"])?,
@@ -490,7 +490,7 @@ impl Cluster {
                                 "not the owned operator"
                             );
                             self.kubectl(&[&cmd[..], &["/bin/kill", "-KILL", &pid]].concat())?;
-                            if missing {
+                            if missing.is_some() {
                                 self.apply(&json!({
                                     "apiVersion":"rbac.authorization.k8s.io/v1", "kind":"Role",
                                     "metadata":{"namespace":namespace,"name":"kuberic-operator"},
@@ -760,11 +760,11 @@ impl Cluster {
         namespace: &str,
         cohort: &kuberic_operator::FrozenCohort,
         generation: i64,
-        missing: bool,
+        missing: Option<usize>,
     ) -> Result<Vec<Value>> {
         let mut processes = Vec::new();
         for (index, node) in cohort.allocation.nodes.iter().enumerate() {
-            if missing && index == 0 {
+            if missing == Some(index) {
                 continue;
             }
             self.original_pod(namespace, cohort, index)?;
@@ -790,15 +790,32 @@ impl Cluster {
                     && status["generations"]["pending_uploads"] == 0
                     && status["host_replacement_count"] == 0
                     && status["control_unknown"] == false
-                    && status["peers_connected"] == if missing && generation == 1 { 1 } else { 2 }
+                    && status["peers_connected"]
+                        == if missing.is_some() && generation == 1 {
+                            1
+                        } else {
+                            2
+                        }
                     && status["fm_connected"] == true,
                 "incomplete FM fence: {status}"
             );
-            if missing {
+            if let Some(slot) = missing {
+                let removal_epoch = if slot == cohort.fm_config()?.primary_index()? {
+                    if generation == 1 {
+                        ensure!(
+                            status["primary_swap_stage"] == "Complete"
+                                && status["failover_progress"].is_object(),
+                            "operator fault preceded native failover completion: {status}"
+                        );
+                    }
+                    0x2_0000_0003_i64
+                } else {
+                    0x1_0000_0003_i64
+                };
                 ensure!(
                     status["replica_epoch"]["data_loss"] == 1
                         && status["replica_epoch"]["configuration"]
-                            == 0x1_0000_0002_i64 + generation,
+                            == removal_epoch + generation - 1,
                     "unexpected removal or readmission epoch: {status}"
                 );
             }
@@ -807,7 +824,10 @@ impl Cluster {
                 status["runtime_root"],
                 status["replica_id"],
                 status["replica_instance"],
-                if missing {
+                status["replica_role"],
+                status["service_endpoint"],
+                status["replication_endpoint"],
+                if missing.is_some() {
                     Value::Null
                 } else {
                     status["replica_epoch"].clone()
@@ -1229,6 +1249,9 @@ fn scenario_resources(
         Scenario::RemovedSecondaryFmRestart => {
             vec!["run", "--disposable-pairs", "--after-secondary-removal"]
         }
+        Scenario::RemovedPrimaryFmRestart => {
+            vec!["run", "--disposable-pairs", "--after-primary-removal"]
+        }
         Scenario::RepairedFmRestart | Scenario::SecondaryRepairedFmRestart => vec![
             "run",
             "--disposable-pairs",
@@ -1301,7 +1324,7 @@ fn scenario_resources(
     if !scripted {
         let mut installation = kuberic_operator::deploy::installation(namespace, image)?;
         if scenario.disposable_pairs() {
-            if scenario == Scenario::RemovedSecondaryFmRestart {
+            if scenario.removed_slot().is_some() {
                 // Keep the failed Pod and its crash evidence until the original
                 // operator is gone. No fault-injection hook in the operator.
                 let role = installation["items"]
@@ -1329,12 +1352,16 @@ fn scenario_resources(
                 .find(|item| item["kind"] == "Deployment")
                 .context("missing operator")?;
             deployment["spec"]["template"]["spec"]["containers"][0]["args"] =
-                if scenario == Scenario::RemovedSecondaryFmRestart {
+                if scenario.removed_slot().is_some() {
                     json!([
                         "run",
                         "--experimental-disposable-pairs",
                         "--experimental-healthy-fm-restart",
-                        "--experimental-removed-secondary-restart"
+                        if scenario == Scenario::RemovedPrimaryFmRestart {
+                            "--experimental-removed-primary-restart"
+                        } else {
+                            "--experimental-removed-secondary-restart"
+                        }
                     ])
                 } else if scenario.restarts_fm() {
                     json!([

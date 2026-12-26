@@ -48,7 +48,7 @@ struct Owner {
 
 pub struct Operator {
     healthy_restart: bool,
-    removed_restart: bool,
+    removed_restart: RemovalPolicy,
     disposable_pairs: bool,
     client: Client,
     config: Config,
@@ -56,6 +56,22 @@ pub struct Operator {
     holder_id: uuid::Uuid,
     native_events: mpsc::UnboundedSender<ObjectRef<KubericSet>>,
     native_receiver: Mutex<Option<mpsc::UnboundedReceiver<ObjectRef<KubericSet>>>>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RemovalPolicy {
+    primary: bool,
+    secondary: bool,
+}
+
+impl RemovalPolicy {
+    pub(crate) fn allows(self, recovery: &kuberic_fm::Recovery) -> bool {
+        if recovery.primary_removed() {
+            self.primary
+        } else {
+            self.secondary
+        }
+    }
 }
 
 impl Operator {
@@ -83,7 +99,7 @@ impl Operator {
         Ok(Self {
             disposable_pairs: false,
             healthy_restart: false,
-            removed_restart: false,
+            removed_restart: RemovalPolicy::default(),
             client,
             config,
             owners: Mutex::new(BTreeMap::new()),
@@ -104,7 +120,12 @@ impl Operator {
     }
 
     pub fn with_removed_secondary_restart(mut self) -> Self {
-        self.removed_restart = true;
+        self.removed_restart.secondary = true;
+        self
+    }
+
+    pub fn with_removed_primary_restart(mut self) -> Self {
+        self.removed_restart.primary = true;
         self
     }
 
@@ -146,8 +167,6 @@ impl Operator {
             self.healthy_restart
                 && self.disposable_pairs
                 && set.spec.disposable_pairs
-                && (s.phase == crate::ControllerPhase::Serving
-                    || (self.removed_restart && s.phase == crate::ControllerPhase::Restoring))
                 && s.native_authority
                     .as_ref()
                     .zip(s.allocation.as_ref())
@@ -155,7 +174,11 @@ impl Operator {
                         native.owner.instance == allocation.fm.instance
                             && native.owner.generation == allocation.fm.generation
                     })
-                && kuberic_api::restart_recovery(set).is_ok()
+                && kuberic_api::restart_recovery(set).is_ok_and(|recovery| {
+                    s.phase == crate::ControllerPhase::Serving
+                        || (s.phase == crate::ControllerPhase::Restoring
+                            && self.removed_restart.allows(&recovery))
+                })
         });
         if let Some(retired) = recovery.and_then(|s| s.pair_retirement.as_ref()) {
             processes.retain_container(retired)?;
