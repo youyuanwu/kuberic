@@ -64,6 +64,7 @@ pub(crate) struct RepairRecoveryPolicy {
     secondary: bool,
     build: bool,
     admission: bool,
+    activation: bool,
 }
 
 impl RepairRecoveryPolicy {
@@ -140,6 +141,11 @@ impl Operator {
         self
     }
 
+    pub fn with_activation_restart(mut self) -> Self {
+        self.repair_restart.activation = true;
+        self.with_admission_restart()
+    }
+
     pub fn with_build_restart(mut self) -> Self {
         self.repair_restart.build = true;
         self
@@ -164,15 +170,14 @@ impl Operator {
         let listener = TcpListener::bind(SocketAddrV4::new(self.config.advertise_ip, 0)).await?;
         let events = self.native_events.clone();
         let object = ObjectRef::<KubericSet>::new(&set.name_any()).within(&self.config.namespace);
-        let fm = Arc::new(ProcessFm::with_discovery_listener_owner(
-            listener,
-            self.holder_id,
-            move || {
+        let fm = Arc::new(
+            ProcessFm::with_discovery_listener_owner(listener, self.holder_id, move || {
                 events
                     .send(object.clone())
                     .context("operator native event queue closed")
-            },
-        ));
+            })
+            .with_activation_restart(self.repair_restart.activation),
+        );
         let processes = PodProcesses::new(self.client.clone(), &self.config.namespace);
         let mut processes = if self.disposable_pairs && set.spec.disposable_pairs {
             processes.with_disposable_pairs()

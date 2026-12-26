@@ -131,6 +131,21 @@ Idle becoming Secondary. The driver verifies promotion and further writes
 after another Primary crash. This does not simulate loss during active copy
 or a reply still queued at the Node.
 
+## Restart during Secondary activation
+
+`activation_fm_restart` holds the Primary's copy-state stream just long
+enough to arm the new Idle's `local-secondary-role` barrier. After copy
+finishes, the host requires `admitRepair`, a held application callback,
+one acknowledgement at the Primary and a completed surviving Secondary.
+It kills the operator, waits for generation two on the Primary and disabled
+client routing, then releases the callback.
+
+The same three processes must finish the original admission epoch.
+The host checks `activate_submissions` for one extra `Activate` on the
+replacement only, unchanged `add_replica_submissions` on every Node and
+two acknowledgements on the Primary. The driver verifies promotion of the
+replacement after the next Primary crash, data continuity, writes and teardown.
+
 ## Restart during the admission status commit
 
 `admission_fm_restart` uses a temporary `ValidatingAdmissionPolicy` and

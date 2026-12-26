@@ -469,6 +469,7 @@ impl Cluster {
         let mut faults = BTreeMap::<u64, Value>::new();
         let mut restored = std::collections::BTreeSet::new();
         let mut copy_released = false;
+        let mut role_released = false;
         let mut node_access_verified = false;
         let mut restart = None;
         let mut recovered = false;
@@ -510,7 +511,43 @@ impl Cluster {
                     let logs = self.kubectl(&["-n", namespace, "logs", "job/driver"])?;
                     for line in logs.lines().filter(|line| line.starts_with('{')) {
                         let event: Value = serde_json::from_str(line)?;
-                        if scenario.restarts_fm()
+                        if scenario == Scenario::ActivationFmRestart
+                            && event["event"] == "activation_bound"
+                            && !copy_released
+                        {
+                            let cohort = serde_json::from_value(event["cohort"].clone())?;
+                            let report = self.copy_barrier(namespace, &cohort, 1, false, false)?;
+                            if report["held"] != true {
+                                continue;
+                            }
+                            check_copy_build(&cohort, &report, false)?;
+                            self.repair_barrier(namespace, &cohort, 0, true, false, true)?;
+                            self.repair_barrier(namespace, &cohort, 1, false, true, true)?;
+                            copy_released = true;
+                        } else if scenario == Scenario::ActivationFmRestart
+                            && event["event"] == "activation_release_ready"
+                            && !role_released
+                        {
+                            let cohort = serde_json::from_value(event["cohort"].clone())?;
+                            ensure!(
+                                restart.is_some()
+                                    && original_operator.as_ref()
+                                        == Some(&self.operator_uid(namespace, 1)?),
+                                "activation release preceded operator restart"
+                            );
+                            let primary = self.copy_barrier(namespace, &cohort, 1, false, false)?;
+                            let status = &primary["status"];
+                            ensure!(
+                                status["local_configuration_stage"] == "Activate"
+                                    && status["activation_acks"] == 1,
+                                "Primary completed without replacement: {status}"
+                            );
+                            if status["generations"]["send"] != 2 {
+                                continue;
+                            }
+                            self.repair_barrier(namespace, &cohort, 0, false, true, true)?;
+                            role_released = true;
+                        } else if scenario.restarts_fm()
                             && event["event"] == "restart_ready"
                             && restart.is_none()
                         {
@@ -527,6 +564,19 @@ impl Cluster {
                                 continue;
                             }
                             let cohort = serde_json::from_value(event["cohort"].clone())?;
+                            if scenario == Scenario::ActivationFmRestart {
+                                let report =
+                                    self.repair_barrier(namespace, &cohort, 0, false, false, true)?;
+                                if report["held"] != true {
+                                    continue;
+                                }
+                                ensure!(
+                                    copy_released
+                                        && report["status"]["local_configuration_stage"]
+                                            == "Secondary",
+                                    "replacement missed Secondary activation: {report}"
+                                );
+                            }
                             if scenario == Scenario::ActiveCopyFmRestart {
                                 let report =
                                     self.copy_barrier(namespace, &cohort, 1, false, false)?;
@@ -720,7 +770,8 @@ impl Cluster {
             "Node authority journey omitted actual credential-scope verification"
         );
         ensure!(
-            !scenario.restarts_fm() || recovered,
+            (!scenario.restarts_fm() || recovered)
+                && (scenario != Scenario::ActivationFmRestart || role_released),
             "missing FM restart evidence"
         );
         if application_fault {
@@ -907,6 +958,32 @@ impl Cluster {
                 );
                 processes.push(status["add_replica_submissions"].clone());
             }
+            if scenario == Scenario::ActivationFmRestart {
+                let stage = if generation == 1 {
+                    ["Secondary", "Activate", "Complete"][index]
+                } else {
+                    "Complete"
+                };
+                ensure!(
+                    status["replica_epoch"]["configuration"] == 0x1_0000_0004_i64
+                        && status["replica_role"] == [3, 4, 3][index]
+                        && status["local_configuration_stage"] == stage
+                        && (index != 1 || status["activation_acks"] == generation)
+                        && status["activate_submissions"].is_u64()
+                        && status["add_replica_submissions"].is_u64(),
+                    "unexpected native activation: {status}"
+                );
+                processes.push(status["add_replica_submissions"].clone());
+                let activations = status["activate_submissions"].as_u64().unwrap();
+                // Only the replacement should receive an extra Activate.
+                let extra = u64::from(index == 0 && generation == 2);
+                processes.push(
+                    activations
+                        .checked_sub(extra)
+                        .context("missing activation replay")?
+                        .into(),
+                );
+            }
             if scenario != Scenario::ActiveCopyFmRestart || generation == 1 {
                 ensure!(
                     status["fm_instance"] == generation
@@ -1067,7 +1144,11 @@ impl Cluster {
         self.original_pod(namespace, &cohort, index)?;
         if scenario == Scenario::CopyHeldSecondaryRepair && event["cycle"] == 0 {
             self.copy_barrier(namespace, &cohort, index, true, false)?;
-        } else if scenario == Scenario::ActiveCopyFmRestart {
+        } else if matches!(
+            scenario,
+            Scenario::ActiveCopyFmRestart | Scenario::ActivationFmRestart
+        ) && event["cycle"] == 0
+        {
             self.copy_barrier(
                 namespace,
                 &cohort,
@@ -1170,6 +1251,18 @@ impl Cluster {
         hold: bool,
         release: bool,
     ) -> Result<Value> {
+        self.repair_barrier(namespace, cohort, index, hold, release, false)
+    }
+
+    fn repair_barrier(
+        &self,
+        namespace: &str,
+        cohort: &kuberic_operator::FrozenCohort,
+        index: usize,
+        hold: bool,
+        release: bool,
+        activation: bool,
+    ) -> Result<Value> {
         self.original_pod(namespace, cohort, index)?;
         let serialized = serde_json::to_string(cohort)?;
         let index_text = index.to_string();
@@ -1193,6 +1286,9 @@ impl Cluster {
         }
         if release {
             arguments.push("--release");
+        }
+        if activation {
+            arguments.push("--activation");
         }
         let report: Value = serde_json::from_str(&self.kubectl(&arguments)?)?;
         ensure!(
@@ -1438,6 +1534,12 @@ fn scenario_resources(
             vec!["run", "--disposable-pairs", "--after-primary-removal"]
         }
         Scenario::AdmissionFmRestart => vec!["run", "--disposable-pairs", "--admission-restart"],
+        Scenario::ActivationFmRestart => vec![
+            "run",
+            "--disposable-pairs",
+            "--admission-restart",
+            "--activation-restart",
+        ],
         Scenario::BuildFmRestart => vec!["run", "--disposable-pairs", "--build-restart"],
         Scenario::ActiveCopyFmRestart => vec![
             "run",
@@ -1544,38 +1646,47 @@ fn scenario_resources(
                 .iter_mut()
                 .find(|item| item["kind"] == "Deployment")
                 .context("missing operator")?;
-            deployment["spec"]["template"]["spec"]["containers"][0]["args"] =
-                if scenario.interrupts_repair() || scenario == Scenario::ActiveCopyFmRestart {
-                    json!([
-                        "run",
-                        "--experimental-disposable-pairs",
-                        "--experimental-healthy-fm-restart",
-                        if scenario != Scenario::AdmissionFmRestart {
-                            "--experimental-build-restart"
-                        } else {
-                            "--experimental-admission-restart"
-                        }
-                    ])
-                } else if scenario.removed_slot().is_some() {
-                    json!([
-                        "run",
-                        "--experimental-disposable-pairs",
-                        "--experimental-healthy-fm-restart",
-                        if scenario == Scenario::RemovedPrimaryFmRestart {
-                            "--experimental-removed-primary-restart"
-                        } else {
-                            "--experimental-removed-secondary-restart"
-                        }
-                    ])
-                } else if scenario.restarts_fm() {
-                    json!([
-                        "run",
-                        "--experimental-disposable-pairs",
-                        "--experimental-healthy-fm-restart"
-                    ])
-                } else {
-                    json!(["run", "--experimental-disposable-pairs"])
-                };
+            deployment["spec"]["template"]["spec"]["containers"][0]["args"] = if scenario
+                == Scenario::ActivationFmRestart
+            {
+                json!([
+                    "run",
+                    "--experimental-disposable-pairs",
+                    "--experimental-healthy-fm-restart",
+                    "--experimental-admission-restart",
+                    "--experimental-activation-restart"
+                ])
+            } else if scenario.interrupts_repair() || scenario == Scenario::ActiveCopyFmRestart {
+                json!([
+                    "run",
+                    "--experimental-disposable-pairs",
+                    "--experimental-healthy-fm-restart",
+                    if scenario != Scenario::AdmissionFmRestart {
+                        "--experimental-build-restart"
+                    } else {
+                        "--experimental-admission-restart"
+                    }
+                ])
+            } else if scenario.removed_slot().is_some() {
+                json!([
+                    "run",
+                    "--experimental-disposable-pairs",
+                    "--experimental-healthy-fm-restart",
+                    if scenario == Scenario::RemovedPrimaryFmRestart {
+                        "--experimental-removed-primary-restart"
+                    } else {
+                        "--experimental-removed-secondary-restart"
+                    }
+                ])
+            } else if scenario.restarts_fm() {
+                json!([
+                    "run",
+                    "--experimental-disposable-pairs",
+                    "--experimental-healthy-fm-restart"
+                ])
+            } else {
+                json!(["run", "--experimental-disposable-pairs"])
+            };
         }
         resources["items"]
             .as_array_mut()

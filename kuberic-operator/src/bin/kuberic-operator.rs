@@ -25,6 +25,8 @@ enum Operation {
         experimental_removed_primary_restart: bool,
         #[arg(long, requires = "experimental_healthy_fm_restart")]
         experimental_admission_restart: bool,
+        #[arg(long, requires = "experimental_admission_restart")]
+        experimental_activation_restart: bool,
         #[arg(long, requires = "experimental_healthy_fm_restart")]
         experimental_build_restart: bool,
         #[arg(long, env = "POD_NAMESPACE")]
@@ -66,6 +68,7 @@ async fn main() -> Result<()> {
             experimental_removed_secondary_restart,
             experimental_removed_primary_restart,
             experimental_admission_restart,
+            experimental_activation_restart,
             experimental_build_restart,
             namespace,
             advertise_ip,
@@ -115,7 +118,9 @@ async fn main() -> Result<()> {
             } else {
                 operator
             };
-            let operator = Arc::new(if experimental_admission_restart {
+            let operator = Arc::new(if experimental_activation_restart {
+                operator.with_activation_restart()
+            } else if experimental_admission_restart {
                 operator.with_admission_restart()
             } else {
                 operator

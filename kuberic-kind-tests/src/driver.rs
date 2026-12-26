@@ -124,6 +124,7 @@ pub fn copy_barrier(
     node_index: usize,
     hold: bool,
     release: bool,
+    activation: bool,
 ) -> Result<serde_json::Value> {
     ensure!(!(hold && release), "conflicting copy barrier actions");
     let status = inspect_node(cohort, node_index)?;
@@ -142,6 +143,41 @@ pub fn copy_barrier(
         cohort.allocation.spec.service.application_type,
         cohort.allocation.spec.service.application_number,
     ));
+    if activation && config.node.identity.instance == 2 {
+        let gate = work.join("local-secondary-role.block");
+        let held = work.join("local-secondary-role.held");
+        let released = work.join("local-secondary-role.release");
+        ensure!(
+            cohort.allocation.spec.disposable_pairs && node_index == 0,
+            "not the first replacement"
+        );
+        if hold {
+            ensure!(
+                status["replica_role"] == 2
+                    && !gate.exists()
+                    && !held.exists()
+                    && !released.exists(),
+                "replacement is not an unactivated Idle"
+            );
+            std::fs::write(&gate, b"hold replacement Secondary callback")?;
+        } else if release {
+            ensure!(
+                held.exists()
+                    && !released.exists()
+                    && status["fm_connected"] == false
+                    && status["fm_instance"] == 1
+                    && status["local_configuration_stage"] == "Secondary",
+                "role change did not span the original FM disconnect: {status}"
+            );
+            std::fs::write(&released, b"finish original Secondary callback")?;
+            std::fs::remove_file(gate)?;
+        }
+        return Ok(serde_json::json!({
+            "event": "copy_barrier", "set_uid": cohort.allocation.resource_uid,
+            "pod_uid": cohort.bindings[node_index].pod_uid, "node_index": node_index,
+            "held": held.exists() && !released.exists(), "status": status,
+        }));
+    }
     if cohort.allocation.spec.disposable_pairs {
         ensure!(
             status["replica_role"] == 4 && node_index == cohort.fm_config()?.primary_index()?,
@@ -160,9 +196,9 @@ pub fn copy_barrier(
             ensure!(
                 held.exists()
                     && !retired.exists()
-                    && status["fm_connected"] == false
+                    && status["fm_connected"] == activation
                     && status["fm_instance"] == 1,
-                "copy did not span the original FM disconnect"
+                "unexpected FM session at copy release"
             );
             std::fs::write(
                 work.join("local-copy-state.release"),

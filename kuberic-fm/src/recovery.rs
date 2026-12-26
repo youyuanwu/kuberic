@@ -351,7 +351,51 @@ impl Recovery {
         })
     }
 
-    fn inventory(&self, config: &Config, index: usize, body: &LfumUpload) -> Result<Vec<Replica>> {
+    /// Compare the intermediate Primary directly to the canonical request
+    /// reconstructed from the two completed Secondary inventories.
+    pub fn validate_activation(
+        &self,
+        config: &Config,
+        index: usize,
+        info: &FailoverUnitInfo,
+        request: &DoReconfiguration,
+        enabled: bool,
+    ) -> Result<()> {
+        ensure!(
+            enabled
+                && self.pending_admission.is_some()
+                && index == config.primary_index()?
+                && self.expected.primary_node_id == config.primary_node_id
+                && info.report_from_primary
+                && !info.local_deleted
+                && info.intermediate == info.unit.current
+                && info
+                    .replicas
+                    .0
+                    .iter()
+                    .all(|r| r.intermediate_role == r.description.current_role),
+            "activation replay requires the original Primary's intermediate configuration"
+        );
+        ensure!(
+            info.unit == request.configuration.unit
+                && info.service == request.configuration.service
+                && info
+                    .replicas
+                    .0
+                    .iter()
+                    .map(|r| &r.description)
+                    .eq(&request.configuration.replicas.0),
+            "activation inventory differs from accepted repair admission"
+        );
+        Ok(())
+    }
+
+    fn inventory<'a>(
+        &self,
+        config: &Config,
+        index: usize,
+        body: &'a LfumUpload,
+    ) -> Result<&'a FailoverUnitInfo> {
         let expected = NodeUp::fresh_stateless(
             self.names[index].clone(),
             Lifetime::DisposablePair.node_type().into(),
@@ -365,7 +409,15 @@ impl Recovery {
                 && body.units.0.len() == 1,
             "unexpected recovery Node or generation at slot {index}"
         );
-        let info = &body.units.0[0];
+        Ok(&body.units.0[0])
+    }
+
+    fn stable_inventory(
+        &self,
+        config: &Config,
+        index: usize,
+        info: &FailoverUnitInfo,
+    ) -> Result<Vec<Replica>> {
         let members: Vec<_> = info
             .replicas
             .0
@@ -457,12 +509,14 @@ impl Recovery {
         listener: &TcpListener,
         links: &mut [Option<Link>],
         state: &State,
+        resume_activation: bool,
     ) -> Result<State> {
         let (primary_index, _) = self.layout(config)?;
         let generation = config.generation()?;
         let mut descriptions = vec![None; 3];
         let mut inventories = vec![Vec::new(); 3];
         let mut replay = None;
+        let mut activating = None;
         for _ in 0..3 - usize::from(self.removed.is_some()) {
             let (stream, source) = listener.accept().await?;
             let index = config
@@ -513,14 +567,23 @@ impl Recovery {
                 .prepare_lfum_upload(link)
                 .await
                 .map_err(anyhow::Error::msg)?;
-            inventories[index] = self.inventory(config, index, &body)?;
-            if self.pending_build.is_none() {
-                let request = self.reconstruct(config, &inventories[index])?;
+            let info = self.inventory(config, index, &body)?;
+            if index == primary_index && info.intermediate != Epoch::default() {
                 ensure!(
-                    replay.as_ref().is_none_or(|old| old == &request),
-                    "survivor LFUM views disagree"
+                    resume_activation && self.pending_admission.is_some(),
+                    "intermediate Primary replay is disabled"
                 );
-                replay = Some(request);
+                activating = Some(info.clone());
+            } else {
+                inventories[index] = self.stable_inventory(config, index, info)?;
+                if self.pending_build.is_none() {
+                    let request = self.reconstruct(config, &inventories[index])?;
+                    ensure!(
+                        replay.as_ref().is_none_or(|old| old == &request),
+                        "survivor LFUM views disagree"
+                    );
+                    replay = Some(request);
+                }
             }
             descriptions[index] = Some(body.node);
             ensure!(
@@ -543,13 +606,14 @@ impl Recovery {
         let request = if let Some(build) = &build {
             add_replica_message(&build.request, &generation)?
         } else {
-            do_reconfiguration_message(
-                &replay
-                    .as_ref()
-                    .context("missing recovery inventory")?
-                    .request,
-                &generation,
-            )?
+            let request = &replay
+                .as_ref()
+                .context("missing recovery inventory")?
+                .request;
+            if let Some(info) = activating {
+                self.validate_activation(config, primary_index, &info, request, resume_activation)?;
+            }
+            do_reconfiguration_message(request, &generation)?
         };
         primary.send(request).await.map_err(anyhow::Error::msg)?;
         let incoming = primary

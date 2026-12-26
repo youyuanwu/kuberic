@@ -72,6 +72,9 @@ is committed. It cannot restart an active copy.
 An [admission restart](kuberic-operator/README.md#restart-before-the-admission-status-commit)
 can recover the first replacement's completed native result if the parent
 status write was interrupted.
+An additional [activation restart](kuberic-operator/README.md#restart-during-secondary-activation)
+can finish the first Secondary replacement when only its activation
+acknowledgement is missing at the original Primary.
 
 ## Build and basic tests
 

@@ -126,6 +126,61 @@ fn healthy_replay_reproduces_first_pair_readmission_after_either_role_is_lost() 
         let mut interrupted = recovery.clone();
         interrupted.pending_admission = Some(Box::new(pending));
         assert_eq!(interrupted.replay(&config, &members).unwrap(), original);
+        let activation = FailoverUnitInfo {
+            unit: original.configuration.unit.clone(),
+            intermediate: original.configuration.unit.current,
+            service: original.configuration.service.clone(),
+            report_from_primary: true,
+            replicas: ObjectArray(
+                original
+                    .configuration
+                    .replicas
+                    .0
+                    .iter()
+                    .map(|r| ReplicaInfo {
+                        description: r.clone(),
+                        intermediate_role: r.current_role,
+                    })
+                    .collect(),
+            ),
+            local_deleted: false,
+        };
+        let primary = admission.node;
+        assert!(recovery
+            .validate_activation(&config, primary, &activation, &original, true)
+            .is_err());
+        assert!(interrupted
+            .validate_activation(&config, primary, &activation, &original, false)
+            .is_err());
+        if victim == config.primary_index().unwrap() {
+            assert!(interrupted
+                .validate_activation(&config, primary, &activation, &original, true)
+                .is_err());
+        } else {
+            interrupted
+                .validate_activation(&config, primary, &activation, &original, true)
+                .unwrap();
+            assert!(interrupted
+                .validate_activation(&config, victim, &activation, &original, true)
+                .is_err());
+            for fault in 0..9 {
+                let mut bad = activation.clone();
+                match fault {
+                    0 => bad.unit.previous.configuration -= 1,
+                    1 => bad.intermediate.configuration -= 1,
+                    2 => bad.replicas.0[2].intermediate_role = NativeReplicaRole::Idle,
+                    3 => bad.replicas.0[2].description.previous_role = NativeReplicaRole::Secondary,
+                    4 => bad.replicas.0[2].description.node.instance -= 1,
+                    5 => bad.report_from_primary = false,
+                    6 => bad.local_deleted = true,
+                    7 => bad.replicas.0[1].description.state = NativeReplicaState::InBuild,
+                    _ => bad.replicas.0[2].description.replication_endpoint.push('x'),
+                }
+                assert!(interrupted
+                    .validate_activation(&config, primary, &bad, &original, true)
+                    .is_err());
+            }
+        }
         assert!(interrupted.replay(&config, &survivors.replicas.0).is_err());
         let mut idle = members.clone();
         idle.iter_mut()

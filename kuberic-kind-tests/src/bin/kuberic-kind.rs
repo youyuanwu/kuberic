@@ -33,6 +33,8 @@ enum Operation {
         after_primary_removal: bool,
         #[arg(long, requires = "disposable_pairs", conflicts_with_all = ["healthy_fm_restart", "after_secondary_removal", "after_primary_removal"])]
         admission_restart: bool,
+        #[arg(long, requires = "admission_restart")]
+        activation_restart: bool,
         #[arg(long, requires = "disposable_pairs", conflicts_with_all = ["healthy_fm_restart", "after_secondary_removal", "after_primary_removal", "admission_restart"])]
         build_restart: bool,
         #[arg(long, requires = "build_restart")]
@@ -82,6 +84,8 @@ enum Operation {
     },
     CopyBarrier {
         #[arg(long)]
+        activation: bool,
+        #[arg(long)]
         cohort: String,
         #[arg(long)]
         node_index: usize,
@@ -116,6 +120,7 @@ async fn main() -> Result<()> {
             after_secondary_removal,
             after_primary_removal,
             admission_restart,
+            activation_restart,
             build_restart,
             active_copy,
             disposable_pairs,
@@ -127,7 +132,9 @@ async fn main() -> Result<()> {
             switchover,
             node_authority,
         } => {
-            let scenario = if active_copy {
+            let scenario = if activation_restart {
+                Scenario::ActivationFmRestart
+            } else if active_copy {
                 Scenario::ActiveCopyFmRestart
             } else if build_restart {
                 Scenario::BuildFmRestart
@@ -187,6 +194,7 @@ async fn main() -> Result<()> {
             );
         }
         Operation::CopyBarrier {
+            activation,
             cohort,
             node_index,
             hold,
@@ -194,7 +202,13 @@ async fn main() -> Result<()> {
         } => {
             println!(
                 "{}",
-                driver::copy_barrier(&serde_json::from_str(&cohort)?, node_index, hold, release)?
+                driver::copy_barrier(
+                    &serde_json::from_str(&cohort)?,
+                    node_index,
+                    hold,
+                    release,
+                    activation
+                )?
             );
         }
     }

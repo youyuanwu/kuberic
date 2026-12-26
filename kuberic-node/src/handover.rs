@@ -44,6 +44,40 @@ fn retained_request(state: &ra::EntityState) -> Result<&Configuration> {
     Ok(&completed.request)
 }
 
+// Only the original Primary waiting for the built replacement's ActivateReply.
+// Replaying this request asks fube for that reply, not another role change.
+fn activation_request(state: &ra::EntityState) -> Result<&Configuration> {
+    let pending = state.reconfiguration.as_ref().ok_or("missing activation")?;
+    let request = &pending.request;
+    let [primary, survivor, fresh] = request.replicas.0.as_slice() else {
+        return Err("unexpected activation membership".into());
+    };
+    if !state.fm_primary
+        || state.swap.is_some()
+        || state.phase != ra::Phase::Ready
+        || state.runtime.is_none()
+        || !pending.secondary_loss
+        || pending.stage != ra::ConfigurationStage::Activate
+        || pending.error != 0
+        || state.body.unit != request.unit
+        || state.intermediate_configuration.as_ref() != Some(request)
+        || state.configuration.as_ref() != Some(request)
+        || state.body.replica != *primary
+        || primary.current_role != NativeReplicaRole::Primary
+        || primary.previous_role != NativeReplicaRole::Primary
+        || survivor.current_role != NativeReplicaRole::Secondary
+        || survivor.previous_role != NativeReplicaRole::Secondary
+        || fresh.current_role != NativeReplicaRole::Secondary
+        || fresh.previous_role != NativeReplicaRole::Idle
+        || fresh.node.instance != 2
+        || pending.deactivated.as_slice() != std::slice::from_ref(&survivor.node)
+        || pending.activated.as_slice() != std::slice::from_ref(&survivor.node)
+    {
+        return Err("not the retained single-Secondary activation".into());
+    }
+    Ok(request)
+}
+
 // With no retained success, even an identical AddReplica can start BuildIdle.
 fn completed_build(remote: &ra::RemoteIdle, body: &AddReplica) -> bool {
     remote.target == body.replica.node
@@ -107,6 +141,7 @@ fn build_replay_needs_the_exact_terminal_success_even_for_an_opened_idle() {
 #[derive(Clone, Copy)]
 pub(super) enum Replay {
     Configuration,
+    Activation,
     Build,
 }
 
@@ -134,6 +169,15 @@ impl Handover {
         matches!(
             self,
             Self::Negotiating(_) | Self::Updated(_) | Self::Replay(_)
+        )
+    }
+
+    pub fn waiting_for_activation_replay(&self) -> bool {
+        matches!(
+            self,
+            Self::Negotiating(Replay::Activation)
+                | Self::Updated(Replay::Activation)
+                | Self::Replay(Replay::Activation)
         )
     }
 
@@ -192,20 +236,26 @@ impl Handover {
                 *self = Self::Active;
                 Ok(())
             }
-            (Self::Replay(Replay::Configuration), "DoReconfiguration") => {
+            (
+                Self::Replay(kind @ (Replay::Configuration | Replay::Activation)),
+                "DoReconfiguration",
+            ) => {
                 let (body, generation) =
                     decode_do_reconfiguration(&incoming.message).map_err(err)?;
                 let snapshot = node.snapshot(config.partition_id()?.guid.0);
                 let state = snapshot.committed.ok_or("missing Primary")?;
+                let request = match kind {
+                    Replay::Activation => activation_request(&state)?,
+                    _ => retained_request(&state)?,
+                };
                 if snapshot.fenced
                     || state.body.replica.current_role != NativeReplicaRole::Primary
-                    || retained_request(&state)? != &body.configuration
+                    || request != &body.configuration
                     || body.phase0_duration != i64::MAX
                     || generation != config.generation()?
                 {
                     return Err(
-                        "candidate request is not an exact replay of completed configuration"
-                            .into(),
+                        "candidate request is not an exact replay of retained configuration".into(),
                     );
                 }
                 *self = Self::Active;
@@ -247,6 +297,19 @@ impl Host {
                         }
                     }
                 }
+                // Adapter quiescence does not prove the application returned
+                // from its Secondary role callback.
+                if recovery.pending_admission.is_some() && self.config.node.identity.instance == 2 {
+                    let partition = self.config.partition_id().expect("validated partition");
+                    let snapshot = node.snapshot(partition.guid.0);
+                    if snapshot.committed.as_ref().is_some_and(|state| {
+                        state.reconfiguration.as_ref().is_some_and(|c| {
+                            c.stage == ra::ConfigurationStage::Secondary && c.error == 0
+                        })
+                    }) {
+                        return;
+                    }
+                }
                 let Handover::Requested(successor, recovery) = std::mem::take(&mut self.handover)
                 else {
                     unreachable!()
@@ -284,6 +347,9 @@ impl Host {
         let removed = recovery.removed.as_ref().map(|r| &r.termination.placement);
         let build = recovery.pending_build.as_deref();
         let idle = build.is_some_and(|p| p.replacement == self.config.node);
+        let activating = recovery.pending_admission.is_some()
+            && self.config.node.identity.id == recovery.expected.primary_node_id
+            && state.intermediate_configuration.is_some();
         let failover = state
             .swap
             .as_ref()
@@ -298,6 +364,8 @@ impl Host {
             {
                 return Err("build recovery requires the original opened Idle".into());
             }
+        } else if activating {
+            activation_request(&state)?;
         } else {
             let request = retained_request(&state)?;
             let lost = recovery
@@ -338,7 +406,7 @@ impl Host {
             || state.phase != ra::Phase::Ready
             || state.runtime.is_none()
             || (failover && removed.is_none() && build.is_none())
-            || state.intermediate_configuration.is_some()
+            || (!activating && state.intermediate_configuration.is_some())
             || state.body.unit.current.configuration != epoch
             || self.peers.iter().any(|p| {
                 let expected_live = Some(&p.placement) != removed;
@@ -376,6 +444,8 @@ impl Host {
         self.fm_loss = Some("negotiating successor FM".into());
         let replay = if build.is_some() {
             Replay::Build
+        } else if activating {
+            Replay::Activation
         } else {
             Replay::Configuration
         };

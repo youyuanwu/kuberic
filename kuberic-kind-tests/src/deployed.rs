@@ -348,7 +348,14 @@ pub async fn run(scenario: Scenario) -> Result<()> {
             {
                 let secondary = fixed_secondary || (scenario.secondary_first() && cycle == 0);
                 let missing = scenario.removed_slot() == Some(victim) && cycle == 0;
-                let interrupt_admission = scenario.interrupts_repair() && cycle == 0;
+                let activation = scenario == Scenario::ActivationFmRestart && cycle == 0;
+                let interrupt_admission =
+                    (scenario.interrupts_repair() && cycle == 0) || activation;
+                let admission_epoch = if activation {
+                    0x1_0000_0004
+                } else {
+                    0x2_0000_0004
+                };
                 let interrupt_build = scenario == Scenario::BuildFmRestart && cycle == 0;
                 let promoted_endpoint = format!(
                     "{}:{}",
@@ -397,6 +404,8 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                 let deadline = Instant::now() + Duration::from_secs(180);
                 let mut removal = None;
                 let mut admission: Option<kuberic_operator::KubericSetStatus> = None;
+                let mut arm_role = activation;
+                let mut release_role = activation;
                 let promoted = loop {
                     let current = sets.get(&name).await?;
                     let status = current.status.as_ref().context("failover status")?;
@@ -411,6 +420,24 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                             .native_authority
                             .as_ref()
                             .context("missing admission owner")?;
+                        if arm_role
+                            && status
+                                .cohort()
+                                .is_some_and(|c| c.bindings[victim] != cohort.bindings[victim])
+                        {
+                            ensure!(
+                                native.accepted.is_none()
+                                    && kuberic_api::restart_recovery(&current)?
+                                        .pending_build
+                                        .is_some(),
+                                "replacement missed the held copy"
+                            );
+                            println!(
+                                "{}",
+                                serde_json::json!({"event":"activation_bound","cohort":status.cohort(),"set_uid":uid})
+                            );
+                            arm_role = false;
+                        }
                         if let Some(before) = &admission {
                             let resumed_admission = interrupt_build
                                 && native.owner != *owner
@@ -448,6 +475,23 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                                                 == Some(0x2_0000_0004)))))),
                                     "unfenced admission takeover: {status:?}"
                                 );
+                                if release_role && status.phase == ControllerPhase::Recovering {
+                                    let service =
+                                        services.get(&resources::write_service_name(&name)).await?;
+                                    ensure!(
+                                        service.spec.context("client Service")?.selector
+                                            == Some(resources::disabled_selector(&current)?)
+                                            && status.configuration_epoch
+                                                == before.configuration_epoch
+                                            && native.accepted == original.accepted,
+                                        "activation takeover lost routing fence or intent"
+                                    );
+                                    println!(
+                                        "{}",
+                                        serde_json::json!({"event":"activation_release_ready","cohort":status.cohort(),"set_uid":uid})
+                                    );
+                                    release_role = false;
+                                }
                             }
                             if status.configuration_epoch == before.configuration_epoch {
                                 ensure!(
@@ -461,7 +505,8 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                             } else {
                                 ensure!(
                                     native.owner != *owner
-                                        && status.configuration_epoch == Some(0x2_0000_0004)
+                                        && !release_role
+                                        && status.configuration_epoch == Some(admission_epoch)
                                         && native.members.len() == 3
                                         && native.repair.is_none()
                                         && native.accepted.is_none()
@@ -488,7 +533,8 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                             && replay.expected.configuration_epoch == 0x2_0000_0003
                                     } else {
                                         replay.pending_admission.is_some()
-                                            && replay.expected.configuration_epoch == 0x2_0000_0004
+                                            && replay.expected.configuration_epoch
+                                                == admission_epoch
                                     },
                                 "unexpected repair admission"
                             );

@@ -229,25 +229,27 @@ replays the exact successful `AddReplica` after the old FM lost its result
 and before `admitRepair` was committed. [Completed admission with pending
 status](reconfiguration.md#completed-admission-with-pending-status) supports
 the first bound successor when all three native participants have completed
-T but its final status write was interrupted. Restart during active build
-or activation, after candidate redirection or multiple repairs, or during
-switchover or teardown remains unsupported.
+T but its final status write was interrupted. A separate
+[activation opt-in](reconfiguration.md#interrupted-secondary-activation)
+supports a first Secondary replacement while the original Primary lacks
+only its activation reply. Other intermediate stages, candidate redirection,
+multiple repairs, switchover and teardown remain unsupported.
 
 **Active copy: refusal qualified.** The original build can finish after
 disconnect but its unsent reply prevents Primary handover. Review the
 [narrow adapter proposal](validation.md#unsent-build-reply-at-handover)
 before changing fube. Do not relax quiescence in Kuberic.
 
-**Next: interrupt native activation.** Hold the replacement's role change
-after `admitRepair` is committed. Check the actual intermediate views and
-retained obligations after FM loss. Preserve C and T and keep routing
-disabled unless every participant proves the exact completed result.
+**Next: activation after Primary failover.** Qualify the promoted Primary's
+distinct retained swap, deactivation and repair history before allowing
+replay. Require the committed winner and its original endpoint, without a
+new GetLSN round. Do not relax the original-Primary checks for this case.
 
 ## Later phases
 
 | Phase | Start only after | Required result |
 |---|---|---|
-| 5 (remaining). FM restart | Verified observation/replay for each additional cut | Recover active copy or incomplete activation without duplicating work or reallocating the successor. |
+| 5 (remaining). FM restart | Verified observation/replay for each additional cut | Recover active copy or activation after promotion without duplicating work or reallocating the successor. |
 | 6. Advanced failures | Phase 5 and explicit fencing and supersession rules | Qualify partitions, stale reads, coordinator loss during swap and combined failures against the [interruption matrix](validation.md#interruption-matrix). |
 | 7. Persistent applications | Phase 5 and a provider-specific [recovery evidence contract](reconstruction.md#persistent-applications-are-a-separate-contract) | Validate exclusive storage ownership, history and copy state before rejoin. Do not infer RA authority from a checkpoint. |
 

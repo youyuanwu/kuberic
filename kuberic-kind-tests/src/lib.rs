@@ -21,6 +21,7 @@ pub enum Scenario {
     RemovedPrimaryFmRestart,
     BuildFmRestart,
     ActiveCopyFmRestart,
+    ActivationFmRestart,
     AdmissionFmRestart,
     SecondaryAppRepair,
     CopyHeldSecondaryRepair,
@@ -31,6 +32,7 @@ impl Scenario {
     fn restarts_fm(self) -> bool {
         self == Self::HealthyFmRestart
             || self == Self::ActiveCopyFmRestart
+            || self == Self::ActivationFmRestart
             || self.interrupts_repair()
             || self.removed_slot().is_some()
             || self.restart_after_repair()
@@ -54,6 +56,7 @@ impl Scenario {
             Self::SecondaryRepairedFmRestart
                 | Self::RemovedSecondaryFmRestart
                 | Self::ActiveCopyFmRestart
+                | Self::ActivationFmRestart
         )
     }
 
@@ -83,6 +86,7 @@ impl Scenario {
             Self::RemovedPrimaryFmRestart => "removed-primary-fm-restart",
             Self::BuildFmRestart => "build-fm-restart",
             Self::ActiveCopyFmRestart => "active-copy-fm-restart",
+            Self::ActivationFmRestart => "activation-fm-restart",
             Self::AdmissionFmRestart => "admission-fm-restart",
             Self::SecondaryAppRepair => "secondary-app-repair",
             Self::CopyHeldSecondaryRepair => "copy-held-secondary-repair",

@@ -107,6 +107,22 @@ by the Primary. Routing stays disabled during recovery until the reconciler
 commits the three-member result. A running copy, an Idle replica or an
 incomplete activation cannot satisfy [this contract](../docs/replica-manager/reconfiguration.md#completed-admission-with-pending-status).
 
+## Restart during Secondary activation
+
+`--experimental-activation-restart` extends `--experimental-admission-restart`
+and requires that flag and its prerequisites. It covers one additional
+case: the first **Secondary** replacement has finished copy, `admitRepair`
+is committed, and the original Primary is waiting only for the replacement's
+activation acknowledgement. Do not use it to resume an election, a build
+or activation after Primary failover.
+
+The replacement must finish its existing application role callback before
+uploading its configuration. The successor checks both completed Secondary
+views and the Primary's intermediate view, then replays the same admission.
+Routing stays disabled until the final native reply and parent status commit.
+Missing, failed or conflicting evidence blocks recovery. See the
+[activation protocol](../docs/replica-manager/reconfiguration.md#interrupted-secondary-activation).
+
 ## Fixed-Node lifecycle
 
 Before new client publication, the reconciler commits the native-completed

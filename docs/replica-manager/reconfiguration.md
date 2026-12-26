@@ -259,6 +259,43 @@ already bound. The new owner must not infer that T ran from the binding.
    The FM remains `Recovering` until acceptance; publication follows the
    normal current-owner and epoch checks.
 
+### Interrupted Secondary activation
+
+The [activation opt-in](../../kuberic-operator/README.md#restart-during-secondary-activation)
+extends pending admission for the first replacement of a lost Secondary.
+C still names the two original voters. T is the same-Primary `admitRepair`
+for the bound replacement. No additional epoch, replica ID, checkpoint or
+Kubernetes record is allocated.
+
+1. The original Primary must retain the exact P/P, S/S, I/S request at
+   `Activate`, with the same intermediate configuration, no error or swap,
+   and only the surviving Secondary in both its deactivated and activated
+   sets. The replacement's `ActivateReply` is the only missing reply.
+   Its local role can already say Secondary while its application callback
+   is pending. Neither that label nor adapter quiescence proves completion.
+2. Keep client routing disabled. The [Node](../../kuberic-node/src/handover.rs)
+   waits for the replacement's original callback and peer obligations to
+   drain before handover. The Primary can negotiate generation two while
+   still at `Activate`, but holds incoming peer work until the exact
+   successor replay. Delayed traffic remains subject to native generation
+   checks; old replies are not relabelled for the successor.
+3. Both Secondaries must upload matching **completed** configurations at
+   T's epoch. The [FM](../../kuberic-fm/src/recovery.rs) reconstructs the
+   canonical request from each. Compare the Primary's intermediate LFUM
+   directly to that request, including previous and current epochs, roles,
+   identities, endpoints and service. Intermediate roles must equal the
+   target roles. Never treat this upload as a completed configuration.
+4. Recheck the Primary's retained request and stage before delivering the
+   identical `DoReconfiguration`. The [RA](../../fube/crates/libs/fube-ra/src/reconfiguration.rs)
+   sends `Activate` only to the missing participant. Its completed RA
+   returns the retained reply. Require the Primary's final successful
+   `DoReconfigurationReply` and the normal admission status CAS before
+   publishing the result. No new `AddReplica` or election is involved.
+
+Without the additional flag, an intermediate Primary is rejected. Missing
+participants, callback failure or timeout, other incomplete stages and a
+promoted Primary with pending activation remain unsupported.
+
 ### Remaining recovery cuts
 
 The [existing handover proposal](../operator-restart-design.md#6-recovery-is-normal-reconciliation-after-ownership-handover)

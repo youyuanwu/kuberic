@@ -149,6 +149,7 @@ impl ReservedListener {
 /// join this owner; dropping an observer is not a physical cleanup receipt.
 #[must_use]
 pub struct ProcessFm {
+    resume_activation: bool,
     admission: BackendAdmission,
     session: Mutex<Option<Session>>,
     listener: Mutex<Option<ReservedListener>>,
@@ -165,12 +166,18 @@ impl Default for ProcessFm {
 impl ProcessFm {
     pub fn new() -> Self {
         Self {
+            resume_activation: false,
             admission: BackendAdmission::default(),
             session: Mutex::new(None),
             listener: Mutex::new(None),
             holder_id: uuid::Uuid::new_v4(),
             notify: std::sync::Arc::new(|| Ok(())),
         }
+    }
+
+    pub(crate) fn with_activation_restart(mut self, enabled: bool) -> Self {
+        self.resume_activation = enabled;
+        self
     }
 
     pub fn with_listener(listener: impl Into<ListenerBinding>) -> Self {
@@ -668,6 +675,7 @@ impl ProcessFm {
             },
             requests,
             kuberic_fm::NativeControl {
+                resume_activation: self.resume_activation,
                 recovery,
                 pair_events: cohort
                     .allocation

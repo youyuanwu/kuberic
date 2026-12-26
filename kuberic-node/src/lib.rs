@@ -89,6 +89,7 @@ struct Host {
     fm: Option<Link>,
     fm_incoming: Option<Incoming>,
     add_replica_submissions: u64,
+    activate_submissions: u64,
     fm_loss: Option<String>,
     node: Option<Node>,
     store: Option<Arc<Store>>,
@@ -172,6 +173,7 @@ impl Host {
             fm: None,
             fm_incoming: None,
             add_replica_submissions: 0,
+            activate_submissions: 0,
             fm_loss: None,
             node: None,
             store: None,
@@ -313,8 +315,12 @@ impl Host {
             "error": self.error.as_deref().or(self.control_error()), "cleanup": outcome,
         });
         if let (Some(node), Some(state)) = (&self.node, state) {
+            if let Some(configuration) = &state.reconfiguration {
+                status["activation_acks"] = configuration.activated.len().into();
+            }
             status["fm_quiescent"] = self.adapter.fm_quiescent(node).into();
             status["add_replica_submissions"] = self.add_replica_submissions.into();
+            status["activate_submissions"] = self.activate_submissions.into();
             status["remote_builds"] = state.remote_idles.iter().filter_map(|remote| {
                 let request = remote.fm_request.as_ref()?;
                 if request.unit != state.body.unit {
@@ -568,7 +574,13 @@ impl Host {
         if control_unknown && !stopping {
             return Ok(());
         }
+        // Do not let a delayed ActivateReply advance the intermediate Primary
+        // before the successor has checked both completed Secondary inventories.
+        let hold_peers = self.handover.waiting_for_activation_replay();
         for peer in &mut self.peers {
+            if hold_peers {
+                break;
+            }
             let Some(link) = peer.link.as_ref().filter(|link| Self::live(link)) else {
                 continue;
             };
@@ -610,6 +622,9 @@ impl Host {
                     stopping,
                 )? {
                     Some(id) => {
+                        if incoming.action()? == "Activate" {
+                            self.activate_submissions = self.activate_submissions.saturating_add(1);
+                        }
                         self.adapter.track_peer_command(id)?;
                     }
                     None => peer.incoming = Some(incoming),
