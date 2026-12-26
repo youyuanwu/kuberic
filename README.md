@@ -58,6 +58,9 @@ FM authority on KubericSet, watch-driven reconciliation and native recovery;
 it does not change current restart support.
 The [move-forward proposal](docs/move-forward-proposal.md) sequences Kuberic's
 own FM-core and durable-reconciler work, with explicit fube recovery gates.
+The [replica manager proposal](docs/replica-manager/README.md) explores an
+alternative: the RA host and application run as separate processes, but the
+FM replaces them together without a persistent local RA store.
 
 ## Build and basic tests
 

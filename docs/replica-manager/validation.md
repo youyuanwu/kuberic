@@ -1,0 +1,159 @@
+# Failure scenarios and adoption gates
+
+[Design guide](README.md) | [Reconfiguration protocol](reconfiguration.md)
+
+These are proposed acceptance tests, **not results**. Start with real
+processes and one volatile 3/2 partition, no persistent volumes or recovery
+files. Repeat the supported journeys under Kubernetes with actual Pod
+replacement. Observe client results, exact native identities, installed
+epochs, copy completion and committed status, not just Pod readiness.
+
+## Test infrastructure
+
+Extend [kuberic-tests](../../kuberic-tests/) rather than adding another
+cluster simulator. Borrow the [archived PoC's scenario approach](../../archive/docs/features/kuberic/in-process-testing.md#scenario-ownership):
+drive production code to observable milestones, keep references to old
+incarnations for stale-work tests and bound waits with deadlines. Keep real
+process boundaries where a crash or an IPC failure is part of the claim.
+
+| Layer | Harness | Evidence |
+|---|---|---|
+| Local decision tests | [FM reconciliation](../../kuberic-tests/tests/reconciliation.rs) | Loss orderings, authority changes, duplicate and stale inputs, safe refusal |
+| Local wire tests | [Loopback channels](../../kuberic-tests/tests/wire.rs) | Native framing, correlation and disconnects; scripted replies do not prove RA selection |
+| Local process tests | [FM cluster](../../kuberic-tests/src/process/fm.rs) and [safety tests](../../kuberic-tests/tests/processes/safety.rs) | Real FM, three RA hosts and three application children; observe native replication, process exit, copy and client results |
+| Local controller tests | [Mock API with real processes](../../kuberic-tests/tests/processes/controller.rs) | Production reconciliation and FM decisions against simulated Pod, status and Service objects |
+| Deployment qualification | [Owned KinD cluster](../../kuberic-kind-tests/README.md) | Kubelet and container behavior, projected credentials, RBAC enforcement, watches, Pod replacement and network routing |
+
+The [fixture builder](../../kuberic-tests/src/process.rs) builds the FM,
+Node host and pinned fube sample automatically. Use loopback sockets,
+per-run temporary directories and owned process handles. Run the
+[local Cargo commands](implementation-plan.md#validation-commands) during
+development. No image build or cluster setup is part of the local loop.
+
+### What the harness may control
+
+- Inject failure into an exact owned host or child. Observe both exits and
+  process-group cleanup independently. Withhold or delay evidence to test
+  refusal; never synthesize success from a missing PID or a timeout.
+- Launch a replacement only from the assignment produced by the code under
+  test. Use fresh directories and bindings. Retain old handles and collect
+  per-incarnation diagnostics on timeout. The harness must not choose the
+  next Primary, advance epochs or decide when a replica may vote.
+- Use existing copy barriers and process pause/resume helpers. Pausing an
+  entire application cannot prove selection among responsive survivors.
+  Keep the unequal-progress case open until real GetLSN results demonstrate it.
+
+### Where local evidence ends
+
+The [mock Pod supervisor](../../kuberic-tests/src/process/controller.rs)
+launches Node hosts directly and disables their direct Kubernetes authority
+observer. Exercise [authority watches](../../kuberic-tests/tests/node_authority.rs)
+and [access rules](../../kuberic-tests/tests/node_access.rs) separately.
+Mock routing assertions inspect desired objects, not actual packet delivery.
+Local reaping cannot certify container teardown. Only phase 4b qualifies
+these deployed paths; lack of a cluster must not silently count as a pass.
+
+## First milestone: one confirmed loss
+
+1. Bootstrap A.1, B.1 and C.1. Commit a client write and record its value.
+   Kill the application, then in a separate run kill the RA host. Exercise
+   both Primary and Secondary loss without a final report. Also deliver a
+   valid dropped report before EOF, lose its reply, and deliver termination
+   proof first in another run. Require one accepted loss and no FM restart
+   in every [event ordering](reconfiguration.md#one-decision-regardless-of-event-order).
+2. Verify both processes and their descendants stop. No local application
+   restart, synthetic deletion ACK or successful normal cleanup claim is
+   allowed. Withhold termination evidence and require refusal.
+3. Verify both surviving pairs keep their identities and can execute native
+   work. Reconfigure, read the acknowledged value and commit another write.
+   For Secondary loss, verify the same Primary remains selected.
+4. Bind the new pair, hold copy incomplete and verify it cannot vote or
+   satisfy an old quorum. Release copy, complete admission and verify three
+   current replicas. Replay traffic from the retired pair and require
+   rejection. Promote a rebuilt replica in a subsequent qualified journey
+   and check data rather than only membership.
+5. In the standalone process harness, shut down and verify all owned
+   processes are reaped. In the controller journeys, delete the parent and
+   verify complete teardown. Repeat with deletion between the retirement
+   commit and old Pod finalizer release. Require no stranded finalizer,
+   fabricated clean receipt or successor creation after deletion is observed.
+
+### Required variant: responsive survivors with unequal progress
+
+Use the same history and a retained log sufficient for catch-up. Let A.1
+and C.1 acknowledge X while B.1 is behind. Confirm the difference at the
+real GetLSN boundary: B.1 must answer, not remain paused. Kill only A.1
+and arrange for the FM to nominate B.1 first.
+
+Require B.1's RA to recommend C.1 without promoting B.1. Verify that the
+operator commits the redirected intent before dispatch, C.1 completes native
+reconfiguration and serves X, and B.1 catches up. Continue through repair
+and teardown. A scripted recommendation or equal progress at election time
+does not exercise this case.
+
+## Implementation backlog
+
+These are integration gaps relative to the proposed profile, not regressions
+in the current fixed-Node profile or evidence that an RA store is required.
+
+- [ ] **Kuberic FM:** isolate loss to one pair. Today's [FM state](../../kuberic-fm/src/state.rs)
+  accepts a matched application-loss report from a surviving Node but treats
+  a premature disconnect as terminal. The [driver](../../kuberic-fm/src/runtime.rs)
+  also propagates reply failures and closes all links on exit. Adapt both
+  paths; fube's [confirmed NodeDown model](../../fube/crates/tools/fube-cluster/src/tests/restart.rs)
+  already distinguishes transport uncertainty from proven loss.
+- [ ] **Kuberic operator:** implement [abnormal retirement](lifetime.md#abnormal-retirement)
+  for the new profile. The [planner](../../kuberic-operator/src/plan.rs) uses
+  fixed Pod names and rejects failed originals. [Teardown](../../kuberic-operator/src/teardown.rs)
+  requires all original clean receipts. Keep [existing refusal tests](../../kuberic-tests/tests/teardown.rs)
+  for the current profile; test UID-fenced release and parent deletion separately.
+- [ ] **Kuberic integration tests:** qualify the unequal-progress variant.
+  Fube [models history-aware redirection](../../fube/crates/libs/fube-ra/tests/entity.rs),
+  but its [restart journey](../../fube/crates/tools/fube-cluster/src/tests/restart.rs)
+  waits for both Secondaries to apply X. Kuberic's [redirection tests](../../README.md#failover-candidate-redirection-scripted-qualification)
+  inject the recommendation. No fube algorithm defect is established; first
+  determine whether the fixture can hold back replication without stopping
+  progress queries.
+
+## Interruption matrix
+
+Inject each failure before and after the named boundary. A safe refusal
+must retain accepted authority and explain the missing evidence. It is not
+a successful availability test.
+
+| Interruption | Required outcome |
+|---|---|
+| Child launch, parent exit or application exit during registration | Neither an orphan nor a second child may serve. No unverified launch is admitted. |
+| RA drive loop blocked, IPC thread still running | Lease renewal stops on the health deadline; check this separately from stopping the entire host. |
+| Bootstrap after allocation, before first C | Resume only the exact bootstrap or block. No second initial Primary. |
+| FM status write commits but response is lost | Reread and reuse the exact accepted epoch and identities. No duplicate allocation. |
+| Peer connection lost, old process alive | Keep unaffected links usable. No inference of death or permission to rebind. |
+| Build completes but reply is lost | Require matching replay or observation before admitting that Idle; a new Idle cannot inherit completion. |
+| Replacement fails before admission | Do not count its vote or reuse its identity. Block further allocation until retirement and a new allocation fence are defined. |
+| B.1 loses volatile state after A.1+B.1 acknowledge X; A.1 then disappears | B.2+C.1 must not elect a Primary or claim X survived. |
+| FM dies after promotion, before C is committed | Recover the exact result from original participants or block. A role label alone is insufficient. |
+| One pair dies and FM restarts before repair | Fence old FM sessions, account for the absent binding and resume with original survivors or block. No dependency on a dead RA's ACK. |
+| Coordinator dies during demotion, GetLSN, catch-up, deactivation, activation or final reply | Test each stage separately, then with FM restart. No rollback to C, blind epoch advance or reuse of a lost vote. |
+| Lagging Secondary is force-closed during handoff | No all-up completion is invented. Retire the pair only under a validated down-member result. |
+| Delete races with crash | Distinguish actual native deletion, abnormal termination and normal cleanup; do not clear finalizers on absence. |
+
+## Gates beyond confirmed loss
+
+- **Network partition:** keep the old Primary reachable by a direct client.
+  Verify no conflicting commits and no stale reads presented as current after
+  takeover. Withhold one required survivor response and require refusal.
+- **FM takeover:** leave the old control connection open. Verify stale effects
+  and late completions cannot mutate newer authority. Exercise a missing
+  participant as well as the original all-live case.
+- **Interrupted handoff:** prove safe continuation or supersession for each
+  supported stage. Demonstrate preservation of acknowledged writes under
+  delayed replies and divergent progress. Keep unproven stages explicitly
+  blocked, even if all three Pod names are visible again.
+- **Persistent reopen:** establish the [recovery evidence contract](reconstruction.md#persistent-applications-are-a-separate-contract)
+  for mismatched storage, interrupted copy and divergent histories before
+  counting any recovered vote.
+
+For each blocked case, identify the missing fact and its last reliable
+source. Prefer a protocol observation or safe supersession. Add a durable
+FM receipt only if its timing closes the demonstrated crash window. Do not
+introduce a remote copy of RA state by default.

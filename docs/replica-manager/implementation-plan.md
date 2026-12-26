@@ -1,0 +1,188 @@
+# Implementation plan: disposable replica pairs
+
+[Design guide](README.md) | [Validation and backlog](validation.md)
+
+**Build on today's Kuberic. Keep fube unchanged for the initial work.**
+Use the existing FM, Node host, operator and test harness. The first question
+to answer is whether two surviving RA/application pairs can preserve an
+acknowledged write, reconfigure and admit a fresh third pair without any
+local RA recovery data. Prove this with Linux processes before extending
+the Kubernetes API.
+
+This is a proposed sequence, not a statement of current support. Keep the
+completed FM proposal/acceptance, status CAS, discovery and observer work
+from the [earlier plan](../move-forward-proposal.md). Defer its remaining
+all-original-Node takeover work: a dead pair cannot participate in handover.
+Do not revive the archived runtime or introduce a second FM.
+
+## Initial scope and constraints
+
+- **No container runtime or Kubernetes cluster for phases 0-3.** Use the
+  [existing Linux test infrastructure](validation.md#test-infrastructure)
+  for the full local recovery journey. A developer must be able to reproduce
+  a failure with Cargo, the pinned submodule and ordinary user permissions.
+  Do not require a kubeconfig, a native SF installation or privileged
+  network setup. Keep KinD tests separate from the default test run.
+- Keep [fube](../../fube/) at `667565267f1438e25f47dab834b7d9887159c93b`
+  through the local and Kubernetes milestones (phases 0-4). Use its public
+  libraries without local patches, vendored copies or changes to its test app.
+  The [fube-cluster Node lifecycle](../../fube/crates/tools/fube-cluster/src/fm/node_lifecycle.rs)
+  is a reference, not a dependency on its private manager or filesystem.
+- One volatile partition, three logical placements, write quorum two.
+  Start from stable membership with a live FM, one confirmed failed pair
+  and two eligible survivors. Repeat only after full repair.
+- Keep Hosting, RAP IPC, RA orchestration and the replicator. The operator
+  remains the sole durable authority writer. No per-replica CRD, PVC or
+  persisted RA journal. Disposable runtime directories are allowed.
+- Gate the new lifetime model explicitly for fresh deployments. Preserve
+  the existing fixed-Node profile and its tests during development. Do not
+  silently reinterpret version 1 bindings or mix the two repair policies
+  in one deployment. Retire the old policy only after a separate parity
+  decision.
+
+**Accept reduced availability, not weaker correctness.** Block on unverified
+termination, insufficient history, ambiguous completion or another failure
+during repair. Keep accepted intent and report the missing evidence. Do not
+turn a timeout into a fence, count an empty replacement as a survivor or
+lower quorum to make a test pass.
+
+## Delivery sequence
+
+### 0. Establish identity and the regression baseline
+
+Separate a stable placement from its current Node instance, replica ID and
+instance, process session and eventual Pod binding. Trace their use through
+[FM state](../../kuberic-fm/src/state.rs), [Node configuration](../../kuberic-node/src/config.rs)
+and [authority validation](../../kuberic-api/src/authority.rs). Keep the
+three-placement bound. Replace assumptions about permanent identity only
+where the following steps need it.
+
+Use the [process cluster](../../kuberic-tests/src/process/fm.rs) as the
+starting point. Record each owned host, child and incarnation before fault
+injection. Keep the existing application-only crash test as a regression
+baseline, not as proof of whole-pair recovery.
+
+**Exit:** existing bootstrap, application-only repair, failover and teardown
+tests pass. The new profile can distinguish A.1 from A.2 at the same
+placement and reject a delayed A.1 report without rejecting A.2.
+
+### 1. Make loss of either process terminal for the pair
+
+Implement the [lifetime contract](lifetime.md) in the
+[Node drive loop](../../kuberic-node/src/lib.rs) and
+[supervisor](../../kuberic-operator/src/node.rs). Use the existing
+[parent-death setup](../../fube/crates/libs/fube-local-host/src/process.rs)
+and [child-exit observation](../../fube/crates/libs/fube-hosting/src/local.rs).
+Stop admission on unexpected child exit and terminate the host instead of
+letting a surviving RA activate another application.
+
+**Exit:** kill each process separately, including during registration.
+Neither leaves a serving child, a reused RA nor a successful normal cleanup
+receipt. Test a wedged RA loop separately; if the Hosting lease can still
+renew, leave stall recovery unqualified rather than treating it as a crash.
+
+### 2. Keep the FM and survivors alive after one confirmed loss
+
+Change the [FM driver](../../kuberic-fm/src/runtime.rs) and policy together.
+Correlate report, disconnect, failed reply and trusted termination evidence
+as [one loss decision](reconfiguration.md#one-decision-regardless-of-event-order).
+For local tests use the process owner's verified exit and containment
+evidence, not a fabricated RA report. Isolate peer-link failure on surviving
+Nodes. Reuse existing reconfiguration, candidate redirection and exact
+completion checks; do not send a mandatory deletion request to a dead RA.
+
+**Exit:** withhold termination proof and require refusal. Then confirm loss
+and demonstrate native reconfiguration with the same FM and two original
+survivors. Read the last acknowledged value and commit another write.
+Secondary loss must not move the Primary. Vary observation order and lose
+the final reply to the failed pair.
+
+### 3. Restore three replicas without restoring an RA
+
+Allocate fresh identities once. After completed survivor removal, rebind
+the exact predecessor in RA, transport targets and ingress. Follow
+[fube's peer replacement ordering](../../fube/crates/tools/fube-cluster/src/node/peers.rs)
+using [Node](../../fube/crates/libs/fube-node/src/local.rs),
+[Targets](../../fube/crates/libs/fube-node/src/control/wire/targets.rs) and
+[adapter](../../fube/crates/libs/fube-node/src/control/mod.rs) APIs. Start
+the replacement with empty inventory and drive the existing
+[Idle build and admission protocol](reconstruction.md#cold-start-and-admission).
+
+**Local proof:** extend the [real-process journeys](../../kuberic-tests/tests/processes/fm.rs).
+Hold copy, prove the Idle cannot vote, then release it and complete admission.
+Reject stale predecessor traffic, fail over to a rebuilt member on a later
+cycle and tear down. Include the [responsive unequal-progress case](validation.md#required-variant-responsive-survivors-with-unequal-progress).
+A scripted recommendation does not qualify this case. If the fixture cannot
+produce it, record the missing test capability and keep the milestone partial.
+
+### 4. Run the same recovery through Kubernetes
+
+**4a. Local controller integration.** Introduce the [versioned pair bindings
+and commit points](authority.md) in the existing API and reconciler. Extend
+the [mock Pod supervisor](../../kuberic-tests/src/process/controller.rs) to
+observe unexpected exits and start a new pair for a new Pod UID. Drive the
+production reconciler and FM against the mock API. Test status conflicts,
+lost write responses, [abnormal retirement](lifetime.md#abnormal-retirement),
+same-name replacement and parent deletion during repair. Preserve normal
+cleanup checks for live pairs. This stage still requires no Docker or KinD.
+
+**4b. Kubernetes qualification.** Reproduce phase 3 in an
+[owned KinD cluster](../../kuberic-kind-tests/README.md). Replace local
+process evidence with actual container termination observations. Verify
+PID namespace containment, Node-side API access and real Service routing.
+Verify a new Pod UID, unchanged survivor identities, data continuity through
+the Primary Service, and complete finalizer-driven teardown. If the platform
+cannot prove termination of the exact pair, stop at the local proof; Pod
+absence is not an acceptable substitute.
+
+## Later phases
+
+| Phase | Start only after | Required result |
+|---|---|---|
+| 5. FM restart | Phase 4 and a verified observation/replay contract | Recover with healthy membership first, then a missing pair, then interrupted build or admission. Fence the old FM without changing accepted intent. |
+| 6. Advanced failures | Phase 5 and explicit fencing and supersession rules | Qualify partitions, stale reads, coordinator loss during swap and combined failures against the [interruption matrix](validation.md#interruption-matrix). |
+| 7. Persistent applications | Phase 5 and a provider-specific [recovery evidence contract](reconstruction.md#persistent-applications-are-a-separate-contract) | Validate exclusive storage ownership, history and copy state before rejoin. Do not infer RA authority from a checkpoint. |
+
+Phases 6 and 7 are separate investigations. Neither is a prerequisite for
+the initial volatile proof.
+
+## When to propose a fube change
+
+Keep deployment policy, failure evidence, identity allocation and CRD writes
+in Kuberic. A missing integration test is not by itself a defect in fube.
+For example, the [control adapter](../../fube/crates/libs/fube-node/src/control/mod.rs)
+currently retains up to 64 retired peer identities. Qualify bounded cycles
+only; do not drop stale-message fences to claim unlimited replacement.
+
+1. Reproduce the problem on the pinned revision with the smallest failing
+   journey. Record the phase, identities, expected SF behavior, actual
+   outcome and relevant API or validation guard in the
+   [implementation backlog](validation.md#implementation-backlog).
+2. Check whether existing public APIs and Kuberic policy can resolve it
+   without weakening native checks. If not, mark the affected case blocked
+   or explicitly unsupported. Continue independent work.
+3. Propose the smallest Kubernetes-independent upstream change, its
+   compatibility impact and a regression test. Distinguish a test-fixture
+   capability from a production protocol change. Review the proposal before
+   changing fube or its pin; rerun the blocked journey after any approved
+   update.
+
+## Validation commands
+
+Run the relevant suite for each change. These commands exercise the existing
+harnesses; the new scenarios above must be added before claiming coverage.
+
+```sh
+# Local: FM policy and native channels with scripted peers
+cargo test --locked -p kuberic-tests --test reconciliation --test wire
+
+# Local: real processes, including the mock-API controller journeys
+cargo test --locked -p kuberic-tests --test processes
+
+# Local: authority, access, controller and teardown
+cargo test --locked -p kuberic-tests --test schema --test node_authority --test node_access
+cargo test --locked -p kuberic-tests --test controller --test operator --test teardown
+
+# Phase 4b only: after the owned-cluster setup in kuberic-kind-tests/README.md
+just kind-test
+```

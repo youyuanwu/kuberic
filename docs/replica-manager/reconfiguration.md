@@ -1,0 +1,150 @@
+# Reconfiguration and recovery
+
+[Design guide](README.md) | [FM authority](authority.md) | [Validation](validation.md)
+
+The **FM** decides what transition may run. The **RAs** determine how far it
+has progressed and execute the SF protocol. The **replicator** enforces the
+data path. None can replace the other two. In particular, writing a target
+Primary to Kubernetes cannot fence a writer.
+
+## One confirmed failure from stable membership
+
+Today's [FM loss path](../../kuberic-fm/src/state.rs) expects a connected
+original Node to report application loss. A disconnected Node blocks it.
+With shared fate that reporter may be dead. Accept a distinct
+[pair termination observation](lifetime.md#what-the-fm-can-conclude)
+instead of synthesizing `ReplicaUp` or waiting for deletion ACKs from the
+dead RA. Preserve the predecessor identity, including when the Pod is gone.
+
+### One decision regardless of event order
+
+For this profile, correlate observations by parent UID, partition and exact
+pair binding, not by connection or Pod name. Validate reports against the
+membership in which the pair participated. The three inputs are not three
+independent ways to start failover:
+
+| First observation | FM action |
+|---|---|
+| RA reports its dropped application before exiting | Record the report as evidence, not authority to replace the pair. Do not require delivery of a reply to continue. |
+| EOF or failed send to that pair | Mark that link unavailable, preserve the FM and survivor links, and seek termination evidence. Do not promote on transport failure. |
+| Verified termination of the bound pair | Propose loss against the exact C without waiting for a report or EOF. |
+
+Only the operator's CAS accepting that loss starts the transition. A late
+report, failed ACK or duplicate termination observation cannot start a
+second loss, reset a deadline or cancel accepted work. Reject stale evidence
+after rebinding. This exception is local to the failed link; conflicting
+identity or uncertain survivor authority still blocks progress.
+
+### Survivor reconfiguration
+
+1. The operator commits the loss transition against C. For Primary loss,
+   nominate a surviving candidate. For Secondary loss, retain the Primary
+   and remove the lost member without an unnecessary role change.
+2. The surviving RAs drive native reconfiguration. In a failover they
+   collect actual GetLSN results, validate deactivation history and check
+   previous and current configuration quorums separately. If the candidate
+   changes, the FM commits the new decision before retrying. A maximum LSN
+   alone is not an election algorithm.
+3. Wait for the required catch-up, deactivation, activation and final RAP
+   completion. Validate the exact final configuration before advancing C.
+   Do not use a service endpoint, generation ACK or inventory as a substitute.
+4. Complete [abnormal retirement](lifetime.md#abnormal-retirement) before
+   reusing the Pod name. [Build a fresh pair](reconstruction.md#cold-start-and-admission).
+   The old incarnation never rejoins the control or replication mesh.
+
+**Survivors must remain operable.** The current [Node host](../../kuberic-node/src/lib.rs)
+treats a lost peer as control uncertainty. Isolate failure to that peer,
+retain the FM and healthy links, and support an authorized replacement
+listener. Drain outstanding work before
+[replacing the peer](../../fube/crates/libs/fube-ra/src/peer.rs). Update RA,
+transport targets and connection state consistently; a partial rebind must
+not admit either identity twice. Follow the ordering in
+[fube-cluster's peer replacement](../../fube/crates/tools/fube-cluster/src/node/peers.rs),
+not its private local files or supervisor protocol.
+
+## Unreachable is not terminated
+
+The first profile blocks takeover without confirmed termination. A later
+partition-tolerant profile must separate **permission to establish a fence**
+from **permission to promote**. Requiring the fence before sending any
+epoch-raising work would prevent the protocol from establishing it.
+
+For a stable A/B/C configuration with A isolated:
+
+1. Suspicion can justify committing a proposed transition, not declaring A
+   physically dead. Permit only operations that establish the successor
+   epoch and obtain progress. Today's [failover validation](../../fube/crates/libs/fube-ra/src/swap.rs)
+   expects a dropped predecessor. Define a valid native path for suspected
+   loss and a barrier before promotion; do not falsify that field.
+2. B and C must each install the epoch before reporting progress. The
+   [RAP update-and-query path](../../fube/crates/libs/fube-runtime/src/stateful_reconfiguration.rs)
+   and [rejection of old replication epochs](../../fube/crates/libs/fube-data/src/secondary_replicator.rs)
+   are building blocks. Fencing only B leaves A+C able to commit. Fencing
+   both intersects every old two-member write quorum. Account for in-flight
+   acknowledgments and preserve the committed prefix before granting access.
+3. Require the actual SF history and quorum checks for both configurations,
+   not a generic count of reachable Pods. No new writer if either check
+   fails. A protocol fence does not prove the old container exited.
+
+**Read safety is separate.** A [stable Primary can retain read access](../../fube/crates/libs/fube-runtime/src/read_write_status.rs)
+without write quorum. Its local Hosting lease can remain healthy during
+isolation. For this proposal, do not advertise safe failover while a reachable
+former Primary can return stale data as current. Until a read barrier or
+distributed serving lease is qualified, require confirmed termination or
+verified read-access revocation on the old Primary before the successor
+accepts writes. Test direct clients, not just the Kubernetes Service.
+
+## FM restart with surviving RAs
+
+The [existing handover proposal](../operator-restart-design.md#6-recovery-is-normal-reconciliation-after-ownership-handover)
+requires all three original Nodes. It cannot recover if one pair is dead
+and only the new FM can replace it. The proposed extension must:
+
+1. Claim a new FM owner by CAS without changing C, T or a pending allocation.
+   Fence the old control session on each participating survivor, even if
+   the old TCP connection is still open. Reject stale control generations
+   independently of replication epochs.
+2. Account for every absent binding. For the initial combined-failure case,
+   require confirmed termination of the missing pair and admission of both
+   exact survivors. A majority of connections alone does not authorize a
+   takeover. A returning predecessor must revalidate ownership before doing
+   work and cannot join as its replacement.
+3. Obtain configuration-bound evidence, then reconcile T. If the exact result
+   is replayable, commit it once. If still running, continue or retry only
+   native-approved work. If uncertain, preserve C/T and block. Do not issue
+   a new epoch merely because the operator restarted.
+
+This needs a **read-only observation or replay contract** from fube, not a
+new FM implementation of peer GetLSN. Require exact identity and generation,
+installed previous/intermediate/current configurations, local role and access,
+deactivation history, role-correct progress, pending operation and any
+retained terminal result. Reject stale or incoherent snapshots. A query
+must not advance the epoch. Peer GetLSN can mutate state and is restricted
+to admitted peers. The [existing reconstruction requirements](../operator-restart-state.md#5-reconstruction-contract-required-from-fube)
+also explain why current inventory alone cannot recreate a frozen request.
+
+## Losing the coordinator during a planned swap
+
+Suppose the completed configuration names A.1 as Primary and T targets B.1.
+A.1 demotes, B.1 catches up, C.1 deactivates, then B.1 dies. Neither the old
+configuration nor B.2's empty inventory proves A.1 can resume serving.
+Preserve T. Query A.1 and C.1 for their intermediate epochs and deactivation
+information.
+
+| Evidence | Decision |
+|---|---|
+| Exact final completion survived | Commit that result once, then handle any subsequent loss against the completed configuration. Do not publish a dead Primary. |
+| Original coordinator survives with matching work | Resume or replay the same native operation. |
+| Coordinator lost and outcome unresolved | Block unless a qualified supersession rule accounts for every configuration that could have become effective. |
+
+Such a rule would have to fence the old operation, preserve history across
+each required quorum, commit a higher successor epoch and reject late
+completions without losing predecessor obligations. Fube currently rejects
+incompatible [in-flight swap supersession](../../fube/crates/libs/fube-ra/src/swap.rs).
+A higher number alone is not a proof. This is **not** a supported recovery path.
+
+Also distinguish losing the coordinator from an RA force-closing a lagging
+Secondary. Today's [FM switchover validator](../../kuberic-fm/src/state.rs)
+expects the frozen all-up membership. A future rule must validate the exact
+native down-member result, retire that pair and initiate repair. Until then
+block the unexpected result rather than relax identity or completion checks.
