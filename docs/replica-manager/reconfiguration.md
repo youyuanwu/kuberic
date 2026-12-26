@@ -182,6 +182,30 @@ Only the reply supplies progress omitted by LFUM. No progress is persisted,
 no GetLSN round is repeated, and a redirected candidate or incomplete
 failover cannot use this path.
 
+### Completed admission with pending status
+
+The [admission opt-in](../../kuberic-operator/README.md#restart-before-the-admission-status-commit)
+handles the gap between successful native repair admission and the parent
+CAS. C still lists two members. T is `admitRepair` at C's next same-Primary
+epoch. The retired slot is vacated and its exact allocated successor is
+already bound. The new owner must not infer that T ran from the binding.
+
+1. Claim the successor term without changing C, T, the predecessor or the
+   allocation. Disable routing and fence the current children. All three
+   **current** Nodes, including the replacement, must negotiate the new
+   generation. The terminated predecessor is not a participant.
+2. Derive the expected result by adding only the allocated successor to C
+   at T's epoch. Require three matching, completed native inventories and
+   replay the canonical P/P, S/S, I/S request against the Primary's retained
+   request. An Idle, partial activation, mismatched result or missing
+   participant blocks recovery. Never send `AddReplica` on this path.
+3. Stage the verified result privately and submit it to the normal native
+   work channel. The reconciler checks the original authority and commits
+   the new C, clearing T and retirement in the same status CAS. An exact
+   committed result can discharge the same proposal after a lost response.
+   The FM remains `Recovering` until acceptance; publication follows the
+   normal current-owner and epoch checks.
+
 ### Remaining recovery cuts
 
 The [existing handover proposal](../operator-restart-design.md#6-recovery-is-normal-reconciliation-after-ownership-handover)

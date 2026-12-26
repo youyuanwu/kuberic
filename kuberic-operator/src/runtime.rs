@@ -48,7 +48,7 @@ struct Owner {
 
 pub struct Operator {
     healthy_restart: bool,
-    removed_restart: RemovalPolicy,
+    repair_restart: RepairRecoveryPolicy,
     disposable_pairs: bool,
     client: Client,
     config: Config,
@@ -59,17 +59,20 @@ pub struct Operator {
 }
 
 #[derive(Clone, Copy, Default)]
-pub(crate) struct RemovalPolicy {
+pub(crate) struct RepairRecoveryPolicy {
     primary: bool,
     secondary: bool,
+    admission: bool,
 }
 
-impl RemovalPolicy {
+impl RepairRecoveryPolicy {
     pub(crate) fn allows(self, recovery: &kuberic_fm::Recovery) -> bool {
-        if recovery.primary_removed() {
+        if recovery.pending_admission.is_some() {
+            self.admission
+        } else if recovery.primary_removed() {
             self.primary
         } else {
-            self.secondary
+            self.secondary && recovery.removed.is_some()
         }
     }
 }
@@ -99,7 +102,7 @@ impl Operator {
         Ok(Self {
             disposable_pairs: false,
             healthy_restart: false,
-            removed_restart: RemovalPolicy::default(),
+            repair_restart: RepairRecoveryPolicy::default(),
             client,
             config,
             owners: Mutex::new(BTreeMap::new()),
@@ -120,12 +123,17 @@ impl Operator {
     }
 
     pub fn with_removed_secondary_restart(mut self) -> Self {
-        self.removed_restart.secondary = true;
+        self.repair_restart.secondary = true;
         self
     }
 
     pub fn with_removed_primary_restart(mut self) -> Self {
-        self.removed_restart.primary = true;
+        self.repair_restart.primary = true;
+        self
+    }
+
+    pub fn with_admission_restart(mut self) -> Self {
+        self.repair_restart.admission = true;
         self
     }
 
@@ -177,10 +185,13 @@ impl Operator {
                 && kuberic_api::restart_recovery(set).is_ok_and(|recovery| {
                     s.phase == crate::ControllerPhase::Serving
                         || (s.phase == crate::ControllerPhase::Restoring
-                            && self.removed_restart.allows(&recovery))
+                            && self.repair_restart.allows(&recovery))
                 })
         });
-        if let Some(retired) = recovery.and_then(|s| s.pair_retirement.as_ref()) {
+        if let Some(retired) = recovery
+            .and_then(|s| s.pair_retirement.as_ref())
+            .filter(|r| !r.vacated)
+        {
             processes.retain_container(retired)?;
         }
         let processes = Arc::new(processes);
@@ -234,7 +245,7 @@ impl Operator {
             if owner.fm.allocation().await?.is_none() {
                 owner
                     .reconciler
-                    .claim_recovery(&current, predecessor, self.removed_restart)
+                    .claim_recovery(&current, predecessor, self.repair_restart)
                     .await?;
                 return Ok(Action::requeue(Duration::from_millis(10)));
             }

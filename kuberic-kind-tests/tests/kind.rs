@@ -31,6 +31,15 @@ fn secondary_repaired_fm_restart_preserves_primary_then_promotes_the_replacement
 
 #[test]
 #[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn admission_fm_restart_commits_the_replayed_result_without_reallocating() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::AdmissionFmRestart)
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
 fn removed_primary_fm_restart_replays_promotion_before_replacement() {
     Cluster::from_env()
         .unwrap()

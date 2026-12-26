@@ -10,7 +10,7 @@ const PRIMARY_INCREMENT: i64 = 0x1_0000_0001;
 pub fn healthy_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
     let recovery = restart_recovery(set)?;
     ensure!(
-        recovery.removed.is_none(),
+        recovery.removed.is_none() && recovery.pending_admission.is_none(),
         "healthy recovery requires three live pairs"
     );
     Ok(recovery)
@@ -22,8 +22,9 @@ pub fn restart_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
     let projection = validate_authority(set)?;
     let status = set.status.as_ref().context("missing accepted status")?;
     let cohort = status.cohort().context("missing recovery bindings")?;
-    let completed = projection
+    let mut expected = projection
         .completed
+        .clone()
         .context("missing completed configuration")?;
     ensure!(
         set.metadata.deletion_timestamp.is_none()
@@ -36,17 +37,64 @@ pub fn restart_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
                     | crate::ControllerPhase::Configuring
                     | crate::ControllerPhase::Recovering
             )
-            && status.target_primary_node_id.as_ref() == Some(&completed.primary_node_id)
+            && status.target_primary_node_id.as_ref() == Some(&expected.primary_node_id)
             && status.switchover.is_none()
             && status.teardown.is_none()
-            && status.bootstrap_wait.is_none()
-            && projection.accepted.is_none(),
-        "FM recovery requires stable membership with no pending work"
+            && status.bootstrap_wait.is_none(),
+        "FM recovery requires stable membership or exact repair admission"
     );
     let config = cohort.fm_config()?;
-    let removed = match (projection.repair, &status.pair_retirement) {
-        (None, None) if status.phase != crate::ControllerPhase::Restoring => None,
-        (Some(repair), Some(retired)) => {
+    let removed = match (
+        &projection.accepted,
+        &projection.repair,
+        &status.pair_retirement,
+    ) {
+        (None, None, None) if status.phase != crate::ControllerPhase::Restoring => None,
+        (
+            Some(AcceptedIntent::AdmitRepair {
+                configuration_epoch,
+            }),
+            Some(repair),
+            Some(retired),
+        ) => {
+            let index = config
+                .nodes
+                .iter()
+                .position(|node| node.identity.id == repair.node_id)
+                .context("missing repair slot")?;
+            let successor = repair
+                .successor
+                .as_ref()
+                .context("missing admission successor")?;
+            ensure!(
+                status.phase != crate::ControllerPhase::Serving
+                    && (status.phase == crate::ControllerPhase::Restoring
+                        || status.service_endpoint.is_none())
+                    && retired.vacated
+                    && retired
+                        .container_id
+                        .as_ref()
+                        .is_some_and(|id| !id.is_empty())
+                    && retired.predecessor != cohort.bindings[index]
+                    && retired
+                        .predecessor
+                        .pair
+                        .as_ref()
+                        .is_some_and(|pair| pair.node_instance == 1)
+                    && repair.predecessor.identity.replica_id
+                        == cohort.allocation.nodes[index].replica_id
+                    && !expected.members.contains_key(&repair.node_id),
+                "admission replay requires an exact bound first replacement"
+            );
+            // T describes the only acceptable native result. Keep the original
+            // projection intact until the Primary actually replays that result.
+            expected.configuration_epoch = *configuration_epoch;
+            expected
+                .members
+                .insert(repair.node_id.clone(), successor.clone());
+            None
+        }
+        (None, Some(repair), Some(retired)) => {
             let replay = retired
                 .removal_replay
                 .as_ref()
@@ -55,7 +103,7 @@ pub fn restart_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
                 status.phase != crate::ControllerPhase::Serving
                     && status.service_endpoint.is_none()
                     && !retired.vacated
-                    && retired.removal_epoch == Some(completed.configuration_epoch)
+                    && retired.removal_epoch == Some(expected.configuration_epoch)
                     && retired
                         .container_id
                         .as_ref()
@@ -84,8 +132,9 @@ pub fn restart_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
         _ => anyhow::bail!("incomplete recovery lineage"),
     };
     let recovery = kuberic_fm::Recovery {
+        pending_admission: projection.accepted.is_some().then(|| Box::new(projection)),
         removed,
-        completed,
+        expected,
         names: cohort
             .allocation
             .nodes

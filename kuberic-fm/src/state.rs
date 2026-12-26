@@ -465,14 +465,14 @@ impl State {
         })
     }
 
-    pub(crate) fn restore_configuration(
-        &mut self,
+    pub(crate) fn restored_configuration(
+        &self,
         recovery: &crate::Recovery,
         descriptions: Vec<Option<NodeDescription>>,
         replay: crate::recovery::Replay,
         message: &Message,
-    ) -> Result<()> {
-        let completed = &recovery.completed;
+    ) -> Result<Self> {
+        let completed = &recovery.expected;
         ensure!(
             self.phase() == Phase::Bootstrap
                 && descriptions.len() == 3
@@ -539,8 +539,7 @@ impl State {
             "replayed configuration differs from committed membership"
         );
         recovered.record_completion(recovered.primary, "DoReconfigurationReply", message);
-        *self = recovered;
-        Ok(())
+        Ok(recovered)
     }
 
     pub fn phase(&self) -> Phase {
@@ -845,6 +844,9 @@ impl State {
         now: Duration,
     ) -> Result<NativeOutcome> {
         match decision {
+            NativeDecision::ReplayedAdmission => {
+                bail!("admission replay belongs to the recovery barrier")
+            }
             NativeDecision::Pair(event) => {
                 self.validate_time(now)?;
                 self.clock(now)?;

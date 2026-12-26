@@ -757,6 +757,24 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
             status.phase == ControllerPhase::Recovering && !report.joined,
             "lost recovery session"
         );
+        if let Some(work) = &report.native_work {
+            ensure!(
+                work.is_replayed_admission() && !deleting && status.service_endpoint.is_none(),
+                "unexpected work during recovery"
+            );
+            let replay = kuberic_api::restart_recovery(set)?;
+            ensure!(
+                work.after().completed.as_ref() == Some(&replay.expected)
+                    && (replay.pending_admission.as_deref() == Some(work.before())
+                        || authority.projection() == work.after()),
+                "admission result no longer matches recovery authority"
+            );
+            let disabled = resources::disabled_selector(set)?;
+            if !crate::projection::routing_matches(observation, &disabled)? {
+                return Ok(Plan::Route(disabled));
+            }
+            return native_work_plan(observation)?.context("missing replayed admission");
+        }
         return Ok(Plan::Wait);
     }
     if let Some(plan) = native_work_plan(observation)? {

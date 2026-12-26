@@ -71,6 +71,20 @@ configuration. The current Primary must replay its exact native result before
 the controller can release the failed Pod and resume cold replacement.
 See the [replay contract](../docs/replica-manager/reconfiguration.md#completed-pair-removal).
 
+## Restart before the admission status commit
+
+`--experimental-admission-restart` requires `--experimental-healthy-fm-restart`,
+`--experimental-disposable-pairs` and `spec.disposablePairs: true`. It does
+not require either removed-role flag. Use it for one specific crash window:
+the first replacement is bound, `admitRepair` is committed and native
+admission finished, but the parent still lists two members.
+
+The successor keeps the allocated replica and all three running Pods. It
+requires three matching inventories at the target epoch and exact replay
+by the Primary. Routing stays disabled during recovery until the reconciler
+commits the three-member result. A running copy, an Idle replica or an
+incomplete activation cannot satisfy [this contract](../docs/replica-manager/reconfiguration.md#completed-admission-with-pending-status).
+
 ## Fixed-Node lifecycle
 
 Before new client publication, the reconciler commits the native-completed

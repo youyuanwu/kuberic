@@ -1,12 +1,14 @@
-//! Stable membership or the first completed pair removal. Never complete pending
-//! work from inventory or run fresh bootstrap on a surviving Node.
+//! Never complete pending work from inventory or run fresh bootstrap on a survivor.
 use anyhow::{ensure, Context, Result};
 use fube_node::control::wire::{self, Link, NodeClient, NodeRequest};
 use fube_ra::protocol::*;
 use fubst::serde::ObjectArray;
 use tokio::net::TcpListener;
 
-use crate::{CompletedConfiguration, Config, Lifetime, PairTermination, State};
+use crate::{
+    AcceptedIntent, AuthorityProjection, CompletedConfiguration, Config, Lifetime, PairTermination,
+    State,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemovedPair {
@@ -17,9 +19,11 @@ pub struct RemovedPair {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Recovery {
-    pub completed: CompletedConfiguration,
+    /// Required replay result, not authority to publish it.
+    pub expected: CompletedConfiguration,
     pub names: Vec<String>,
     pub removed: Option<RemovedPair>,
+    pub pending_admission: Option<Box<AuthorityProjection>>,
 }
 
 #[derive(PartialEq)]
@@ -44,13 +48,13 @@ impl Recovery {
         ensure!(
             config.schema_version == Lifetime::DisposablePair as u32
                 && self.names.len() == 3
-                && self.completed.members.len() == 3 - usize::from(self.removed.is_some())
+                && self.expected.members.len() == 3 - usize::from(self.removed.is_some())
                 && config.nodes.iter().all(|node| self
                     .removed
                     .as_ref()
                     .is_some_and(|r| r.termination.placement == *node)
                     || self
-                        .completed
+                        .expected
                         .members
                         .get(&node.identity.id)
                         .is_some_and(|member| member.replica_id == node.replica_id
@@ -78,7 +82,7 @@ impl Recovery {
                         .is_none_or(|e| !e.is_empty())
                     && config.nodes.contains(&receipt.placement)
                     && !self
-                        .completed
+                        .expected
                         .members
                         .contains_key(&receipt.placement.identity.id),
                 "invalid completed pair removal"
@@ -117,10 +121,33 @@ impl Recovery {
             epoch += 1;
         }
         ensure!(
-            self.completed.configuration_epoch == epoch
-                && self.completed.primary_node_id == config.nodes[primary].identity.id,
+            self.expected.configuration_epoch == epoch
+                && self.expected.primary_node_id == config.nodes[primary].identity.id,
             "unexpected completed epoch or Primary"
         );
+        if let Some(before) = &self.pending_admission {
+            let index = replacement.context("pending admission has no bound replacement")?;
+            let repair = before.repair.as_ref().context("missing repair intent")?;
+            let mut baseline = self.expected.clone();
+            baseline.configuration_epoch -= 1;
+            let fresh = baseline
+                .members
+                .remove(&repair.node_id)
+                .context("missing successor")?;
+            ensure!(
+                before.completed.as_ref() == Some(&baseline)
+                    && before.accepted
+                        == Some(AcceptedIntent::AdmitRepair {
+                            configuration_epoch: epoch
+                        })
+                    && repair.node_id == config.nodes[index].identity.id
+                    && repair.successor.as_ref() == Some(&fresh)
+                    && repair.predecessor.configuration_epoch == initial_epoch
+                    && repair.predecessor.identity.replica_instance == 1
+                    && !repair.predecessor_deleted,
+                "replay changed the committed baseline, admission or successor"
+            );
+        }
         Ok((primary, replacement))
     }
 
@@ -142,14 +169,14 @@ impl Recovery {
             },
             current: Epoch {
                 data_loss: 1,
-                configuration: self.completed.configuration_epoch,
+                configuration: self.expected.configuration_epoch,
             },
             previous: Epoch {
                 data_loss: 1,
                 configuration: self
                     .removed
                     .as_ref()
-                    .map_or(self.completed.configuration_epoch - 1, |removed| {
+                    .map_or(self.expected.configuration_epoch - 1, |removed| {
                         removed.termination.configuration_epoch
                     }),
             },
@@ -157,7 +184,7 @@ impl Recovery {
             minimum: 2,
         };
         ensure!(
-            members.len() == self.completed.members.len(),
+            members.len() == self.expected.members.len(),
             "incomplete stable inventory"
         );
         let mut replicas = Vec::new();
@@ -286,7 +313,7 @@ impl Recovery {
                 && info.unit == replay.expected.unit
                 && info.intermediate == Epoch::default()
                 && info.report_from_primary
-                    == (config.nodes[index].identity.id == self.completed.primary_node_id)
+                    == (config.nodes[index].identity.id == self.expected.primary_node_id)
                 && info
                     .replicas
                     .0
@@ -302,13 +329,13 @@ impl Recovery {
         config: &Config,
         listener: &TcpListener,
         links: &mut [Option<Link>],
-        state: &mut State,
-    ) -> Result<()> {
+        state: &State,
+    ) -> Result<State> {
         let (primary_index, _) = self.layout(config)?;
         let generation = config.generation()?;
         let mut descriptions = vec![None; 3];
         let mut replay = None;
-        for _ in 0..self.completed.members.len() {
+        for _ in 0..self.expected.members.len() {
             let (stream, source) = listener.accept().await?;
             let index = config
                 .nodes
@@ -316,7 +343,7 @@ impl Recovery {
                 .position(|p| source.ip() == *p.address.ip())
                 .context("foreign recovery source")?;
             ensure!(
-                self.completed
+                self.expected
                     .members
                     .contains_key(&config.nodes[index].identity.id)
                     && links[index].is_none(),
@@ -389,7 +416,7 @@ impl Recovery {
             incoming.reply.is_none() && links.iter().flatten().all(Link::is_live),
             "lost a survivor before replay"
         );
-        state.restore_configuration(self, descriptions, replay, &incoming.message)
+        state.restored_configuration(self, descriptions, replay, &incoming.message)
     }
 }
 

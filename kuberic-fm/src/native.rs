@@ -7,6 +7,7 @@ use crate::{
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum NativeDecision {
+    ReplayedAdmission,
     Pair(crate::PairEvent),
     Operation(Box<OperationProposal>),
     Observation(ObservationProposal),
@@ -40,6 +41,10 @@ impl PartialEq for NativeProposal {
 impl Eq for NativeProposal {}
 
 impl NativeProposal {
+    pub fn is_replayed_admission(&self) -> bool {
+        matches!(self.decision, NativeDecision::ReplayedAdmission)
+    }
+
     pub fn pair_event(&self) -> Option<&crate::PairEvent> {
         match &self.decision {
             NativeDecision::Pair(event) => Some(event),

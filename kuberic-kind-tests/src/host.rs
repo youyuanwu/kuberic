@@ -320,8 +320,21 @@ impl Cluster {
             .map_err(|error| anyhow::anyhow!("{error}"))?;
         let namespace = format!("kuberic-e2e-{}", uuid::Uuid::new_v4().simple());
         let resources = scenario_resources(&namespace, &self.name, image, scenario)?;
-        self.apply(&resources)?;
-        let result = self.wait_for_scenario(&namespace, scenario);
+        let result = (|| {
+            if scenario == Scenario::AdmissionFmRestart {
+                self.hold_admission_commit(&namespace)?;
+            }
+            self.apply(&resources)?;
+            self.wait_for_scenario(&namespace, scenario)
+        })();
+        if scenario == Scenario::AdmissionFmRestart {
+            for kind in [
+                "validatingadmissionpolicybinding",
+                "validatingadmissionpolicy",
+            ] {
+                self.kubectl(&["delete", kind, &namespace, "--ignore-not-found"])?;
+            }
+        }
         if let Err(error) = result {
             if let Err(diagnostics) = self.diagnose_namespace(&namespace) {
                 eprintln!("Additional diagnostic failure: {diagnostics:#}");
@@ -336,6 +349,33 @@ impl Cluster {
             "--timeout=60s",
         ])?;
         Ok(())
+    }
+
+    fn hold_admission_commit(&self, namespace: &str) -> Result<()> {
+        // Block only the first owner's final repair CAS, never its admission
+        // intent, the owner's successor, or objects outside this test.
+        self.apply(&json!({
+            "apiVersion":"admissionregistration.k8s.io/v1", "kind":"ValidatingAdmissionPolicy",
+            "metadata":{"name":namespace},
+            "spec":{
+                "failurePolicy":"Fail",
+                "matchConstraints":{"resourceRules":[{
+                    "apiGroups":["operator.kuberic.io"],"apiVersions":["v1alpha2"],
+                    "operations":["UPDATE"],"resources":["kubericsets/status"]
+                }]},
+                "matchConditions":[{"name":"test-set","expression":format!("request.namespace == '{namespace}' && request.name == 'sample'")}],
+                "validations":[{
+                    "expression":"!(has(object.status.configurationEpoch) && object.status.configurationEpoch == 8589934596 && object.status.nativeAuthority.owner.generation == 1)",
+                    "message":"kuberic admission commit held"
+                }]
+            }
+        }))?;
+        self.apply(&json!({
+            "apiVersion":"admissionregistration.k8s.io/v1","kind":"ValidatingAdmissionPolicyBinding",
+            "metadata":{"name":namespace},
+            "spec":{"policyName":namespace,"validationActions":["Deny"],
+                "matchResources":{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":namespace}}}}
+        }))
     }
 
     fn verify_node_access(&self, namespace: &str, event: &Value) -> Result<()> {
@@ -464,6 +504,18 @@ impl Cluster {
                             && event["event"] == "restart_ready"
                             && restart.is_none()
                         {
+                            if scenario == Scenario::AdmissionFmRestart
+                                && !self
+                                    .kubectl(&[
+                                        "-n",
+                                        namespace,
+                                        "logs",
+                                        "deployment/kuberic-operator",
+                                    ])?
+                                    .contains("kuberic admission commit held")
+                            {
+                                continue;
+                            }
                             let cohort = serde_json::from_value(event["cohort"].clone())?;
                             restart = Some(self.pair_processes(namespace, &cohort, 1, missing)?);
                             let operator = self.operator_uid(namespace, 0)?;
@@ -1252,6 +1304,7 @@ fn scenario_resources(
         Scenario::RemovedPrimaryFmRestart => {
             vec!["run", "--disposable-pairs", "--after-primary-removal"]
         }
+        Scenario::AdmissionFmRestart => vec!["run", "--disposable-pairs", "--admission-restart"],
         Scenario::RepairedFmRestart | Scenario::SecondaryRepairedFmRestart => vec![
             "run",
             "--disposable-pairs",
@@ -1352,7 +1405,14 @@ fn scenario_resources(
                 .find(|item| item["kind"] == "Deployment")
                 .context("missing operator")?;
             deployment["spec"]["template"]["spec"]["containers"][0]["args"] =
-                if scenario.removed_slot().is_some() {
+                if scenario == Scenario::AdmissionFmRestart {
+                    json!([
+                        "run",
+                        "--experimental-disposable-pairs",
+                        "--experimental-healthy-fm-restart",
+                        "--experimental-admission-restart"
+                    ])
+                } else if scenario.removed_slot().is_some() {
                     json!([
                         "run",
                         "--experimental-disposable-pairs",

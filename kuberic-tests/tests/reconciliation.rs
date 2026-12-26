@@ -26,8 +26,9 @@ fn healthy_replay_recovers_only_the_exact_original_admission() {
     let reply = completion(&admission.message);
     state.observe(admission.node, &reply).unwrap();
     let recovery = kuberic_fm::Recovery {
+        pending_admission: None,
         removed: None,
-        completed: state.status().completed_configuration.unwrap(),
+        expected: state.status().completed_configuration.unwrap(),
         names: (1..=3).map(|i| format!("node{i}")).collect(),
     };
     let mut members = decode_do_reconfiguration_reply(&reply)
@@ -53,7 +54,7 @@ fn healthy_replay_recovers_only_the_exact_original_admission() {
         assert!(recovery.replay(&config, &changed).is_err());
     }
     let mut later = recovery;
-    later.completed.configuration_epoch += 1;
+    later.expected.configuration_epoch += 1;
     assert!(later.replay(&config, &members).is_err());
 }
 
@@ -99,12 +100,14 @@ fn healthy_replay_reproduces_first_pair_readmission_after_either_role_is_lost() 
             .observe(build.node, &completion(&build.message))
             .unwrap();
         let admission = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
+        let pending = state.authority_projection();
         let original = decode_do_reconfiguration(&admission.message).unwrap().0;
         let reply = completion(&admission.message);
         state.observe(admission.node, &reply).unwrap();
         let mut recovery = kuberic_fm::Recovery {
+            pending_admission: None,
             removed: None,
-            completed: state.status().completed_configuration.unwrap(),
+            expected: state.status().completed_configuration.unwrap(),
             names: (1..=3).map(|i| format!("node{i}")).collect(),
         };
         let mut members = decode_do_reconfiguration_reply(&reply)
@@ -118,13 +121,51 @@ fn healthy_replay_reproduces_first_pair_readmission_after_either_role_is_lost() 
             member.last_lsn = -1;
         }
         assert_eq!(recovery.replay(&config, &members).unwrap(), original);
+        let mut interrupted = recovery.clone();
+        interrupted.pending_admission = Some(Box::new(pending));
+        assert_eq!(interrupted.replay(&config, &members).unwrap(), original);
+        assert!(interrupted.replay(&config, &survivors.replicas.0).is_err());
+        let mut idle = members.clone();
+        idle.iter_mut()
+            .find(|r| r.id == config.nodes[victim].replica_id)
+            .unwrap()
+            .current_role = NativeReplicaRole::Idle;
+        assert!(interrupted.replay(&config, &idle).is_err());
+        for fault in 0..5 {
+            let mut changed = interrupted.clone();
+            let before = changed.pending_admission.as_mut().unwrap();
+            match fault {
+                0 => before.completed.as_mut().unwrap().configuration_epoch += 1,
+                1 => before.accepted = None,
+                2 => {
+                    before
+                        .repair
+                        .as_mut()
+                        .unwrap()
+                        .successor
+                        .as_mut()
+                        .unwrap()
+                        .replica_id += 1
+                }
+                3 => {
+                    before
+                        .repair
+                        .as_mut()
+                        .unwrap()
+                        .predecessor
+                        .configuration_epoch += 1
+                }
+                _ => before.repair.as_mut().unwrap().node_id = config.nodes[2].identity.id.clone(),
+            }
+            assert!(changed.replay(&config, &members).is_err());
+        }
         let mut stale = config.clone();
         stale.nodes[victim].identity.instance = 1;
         assert!(recovery.replay(&stale, &members).is_err());
-        recovery.completed.configuration_epoch += 0x1_0000_0001;
+        recovery.expected.configuration_epoch += 0x1_0000_0001;
         assert!(recovery.replay(&config, &members).is_err());
-        recovery.completed.configuration_epoch -= 0x1_0000_0001;
-        recovery.completed.primary_node_id = config.nodes[victim].identity.id.clone();
+        recovery.expected.configuration_epoch -= 0x1_0000_0001;
+        recovery.expected.primary_node_id = config.nodes[victim].identity.id.clone();
         assert!(recovery.replay(&config, &members).is_err());
     }
 }
@@ -149,7 +190,8 @@ fn removed_pair_replay_requires_the_committed_exit_and_both_survivors() {
             .unwrap();
         let removed = proposal.removed_pair();
         let recovery = kuberic_fm::Recovery {
-            completed: proposal.after().completed.clone().unwrap(),
+            pending_admission: None,
+            expected: proposal.after().completed.clone().unwrap(),
             names: (1..=3).map(|i| format!("node{i}")).collect(),
             removed,
         };
@@ -175,7 +217,7 @@ fn removed_pair_replay_requires_the_committed_exit_and_both_survivors() {
                 1 => record.termination.placement.identity.instance += 1,
                 2 => record.termination.placement = config.nodes[(victim + 1) % 3].clone(),
                 3 => record.replication_endpoint.clear(),
-                4 => changed.completed.configuration_epoch += 1,
+                4 => changed.expected.configuration_epoch += 1,
                 5 => {
                     record.service_endpoint = if record.service_endpoint.is_some() {
                         None
@@ -183,8 +225,8 @@ fn removed_pair_replay_requires_the_committed_exit_and_both_survivors() {
                         Some("foreign".into())
                     }
                 }
-                6 => changed.completed.primary_node_id = config.nodes[2].identity.id.clone(),
-                7 => changed.completed.configuration_epoch += 0x1_0000_0001,
+                6 => changed.expected.primary_node_id = config.nodes[2].identity.id.clone(),
+                7 => changed.expected.configuration_epoch += 0x1_0000_0001,
                 _ => changed.removed = None,
             }
             assert!(changed.replay(&config, &members).is_err());

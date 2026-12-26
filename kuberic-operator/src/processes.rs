@@ -600,6 +600,66 @@ mod tests {
     }
 
     #[test]
+    fn admission_restart_requires_the_bound_successor_and_preserves_the_two_member_baseline() {
+        for victim in [0, 1] {
+            let mut set = removed_set(victim);
+            let status = set.status.as_mut().unwrap();
+            status.pair_retirement.as_mut().unwrap().vacated = true;
+            let successor = crate::NativeReplicaIdentity {
+                replica_id: 31,
+                replica_instance: 31,
+            };
+            let binding = &mut status.bindings.as_mut().unwrap()[victim];
+            binding.pod_uid = "new-pod".into();
+            binding.config_map_uid = "new-map".into();
+            binding.ip = "10.0.1.4".into();
+            binding.pair = Some(crate::PairIdentity {
+                node_instance: 2,
+                replica: successor.clone(),
+            });
+            let native = status.native_authority.as_mut().unwrap();
+            native.repair.as_mut().unwrap().successor = Some(successor);
+            let epoch = status.configuration_epoch.unwrap() + 1;
+            // Bound or building is not the same as accepted admission.
+            assert!(kuberic_api::restart_recovery(&set).is_err());
+            set.status
+                .as_mut()
+                .unwrap()
+                .native_authority
+                .as_mut()
+                .unwrap()
+                .accepted = Some(crate::AcceptedNativeIntent::AdmitRepair {
+                configuration_epoch: epoch,
+            });
+            let replay = kuberic_api::restart_recovery(&set).unwrap();
+            assert_eq!(
+                *replay.pending_admission.unwrap(),
+                kuberic_api::validate_authority(&set).unwrap()
+            );
+            assert_eq!(replay.expected.configuration_epoch, epoch);
+            assert_eq!(replay.expected.members.len(), 3);
+            assert!(kuberic_api::healthy_recovery(&set).is_err());
+            for fault in 0..4 {
+                let mut changed = set.clone();
+                let status = changed.status.as_mut().unwrap();
+                let retired = status.pair_retirement.as_mut().unwrap();
+                match fault {
+                    0 => retired.vacated = false,
+                    1 => retired.container_id = None,
+                    2 => status.bindings.as_mut().unwrap()[victim] = retired.predecessor.clone(),
+                    _ => {
+                        status.native_authority.as_mut().unwrap().accepted =
+                            Some(crate::AcceptedNativeIntent::AdmitRepair {
+                                configuration_epoch: epoch + 1,
+                            })
+                    }
+                }
+                assert!(kuberic_api::restart_recovery(&changed).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn removed_primary_requires_the_old_endpoint_and_first_committed_candidate() {
         let set = removed_set(1);
         let recovery = kuberic_api::restart_recovery(&set).unwrap();

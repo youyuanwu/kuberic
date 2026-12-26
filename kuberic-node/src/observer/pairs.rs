@@ -148,7 +148,7 @@ pub(super) async fn run(
                         continue;
                     };
                     if !recovery
-                        .completed
+                        .expected
                         .members
                         .contains_key(&launch.allocation.nodes[local].node_id)
                     {
@@ -160,7 +160,7 @@ pub(super) async fn run(
                     if tx
                         .send(ParentUpdate::Owner(
                             fm,
-                            recovery.completed.configuration_epoch,
+                            recovery.expected.configuration_epoch,
                             recovery.removed.map(|r| r.termination.placement),
                         ))
                         .await

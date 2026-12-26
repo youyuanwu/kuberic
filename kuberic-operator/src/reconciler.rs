@@ -122,7 +122,7 @@ impl Reconciler {
         &self,
         set: &KubericSet,
         predecessor: &crate::NativeOwner,
-        policy: crate::runtime::RemovalPolicy,
+        policy: crate::runtime::RepairRecoveryPolicy,
     ) -> Result<()> {
         ensure!(
             self.sets.get(&set.name_any()).await? == *set,
@@ -135,11 +135,13 @@ impl Reconciler {
             .clone()
             .context("missing recovery allocation")?;
         crate::plan::validate_allocation(set, &allocation, &self.settings, true)?;
-        if let Some(removed) = &recovery.removed {
+        if recovery.removed.is_some() || recovery.pending_admission.is_some() {
             ensure!(
                 policy.allows(&recovery),
-                "restart for this removed role is disabled"
+                "restart at this repair stage is disabled"
             );
+        }
+        if let Some(removed) = &recovery.removed {
             let retired = next
                 .pair_retirement
                 .as_ref()
@@ -192,8 +194,8 @@ impl Reconciler {
         if native.owner != successor {
             ensure!(
                 &native.owner == predecessor
-                    && if recovery.removed.is_some() {
-                        next.phase == ControllerPhase::Restoring && next.service_endpoint.is_none()
+                    && if recovery.removed.is_some() || recovery.pending_admission.is_some() {
+                        next.phase == ControllerPhase::Restoring
                     } else {
                         next.phase == ControllerPhase::Serving
                             && next

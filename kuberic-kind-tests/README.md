@@ -100,6 +100,19 @@ two-member configuration, successor term and single admission epoch. The
 host compares survivor PIDs, runtime roots, roles and endpoints. A subsequent
 Primary host crash must promote the rebuilt member without losing writes.
 
+## Restart during the admission status commit
+
+`admission_fm_restart` uses a temporary `ValidatingAdmissionPolicy` and
+binding restricted to the test namespace and sample set. They reject the
+first operator's final repair status update, not its `admitRepair` intent
+or the next owner's writes. The host waits for the rejection before killing
+the operator. The driver requires unchanged bindings and two-member
+authority with the original intent until the successor commits the exact
+target. The host compares all three processes, roles, endpoints and epochs
+across restart. The rebuilt member must then survive another Primary crash,
+become Primary and serve further writes. The host removes the policy and
+binding after the scenario.
+
 ## What is exercised
 
 The host test process prepares and observes the isolated cluster. Ordinary

@@ -310,12 +310,38 @@ async fn drive(
         .as_mut()
         .and_then(|control| control.recovery.take())
     {
-        tokio::time::timeout(
+        let recovered = tokio::time::timeout(
             Duration::from_secs(45),
             recovery.negotiate(config, &listener, links, state),
         )
         .await
         .context("FM recovery deadline")??;
+        if let Some(before) = recovery.pending_admission {
+            // Replay proved execution. The parent still holds C and T until
+            // the reconciler commits the result and releases this barrier.
+            let proposal = NativeProposal::new(
+                acceptance.next()?,
+                config,
+                *before,
+                recovered.authority_projection(),
+                recovered.status(),
+                None,
+                crate::native::NativeDecision::ReplayedAdmission,
+            );
+            let permit = acceptance.permit(proposal).await?;
+            let result = if links
+                .iter()
+                .all(|link| link.as_ref().is_some_and(Link::is_live))
+            {
+                publish(&recovered, previous, observe)
+            } else {
+                Err(anyhow::anyhow!(
+                    "lost a survivor before admission acceptance"
+                ))
+            };
+            finish_native(permit, result)?;
+        }
+        *state = recovered;
         // Keep any removed slot closed until the accepted replacement event.
         admitted.fill(true);
     }

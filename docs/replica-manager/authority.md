@@ -116,3 +116,9 @@ The RA may recommend a different candidate. The operator commits that change
 before dispatching it. If the operator exits after allocating A.2, it must
 find the same allocation on restart, not allocate A.3 on a timeout. Delayed
 traffic from A.1 cannot satisfy any operation for A.2.
+
+If the operator exits between native completion of `admit(A.2)` and the
+C2 write, the [admission restart](reconfiguration.md#completed-admission-with-pending-status)
+keeps C1 and T through takeover. The three-member target is a condition
+to verify, not a second source of membership authority. The replay result
+passes through the same status CAS as a live completion.
