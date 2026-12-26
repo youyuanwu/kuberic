@@ -869,7 +869,7 @@ FM policy and durable reconciliation, treating these upstream contracts as
 explicit recovery gates rather than adopting fube's local FM manager.
 
 The pinned fube `main` baseline is
-`42cd315227b50c21495d48f3ef7485031c293ad0`. It replaces the earlier RA-local
+`667565267f1438e25f47dab834b7d9887159c93b`. It replaces the earlier RA-local
 successor primitive with the extension boundary in section 5.1. Native
 generation/LFUM machinery remains separate from Kuberic's admission policy.
 Its [documented scope](../fube/docs/cluster/ExternalFmContainerNode.md#ordinary-fm-lfum-status)
