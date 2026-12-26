@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::native::{NativeDecision, NativeOutcome, NativeProposal};
 use crate::{
-    AcceptedIntent, AuthorityProjection, CompletedConfiguration, Config, PredecessorReplica,
-    RepairIntent, ReplicaIdentity,
+    AcceptedIntent, AuthorityProjection, CompletedConfiguration, Config, PairReplacement,
+    PredecessorReplica, RepairIntent, ReplicaIdentity,
 };
 
 const REPLAY_HISTORY: usize = 32;
@@ -66,6 +66,8 @@ pub struct Status {
     pub replication_endpoint: Option<String>,
     pub error: Option<String>,
     pub restoring_node_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pair_replacement: Option<PairReplacement>,
     pub switchover: Option<Switchover>,
     pub completed_configuration: Option<CompletedConfiguration>,
 }
@@ -318,8 +320,18 @@ struct CandidateChange {
 struct Repair {
     node: usize,
     target: Replica,
-    deleted: bool,
+    predecessor: RepairPredecessor,
     built: Option<AddReplicaReply>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum RepairPredecessor {
+    PendingDelete,
+    Deleted,
+    Terminated {
+        assignment: Box<PairReplacement>,
+        started: Duration,
+    },
 }
 
 #[derive(Clone)]
@@ -490,6 +502,7 @@ impl State {
                 .filter(|_| serving)
                 .map(|replica| replica.replication_endpoint.clone()),
             error: self.error.clone(),
+            pair_replacement: self.replacement().cloned(),
             restoring_node_id: self
                 .repair
                 .as_ref()
@@ -599,12 +612,15 @@ impl State {
                     replica_id: repair.target.id,
                     replica_instance: repair.target.instance,
                 }),
-                predecessor_deleted: allocated.is_some_and(|repair| repair.deleted),
+                predecessor_deleted: allocated
+                    .is_some_and(|repair| repair.predecessor == RepairPredecessor::Deleted),
             })
         });
         let repair = repair.or_else(|| {
-            let loss = self.pair_loss.as_ref()?;
-            let termination = loss.termination.as_ref()?;
+            let replacement = self.replacement();
+            let termination = replacement
+                .map(|pair| &pair.predecessor)
+                .or_else(|| self.pair_loss.as_ref()?.termination.as_ref())?;
             Some(RepairIntent {
                 node_id: termination.placement.identity.id.clone(),
                 predecessor: PredecessorReplica {
@@ -614,7 +630,10 @@ impl State {
                     },
                     configuration_epoch: termination.configuration_epoch,
                 },
-                successor: None,
+                successor: replacement.map(|pair| ReplicaIdentity {
+                    replica_id: pair.replacement.replica_id,
+                    replica_instance: pair.replacement.replica_instance,
+                }),
                 predecessor_deleted: false,
             })
         });
@@ -803,6 +822,18 @@ impl State {
                 "fresh node bootstrap timed out"
             );
         }
+        if let Some(Repair {
+            node,
+            predecessor: RepairPredecessor::Terminated { started, .. },
+            ..
+        }) = &self.repair
+        {
+            ensure!(
+                self.bootstrapped[*node]
+                    || now - *started < Duration::from_millis(self.config.operation_timeout_ms),
+                "fresh replacement bootstrap timed out"
+            );
+        }
         Ok(())
     }
 
@@ -899,7 +930,10 @@ impl State {
                 )?,
             )
         } else if let Some(repair) = &self.repair {
-            if !repair.deleted {
+            if !self.bootstrapped[repair.node] {
+                return Ok(None);
+            }
+            if repair.predecessor == RepairPredecessor::PendingDelete {
                 let (unit, replica) = self.deletion_target(repair.node)?;
                 (
                     Operation::RepairDelete(repair.node),
@@ -1061,7 +1095,7 @@ impl State {
             }
             Phase::Restoring if self.reconfiguration.is_none() => {
                 let repair = self.repair.as_ref().context("missing retained repair")?;
-                if !repair.deleted {
+                if repair.predecessor == RepairPredecessor::PendingDelete {
                     return Ok(None);
                 }
                 let Some(built) = &repair.built else {
@@ -1914,8 +1948,8 @@ impl State {
             Operation::RepairConfigure => {
                 let repair = self.repair.as_ref().context("missing retained repair")?;
                 ensure!(
-                    repair.deleted && repair.built.is_some() && self.configured.is_some(),
-                    "repair admission requires predecessor deletion and actual Ready Idle completion"
+                    repair.predecessor != RepairPredecessor::PendingDelete && repair.built.is_some() && self.configured.is_some(),
+                    "repair admission requires predecessor retirement and actual Ready Idle completion"
                 );
                 Some(repair.clone())
             }
@@ -1923,6 +1957,7 @@ impl State {
         };
         let predecessor_loss = repair
             .as_ref()
+            .filter(|repair| repair.predecessor == RepairPredecessor::Deleted)
             .map(|repair| {
                 self.losses[repair.node]
                     .clone()
@@ -1986,16 +2021,15 @@ impl State {
                 "admission completion proposal differs from current membership or native evidence"
             );
             if let Some(repair) = proposal.repair {
-                let loss = proposal
-                    .predecessor_loss
-                    .context("missing predecessor loss")?;
                 self.identities[repair.node] = (repair.target.id, repair.target.instance);
                 self.repair = None;
-                self.losses[repair.node] = None;
-                if self.retired_losses.len() == REPLAY_HISTORY {
-                    self.retired_losses.pop_front();
+                if let Some(loss) = proposal.predecessor_loss {
+                    self.losses[repair.node] = None;
+                    if self.retired_losses.len() == REPLAY_HISTORY {
+                        self.retired_losses.pop_front();
+                    }
+                    self.retired_losses.push_back((repair.node, loss));
                 }
-                self.retired_losses.push_back((repair.node, loss));
                 self.deleting[repair.node] = false;
             }
             self.configured = Some(proposal.reply);
@@ -2277,7 +2311,7 @@ impl State {
                         repair.node == node,
                         "repair deletion changed its retained target"
                     );
-                    repair.deleted = true;
+                    repair.predecessor = RepairPredecessor::Deleted;
                 }
             }
             self.record_completion(
@@ -2510,7 +2544,7 @@ impl State {
                 version: self.initial.service.version.clone(),
                 ..Replica::default()
             },
-            deleted: false,
+            predecessor: RepairPredecessor::PendingDelete,
             built: None,
         })
     }
@@ -2740,6 +2774,85 @@ impl State {
         self.pair_loss
             .as_ref()
             .is_some_and(|loss| loss.node == node)
+    }
+
+    pub(crate) fn placement(&self, node: usize) -> &crate::Placement {
+        &self.config.nodes[node]
+    }
+
+    fn replacement(&self) -> Option<&PairReplacement> {
+        match &self.repair.as_ref()?.predecessor {
+            RepairPredecessor::Terminated { assignment, .. } => Some(assignment),
+            _ => None,
+        }
+    }
+
+    /// Rebind one slot only after the exact two-survivor completion. The
+    /// successor must still complete fresh NodeUp and empty inventory.
+    pub fn begin_pair_repair(
+        &mut self,
+        predecessor: PairTermination,
+        removal_epoch: i64,
+    ) -> Result<Option<usize>> {
+        self.healthy()?;
+        if let Some(pair) = self.replacement() {
+            ensure!(
+                pair.predecessor == predecessor && pair.removal_epoch == removal_epoch,
+                "conflicting pair replacement request"
+            );
+            return Ok(None);
+        }
+        ensure!(
+            self.phase() == Phase::Degraded && self.pending.is_none(),
+            "pair replacement requires completed survivor removal"
+        );
+        let loss = self.pair_loss.as_ref().context("missing pair loss")?;
+        let node = loss.node;
+        let completed = self
+            .configured
+            .as_ref()
+            .context("missing survivor membership")?;
+        ensure!(
+            loss.termination.as_ref() == Some(&predecessor)
+                && self.disconnected[node]
+                && completed.unit.current.configuration == removal_epoch
+                && completed.replicas.0.len() == 2,
+            "pair replacement changed the predecessor or survivor epoch"
+        );
+        let survivors =
+            std::array::from_fn(|i| self.config.nodes[if i < node { i } else { i + 1 }].clone());
+        let assignment = PairReplacement::allocate(predecessor, removal_epoch, survivors)?;
+        let mut repair = self.fresh_repair(node)?;
+        repair.target.node = assignment
+            .replacement
+            .identity
+            .native()
+            .map_err(anyhow::Error::msg)?;
+        ensure!(
+            repair.target.id == assignment.replacement.replica_id
+                && repair.target.instance == assignment.replacement.replica_instance,
+            "repair identity mismatch"
+        );
+        self.config.nodes[node] = assignment.replacement.clone();
+        repair.predecessor = RepairPredecessor::Terminated {
+            assignment: Box::new(assignment),
+            started: self.now,
+        };
+        self.repair = Some(repair);
+        self.pair_loss = None;
+        self.disconnected[node] = false;
+        self.node_up[node] = None;
+        self.bootstrapped[node] = false;
+        Ok(Some(node))
+    }
+
+    pub(crate) fn superseded(&self, receipt: &PairTermination) -> bool {
+        receipt.deployment == self.config.deployment
+            && receipt.partition == self.config.partition
+            && self.config.nodes.iter().any(|current| {
+                current.identity.id == receipt.placement.identity.id
+                    && current.identity.instance > receipt.placement.identity.instance
+            })
     }
 
     fn terminated(&self, node: usize) -> bool {

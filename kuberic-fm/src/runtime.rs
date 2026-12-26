@@ -9,8 +9,8 @@ use tokio::{
 };
 
 use crate::{
-    Config, Lifetime, ListenerBinding, NativeProposal, NativeWork, PairTermination, Phase, State,
-    Status, SwitchoverProposal,
+    Config, Lifetime, ListenerBinding, NativeProposal, NativeWork, PairEvent, Phase, State, Status,
+    SwitchoverProposal,
 };
 use std::sync::Arc;
 
@@ -27,7 +27,7 @@ struct Acceptance {
 struct Controls {
     requests: mpsc::Receiver<SwitchoverRequest>,
     native: Option<NativeControl>,
-    terminations: mpsc::Receiver<Result<PairTermination>>,
+    events: mpsc::Receiver<Result<PairEvent>>,
 }
 
 impl Acceptance {
@@ -151,7 +151,7 @@ pub async fn run_with_pair_events(
     config: Config,
     listener: impl Into<ListenerBinding>,
     shutdown: impl Future<Output = Result<()>>,
-    terminations: mpsc::Receiver<Result<PairTermination>>,
+    events: mpsc::Receiver<Result<PairEvent>>,
     observe: impl FnMut(&Status) -> Result<()>,
 ) -> Result<()> {
     ensure!(
@@ -166,7 +166,7 @@ pub async fn run_with_pair_events(
         Controls {
             requests: mpsc::channel(1).1,
             native: None,
-            terminations,
+            events,
         },
         observe,
     )
@@ -191,7 +191,7 @@ pub async fn run_guarded(
         Controls {
             requests,
             native: None,
-            terminations: mpsc::channel(1).1,
+            events: mpsc::channel(1).1,
         },
         observe,
     )
@@ -215,7 +215,7 @@ pub async fn run_controlled(
         Controls {
             requests,
             native: Some(control),
-            terminations: mpsc::channel(1).1,
+            events: mpsc::channel(1).1,
         },
         observe,
     )
@@ -291,7 +291,7 @@ async fn drive(
     let Controls {
         mut requests,
         native,
-        mut terminations,
+        mut events,
     } = controls;
     let mut acceptance = Acceptance {
         control: native,
@@ -353,10 +353,24 @@ async fn drive(
             return Ok(());
         }
         tokio::select! {
-            Some(receipt) = terminations.recv(), if !stopping => {
-                let node = state.confirm_pair_termination(receipt?)?;
-                if let Some(link) = links[node].take() {
-                    link.close().await.map_err(anyhow::Error::msg)?;
+            Some(event) = events.recv(), if !stopping => {
+                match event? {
+                    PairEvent::Terminated(ref predecessor) | PairEvent::Replace { ref predecessor, .. }
+                        if state.superseded(predecessor) => {
+                            eprintln!("ignored retired pair event for {:?}", predecessor.placement.identity);
+                        }
+                    PairEvent::Terminated(receipt) => {
+                        let node = state.confirm_pair_termination(receipt)?;
+                        if let Some(link) = links[node].take() {
+                            link.close().await.map_err(anyhow::Error::msg)?;
+                        }
+                    }
+                    PairEvent::Replace { predecessor, removal_epoch } => {
+                        if let Some(node) = state.begin_pair_repair(predecessor, removal_epoch)? {
+                            ensure!(links[node].is_none(), "predecessor link still retained");
+                            admitted[node] = false;
+                        }
+                    }
                 }
             }
             Some(request) = requests.recv(), if !stopping => {
@@ -412,7 +426,7 @@ async fn drive(
                     links[node] = Some(Link::new(
                         channel,
                         config.fm.identity.native().map_err(anyhow::Error::msg)?,
-                        config.nodes[node].identity.native().map_err(anyhow::Error::msg)?,
+                        state.placement(node).identity.native().map_err(anyhow::Error::msg)?,
                         config.generation()?,
                     ).map_err(anyhow::Error::msg)?);
                     admitted[node] = true;

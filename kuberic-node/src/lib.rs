@@ -1,11 +1,12 @@
 //! Kuberic-owned process composition for an original volatile 3/2 Node.
 //! Fube supplies native Node/RA/RAP/Hosting, ingress and transport execution.
-//! No reconnect, peer replacement or runtime/store adoption.
+//! Standalone schema 2 can replace an explicitly fenced peer, never adopt its store.
 #![forbid(unsafe_code)]
 
 pub mod authority;
 pub mod config;
 pub mod observer;
+mod replacement;
 
 pub use config::{AuthorityBinding, Config, Fm, Identity, Lifetime, Placement, RUN_ROOT};
 use fube_hosting::local::{Activation, NodeContext, Options};
@@ -97,6 +98,7 @@ struct Host {
     error: Option<String>,
     targets: Targets,
     authority: Option<Arc<authority::Authority>>,
+    replacement: replacement::Updates,
 }
 
 impl Host {
@@ -171,6 +173,7 @@ impl Host {
             error: None,
             targets,
             authority,
+            replacement: replacement::Updates::default(),
         };
         owner.status("starting", None)?;
         Ok(owner)
@@ -271,6 +274,12 @@ impl Host {
                 .map(|configuration| format!("{:?}", configuration.stage)),
             "primary_swap_stage": state.and_then(|state| state.swap.as_ref())
                 .map(|swap| format!("{:?}", swap.stage)),
+            "failover_progress": state.and_then(|state| state.swap.as_ref())
+                .filter(|swap| swap.failover)
+                .map(|swap| serde_json::json!({
+                    "local": swap.local_progress.as_ref().map(|replica| replica.last_lsn),
+                    "remote": swap.remote_progress.iter().map(|reply| reply.replica.replica.last_lsn).collect::<Vec<_>>(),
+                })),
             "configuration_members": state.and_then(|state| state.reconfiguration.as_ref())
                 .map(|configuration| configuration.request.replicas.0.iter().filter(|replica| replica.current_role.is_active()).count()),
             "generations": self.node.as_ref().map(|node| {
@@ -320,7 +329,8 @@ impl Host {
             .enumerate()
             .filter_map(|(index, peer)| {
                 let id = peer.placement.identity.native().expect("validated peer");
-                (number < u128::from_le_bytes(id.id)).then_some((u128::from_le_bytes(id.id), index))
+                (self.config.replacement.is_some() || number < u128::from_le_bytes(id.id))
+                    .then_some((u128::from_le_bytes(id.id), index))
             })
             .collect();
         outgoing.sort_unstable();
@@ -470,6 +480,9 @@ impl Host {
     async fn step(&mut self, stopping: bool) -> Result<()> {
         self.drive_node(stopping)?;
         self.observe_channels(stopping)?;
+        if !stopping && self.replacement.events.is_some() && self.control_error().is_none() {
+            self.advance_replacement().await?;
+        }
         let control_unknown = self.error.is_some() || self.control_error().is_some();
         let node = self.node.as_mut().expect("retained Node");
         if let Some(description) = &self.description {
@@ -797,7 +810,32 @@ fn channel_loss(
 pub async fn run(
     config: Config,
     stop: impl Future<Output = Result<()>>,
+    authority: Option<authority::Requests>,
+) -> Result<Outcome> {
+    run_inner(config, stop, authority, None).await
+}
+
+pub async fn run_with_pair_events(
+    config: Config,
+    stop: impl Future<Output = Result<()>>,
+) -> Result<Outcome> {
+    if config.schema_version != Lifetime::DisposablePair as u32 || config.authority.is_some() {
+        return Err("pair events require a standalone schema 2 Node".into());
+    }
+    run_inner(
+        config,
+        stop,
+        None,
+        Some(kuberic_fm::pair_events().map_err(err)?),
+    )
+    .await
+}
+
+async fn run_inner(
+    config: Config,
+    stop: impl Future<Output = Result<()>>,
     mut authority: Option<authority::Requests>,
+    events: Option<replacement::Events>,
 ) -> Result<Outcome> {
     if authority.is_some() && config.authority.is_none() {
         return Err(
@@ -805,6 +843,7 @@ pub async fn run(
         );
     }
     let mut owner = Host::new(config)?;
+    owner.replacement.events = events;
     let identity = owner.config.node.identity.native()?;
     tokio::pin!(stop);
     let started = tokio::select! {

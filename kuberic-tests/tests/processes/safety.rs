@@ -1,7 +1,9 @@
 use std::{fs, path::PathBuf, process::Command, time::Duration};
 
 use kuberic_tests::process::{
-    application, assert_application_stopped, crash_application, fm::Cluster, wait_replicated,
+    application, assert_application_stopped, crash_application,
+    fm::{Cluster, Startup},
+    reap, wait_application_stopped, wait_replicated,
 };
 use serde_json::Value;
 use tokio::{
@@ -108,6 +110,53 @@ async fn assert_no_write_success(reader: &mut BufReader<TcpStream>, response: &m
 }
 
 #[tokio::test]
+async fn disposable_pair_quorum_write_survives_resuming_a_lagging_secondary_before_election() {
+    let mut cluster = Cluster::start_pairs(Startup::Normal);
+    let serving = cluster.until("serving").await;
+    let endpoint = serving["service_endpoint"].as_str().unwrap();
+    let old = cluster.pair(1);
+    let paused = PausedApplication::pause(&cluster, 0);
+    assert!(application(endpoint, "write").await.starts_with("OK"));
+    let data: Value = serde_json::from_str(&application(endpoint, "state").await).unwrap();
+    let peers = data["peers"].as_array().unwrap();
+    let last = data["provider"]["last"].as_i64().unwrap();
+    assert!(peers
+        .iter()
+        .any(|peer| peer["replica"] == 10 && peer["received"].as_i64().unwrap() < last));
+    assert!(peers
+        .iter()
+        .any(|peer| peer["replica"] == 30 && peer["applied"].as_i64().unwrap() >= last));
+    old.crash_host();
+    assert!(!reap(&mut cluster.nodes[1]).await.success());
+    wait_application_stopped(old.application).await;
+    drop(paused);
+    cluster.confirm_termination(1, &old, serving["configuration_epoch"].as_i64().unwrap());
+    let degraded = cluster.until("degraded").await;
+    // Queued TCP data can arrive on resume. ACK-time lag does not prove GetLSN-time lag.
+    let winner = if degraded["primary_node_id"] == "1" {
+        0
+    } else {
+        2
+    };
+    let status = cluster
+        .until_node(winner, "real survivor progress", |status| {
+            status["failover_progress"]["remote"]
+                .as_array()
+                .is_some_and(|replies| !replies.is_empty())
+        })
+        .await;
+    let progress = &status["failover_progress"];
+    eprintln!("elected survivor GetLSN: {progress}");
+    assert!(progress["local"].as_i64().unwrap() >= last);
+    let endpoint = degraded["service_endpoint"].as_str().unwrap();
+    assert!(application(endpoint, "read")
+        .await
+        .contains("value=acknowledged"));
+    assert!(application(endpoint, "write-more").await.starts_with("OK"));
+    super::fm::shutdown(cluster).await;
+}
+
+#[tokio::test]
 async fn lagging_paused_survivor_cannot_grant_failover_without_native_progress() {
     let mut cluster = Cluster::start_with_timeout(Duration::from_secs(5));
     let serving = cluster.until("serving").await;
@@ -160,7 +209,7 @@ async fn secondary_quorum_loss_does_not_acknowledge_writes_or_promote_another_pr
         .await;
     let second = crash_application(&cluster.configs[2]);
     assert_application_stopped(first);
-    assert_application_stopped(second);
+    wait_application_stopped(second).await;
     let mut stream = TcpStream::connect(endpoint).await.unwrap();
     stream.write_all(b"write-more\n").await.unwrap();
     let mut reader = BufReader::new(stream);

@@ -110,6 +110,90 @@ fn disposable_pair_never_promotes_on_timeout_stale_evidence_or_a_second_disconne
 }
 
 #[test]
+fn disposable_pair_repair_requires_exact_removal_fresh_inventory_and_final_admission() {
+    let mut config = config();
+    config.schema_version = kuberic_fm::Lifetime::DisposablePair as u32;
+    let mut state = State::new(config.clone()).unwrap();
+    bootstrap(&mut state, &config);
+    let replies = serving(&mut state);
+    let committed = decode_do_reconfiguration_reply(&replies[3].1).unwrap().0;
+    let receipt = pair_termination(&config, &committed, 0);
+    let inventory = replica_up_message(
+        &ReplicaUp {
+            last: true,
+            ..Default::default()
+        },
+        Owner::Fm,
+    )
+    .unwrap();
+    let delayed = state.propose_observation(0, &inventory).unwrap();
+    state.confirm_pair_termination(receipt.clone()).unwrap();
+    assert!(state
+        .begin_pair_repair(receipt.clone(), receipt.configuration_epoch + 1)
+        .is_err());
+    let removal = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
+    state
+        .observe(removal.node, &completion(&removal.message))
+        .unwrap();
+    let survivors = state.status().completed_configuration.unwrap();
+    let epoch = survivors.configuration_epoch;
+    let mut wrong = receipt.clone();
+    wrong.host_pid += 10;
+    assert!(state.begin_pair_repair(wrong, epoch).is_err());
+    assert!(state.begin_pair_repair(receipt.clone(), epoch + 1).is_err());
+    assert_eq!(
+        state.begin_pair_repair(receipt.clone(), epoch).unwrap(),
+        Some(0)
+    );
+    let assignment = state.status().pair_replacement.unwrap();
+    assert_eq!(
+        state.begin_pair_repair(receipt.clone(), epoch).unwrap(),
+        None
+    );
+    assert_eq!(state.status().pair_replacement.as_ref(), Some(&assignment));
+    assert!(state.confirm_pair_termination(receipt).is_err());
+    let intent = state.authority_projection().repair.unwrap();
+    assert!(!intent.predecessor_deleted);
+    assert_eq!(
+        intent.successor.unwrap().replica_id,
+        assignment.replacement.replica_id
+    );
+    assert!(state.reconcile(Duration::ZERO).unwrap().is_empty());
+    assert!(state.propose_observation(0, &inventory).is_err());
+    let mut expired = state.clone();
+    assert!(expired
+        .reconcile(Duration::from_millis(config.operation_timeout_ms))
+        .is_err());
+    assert_eq!(expired.phase(), Phase::ControlUnknown);
+
+    config.nodes[0] = assignment.replacement;
+    state.observe(0, &node_up(&config, 0)).unwrap();
+    assert!(state.accept_observation(delayed).is_err());
+    assert!(state.reconcile(Duration::ZERO).unwrap().is_empty());
+    state.observe(0, &inventory).unwrap();
+    let build = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
+    assert_eq!(wire::action(&build.message).unwrap(), "AddReplica");
+    let replica = decode_add_replica(&build.message).unwrap().0.replica;
+    assert_eq!(replica.node, config.nodes[0].identity.native().unwrap());
+    assert_eq!(replica.current_role, NativeReplicaRole::Idle);
+    state
+        .observe(build.node, &completion(&build.message))
+        .unwrap();
+    let admission = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
+    assert_eq!(state.status().completed_configuration, Some(survivors));
+    assert_eq!(state.phase(), Phase::Restoring);
+    state
+        .observe(admission.node, &completion(&admission.message))
+        .unwrap();
+    assert_eq!(state.phase(), Phase::Serving);
+    assert!(state.status().pair_replacement.is_none());
+    assert_eq!(
+        state.status().completed_configuration.unwrap().members["1"].replica_id,
+        replica.id
+    );
+}
+
+#[test]
 fn disposable_pair_rejects_queued_predecessor_inventory_at_the_same_placement() {
     let mut original = config();
     original.schema_version = kuberic_fm::Lifetime::DisposablePair as u32;

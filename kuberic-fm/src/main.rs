@@ -1,12 +1,8 @@
-use std::{
-    io::{BufRead, Read, Write},
-    path::PathBuf,
-    process::ExitCode,
-};
+use std::{io::Write, path::PathBuf, process::ExitCode};
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result};
 use clap::Parser;
-use kuberic_fm::{Config, PairTermination, Status};
+use kuberic_fm::{Config, Status};
 use tokio::signal::unix::{signal, SignalKind};
 
 #[derive(Parser)]
@@ -17,7 +13,7 @@ use tokio::signal::unix::{signal, SignalKind};
 struct Arguments {
     #[arg(long)]
     config: PathBuf,
-    /// Read termination attestations from the trusted local supervisor's private pipe.
+    /// Read pair events from the trusted local supervisor's private pipe.
     #[arg(long)]
     pair_events_stdin: bool,
 }
@@ -44,18 +40,6 @@ fn report(status: &Status) -> Result<()> {
     Ok(())
 }
 
-fn read_termination(input: &mut impl BufRead) -> Result<Option<PairTermination>> {
-    let mut bytes = Vec::new();
-    if input.take(4097).read_until(b'\n', &mut bytes)? == 0 {
-        return Ok(None);
-    }
-    ensure!(
-        bytes.len() <= 4096 && bytes.ends_with(b"\n"),
-        "invalid termination frame"
-    );
-    Ok(Some(serde_json::from_slice(&bytes)?))
-}
-
 async fn execute() -> Result<()> {
     let arguments = Arguments::parse();
     let config = Config::read(&arguments.config)?;
@@ -63,17 +47,7 @@ async fn execute() -> Result<()> {
         .await
         .context("binding FM listener")?;
     if arguments.pair_events_stdin {
-        let (sender, events) = tokio::sync::mpsc::channel(1);
-        std::thread::Builder::new()
-            .name("pair-events".into())
-            .spawn(move || {
-                let mut input = std::io::stdin().lock();
-                while let Some(event) = read_termination(&mut input).transpose() {
-                    if sender.blocking_send(event).is_err() {
-                        break;
-                    }
-                }
-            })?;
+        let events = kuberic_fm::pair_events()?;
         kuberic_fm::run_with_pair_events(config, listener, shutdown(), events, report).await
     } else {
         kuberic_fm::run(config, listener, shutdown(), report).await

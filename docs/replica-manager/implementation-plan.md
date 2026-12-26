@@ -33,7 +33,7 @@ exit before attach, and normal native deletion.
 From stable membership, a dropped report or disconnect withdraws the FM
 endpoint (`awaiting_termination`) but does not authorize reconfiguration.
 Only the local process owner can confirm loss. The [Linux harness](../../kuberic-tests/src/process/fm.rs)
-launches the FM with `--pair-events-stdin` and owns its private input pipe.
+launches the FM and Nodes with `--pair-events-stdin` and owns their private input pipes.
 After reaping the exact host and checking both process groups, it sends a
 newline-delimited [PairTermination](../../kuberic-fm/src/state.rs) for the
 deployment, partition, completed epoch and exact placement. This is a
@@ -42,10 +42,24 @@ Without that input, the FM waits; a timeout is not a fence.
 
 The same FM drives native reconfiguration and publishes `degraded` only
 after exact two-member completion. Both survivors must participate in new
-writes. Shutdown requires two normal deletion replies, not a synthetic
-third one. Another loss before repair blocks progress. Pair replacement,
-unequal responsive survivor progress, a stalled RA with healthy IPC and
-container-wide containment remain unqualified.
+writes. Shutdown at this point requires two normal deletion replies, not a
+synthetic third one. Another loss before repair blocks progress.
+
+For repair, the owner sends the FM `{"predecessor": <termination>, "removal_epoch": <completed epoch>}`.
+The FM allocates a [pair assignment](../../kuberic-fm/src/pair.rs) once
+and publishes it as `pair_replacement` in `restoring` status. The owner
+relays it to the two survivor input pipes and starts the replacement in a
+new directory with the assignment as `replacement` in its Node config.
+The [survivors](../../kuberic-node/src/replacement.rs) check the exact
+predecessor and removal epoch, replace RA and transport bindings, refresh
+ingress and accept one new peer. The replacement dials both survivors and
+registers empty with the FM. Membership stays at two through Idle build;
+only the final native configuration reply returns the FM to `serving`.
+
+**Phase 3 is partial.** The local journey covers two successive rebuilds
+and promotion of a rebuilt member. [Unequal progress at GetLSN](validation.md#required-variant-responsive-survivors-with-unequal-progress)
+remains unqualified, as do a stalled RA with healthy IPC and container-wide
+containment.
 
 ```sh
 cargo test --locked -p kuberic-tests --test reconciliation --test wire --test processes disposable_pair

@@ -220,7 +220,9 @@ async fn scripted_lifecycle(scenario: Scenario, forwarded: bool) {
             .await;
             assert!(observed.borrow().service_endpoint.is_none());
             owner
-                .send(Ok(support::pair_termination(&config, &committed, 1)))
+                .send(Ok(kuberic_fm::PairEvent::Terminated(
+                    support::pair_termination(&config, &committed, 1),
+                )))
                 .await
                 .unwrap();
         } else {

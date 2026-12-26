@@ -66,6 +66,8 @@ impl AuthorityBinding {
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub schema_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement: Option<Box<kuberic_fm::PairReplacement>>,
     pub deployment: String,
     pub name: String,
     pub node: Placement,
@@ -133,6 +135,7 @@ impl Config {
             .context("missing original Pod binding")?;
         let config = Self {
             schema_version: 1,
+            replacement: None,
             deployment: allocation.deployment.clone(),
             name: allocation.nodes[index].pod_name.clone(),
             node: node.clone(),
@@ -226,6 +229,16 @@ impl Config {
         let lifetime = Lifetime::from_schema(self.schema_version)?;
         if lifetime == Lifetime::DisposablePair && self.authority.is_some() {
             return Err("disposable pairs require a standalone Node without a Pod binding".into());
+        }
+        if let Some(pair) = &self.replacement {
+            pair.validate(&self.deployment, &self.partition)
+                .map_err(err)?;
+            if lifetime != Lifetime::DisposablePair
+                || self.node != pair.replacement
+                || self.peers != pair.survivors
+            {
+                return Err("replacement Node does not match the FM assignment".into());
+            }
         }
         if deployment.is_nil()
             || partition.is_nil()

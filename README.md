@@ -79,8 +79,8 @@ On Linux, it also builds and launches the real FM, node and sample
 application binaries automatically. Its process journeys verify application
 write/readback, application-crash failover/restoration and lifecycle cleanup.
 The [standalone schema 2 prototype](docs/replica-manager/implementation-plan.md#standalone-prototype)
-also exercises confirmed pair loss and two-survivor writes, not replacement
-or restart recovery.
+also exercises confirmed pair loss, two-survivor writes, cold replacement
+and later promotion of a rebuilt replica. It does not recover a restarted FM.
 Use `cargo test --workspace -- --list` for the live inventory.
 
 Real-process safety journeys also pause an owned Secondary before a

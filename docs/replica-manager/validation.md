@@ -106,6 +106,11 @@ in the current fixed-Node profile or evidence that an RA store is required.
   The [process journeys](../../kuberic-tests/tests/processes/fm.rs) kill either
   half of a Primary or Secondary, verify the acknowledged value, write again
   and delete only the survivors. This does not qualify Kubernetes fencing.
+- [x] **Standalone cold rebuild:** hold real copy on a fresh pair and check
+  both the FM's two-member configuration and the Primary replicator's
+  `building=true`, `configured=false` observation. Complete admission,
+  replay the old termination, fail over to the rebuilt member, rebuild
+  again and shut down all three. This qualifies bounded local cycles only.
 - [ ] **Kuberic operator:** implement [abnormal retirement](lifetime.md#abnormal-retirement)
   for the new profile. The [planner](../../kuberic-operator/src/plan.rs) uses
   fixed Pod names and rejects failed originals. [Teardown](../../kuberic-operator/src/teardown.rs)
@@ -115,9 +120,17 @@ in the current fixed-Node profile or evidence that an RA store is required.
   Fube [models history-aware redirection](../../fube/crates/libs/fube-ra/tests/entity.rs),
   but its [restart journey](../../fube/crates/tools/fube-cluster/src/tests/restart.rs)
   waits for both Secondaries to apply X. Kuberic's [redirection tests](../../README.md#failover-candidate-redirection-scripted-qualification)
-  inject the recommendation. No fube algorithm defect is established; first
-  determine whether the fixture can hold back replication without stopping
-  progress queries.
+  inject the recommendation. In the [real pause/resume journey](../../kuberic-tests/tests/processes/safety.rs),
+  replica 10 was at 0 and replica 30 at 1 when the write was acknowledged.
+  After Primary death and resume, the winning RA's `failover_progress`
+  showed **1 and 1** at GetLSN. Pausing through the query instead makes the
+  replica unresponsive. The [engine](../../fube/crates/libs/fube-data/src/engine.rs)
+  reports received progress on a Secondary, so holding application apply
+  alone is insufficient. The pinned [fixture](../../fube/crates/samples/hosting-local-app/src/main.rs)
+  has copy and role barriers but no selective replication-receive barrier.
+  A qualification-only gate before receipt on one established data link,
+  independent of RAP and RA control, would allow a deterministic test.
+  This is a fixture gap, not an established election defect.
 
 ## Interruption matrix
 

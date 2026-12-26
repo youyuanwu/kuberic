@@ -17,7 +17,7 @@ pub struct Cluster {
     pub nodes: Vec<OwnedApp>,
     pub configs: Vec<kuberic_node::Config>,
     controls: tempfile::TempDir,
-    _root: tempfile::TempDir,
+    root: tempfile::TempDir,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -141,6 +141,7 @@ impl Cluster {
             kuberic_node::Config {
                 authority: None,
                 schema_version: config.schema_version,
+                replacement: None,
                 deployment: config.deployment.clone(),
                 name: format!("node{}", index + 1),
                 node: placement.clone(),
@@ -175,14 +176,19 @@ impl Cluster {
             node.validate().unwrap();
             let path = root.path().join(format!("node{index}.json"));
             fs::write(&path, serde_json::to_vec(node).unwrap()).unwrap();
-            nodes.push(start(&binaries.node, &path));
+            nodes.push(match lifetime {
+                Lifetime::FixedNode => start(&binaries.node, &path),
+                Lifetime::DisposablePair => {
+                    start_with_args(&binaries.node, &path, &["--pair-events-stdin"])
+                }
+            });
         }
         Self {
             fm,
             nodes,
             configs,
             controls,
-            _root: root,
+            root,
         }
     }
 
@@ -214,7 +220,12 @@ impl Cluster {
         pair
     }
 
-    pub fn confirm_termination(&mut self, index: usize, pair: &Pair, epoch: i64) {
+    pub fn confirm_termination(
+        &mut self,
+        index: usize,
+        pair: &Pair,
+        epoch: i64,
+    ) -> kuberic_fm::PairTermination {
         let host = self.nodes[index].status();
         assert_eq!(host.pid, pair.host);
         assert!(host.reaped && host.group_drained);
@@ -232,6 +243,47 @@ impl Cluster {
         let mut frame = serde_json::to_vec(&receipt).unwrap();
         frame.push(b'\n');
         self.fm.command(&frame).unwrap();
+        receipt
+    }
+
+    pub async fn replace_pair(
+        &mut self,
+        index: usize,
+        predecessor: kuberic_fm::PairTermination,
+        removal_epoch: i64,
+    ) {
+        assert!(self.nodes[index].status().reaped);
+        let mut request = serde_json::to_vec(&kuberic_fm::PairEvent::Replace {
+            predecessor: predecessor.clone(),
+            removal_epoch,
+        })
+        .unwrap();
+        request.push(b'\n');
+        self.fm.command(&request).unwrap();
+        let status = self.until("restoring").await;
+        let assignment: kuberic_fm::PairReplacement =
+            serde_json::from_value(status["pair_replacement"].clone()).unwrap();
+        assert_eq!(assignment.predecessor, predecessor);
+        assert_eq!(assignment.removal_epoch, removal_epoch);
+        let mut frame = serde_json::to_vec(&assignment).unwrap();
+        frame.push(b'\n');
+        for (slot, host) in self.nodes.iter_mut().enumerate() {
+            if slot != index {
+                host.command(&frame).unwrap();
+            }
+        }
+        let config = &mut self.configs[index];
+        assert_eq!(config.node, predecessor.placement);
+        config.node = assignment.replacement.clone();
+        config.peers = assignment.survivors.to_vec();
+        config.replacement = Some(Box::new(assignment));
+        let name = format!("node{index}-instance-{}", config.node.identity.instance);
+        config.run_directory = self.root.path().join(&name);
+        assert!(!config.run_directory.exists());
+        config.validate().unwrap();
+        let path = self.root.path().join(format!("{name}.json"));
+        fs::write(&path, serde_json::to_vec(config).unwrap()).unwrap();
+        self.nodes[index] = start_with_args(&binaries().node, &path, &["--pair-events-stdin"]);
     }
 
     pub async fn until_registration_held(&mut self, index: usize) {
@@ -281,6 +333,9 @@ impl Cluster {
     ) -> Value {
         let config = self.configs[node].clone();
         self.until_status(description, |_| {
+            if !config.run_directory.join("status.json").is_file() {
+                return false;
+            }
             let status = serde_json::from_slice(
                 &fs::read(config.run_directory.join("status.json")).unwrap(),
             )

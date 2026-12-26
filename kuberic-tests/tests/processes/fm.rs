@@ -59,6 +59,125 @@ enum PairFault {
     Application,
 }
 
+#[tokio::test]
+async fn disposable_pair_empty_rebuild_cannot_vote_during_copy_and_can_later_lead() {
+    rebuild(false).await;
+}
+
+#[tokio::test]
+async fn disposable_pair_loss_during_copy_blocks_without_admitting_the_idle() {
+    rebuild(true).await;
+}
+
+async fn rebuild(interrupt_copy: bool) {
+    let mut cluster = Cluster::start_pairs(Startup::Normal);
+    let initial = cluster.until("serving").await;
+    let endpoint = initial["service_endpoint"].as_str().unwrap();
+    assert!(application(endpoint, "write").await.starts_with("OK"));
+    wait_replicated(endpoint).await;
+    for victim in [0, 1] {
+        let before = cluster.until("serving").await;
+        let lost = cluster.pair(victim);
+        lost.crash_host();
+        assert_eq!(reap(&mut cluster.nodes[victim]).await.signal(), Some(9));
+        wait_application_stopped(lost.application).await;
+        let receipt = cluster.confirm_termination(
+            victim,
+            &lost,
+            before["configuration_epoch"].as_i64().unwrap(),
+        );
+        let degraded = cluster.until("degraded").await;
+        let endpoint = degraded["service_endpoint"].as_str().unwrap();
+        if victim == 1 {
+            assert_eq!(
+                degraded["primary_node_id"],
+                cluster.configs[0].node.identity.id
+            );
+            assert!(application(endpoint, "read")
+                .await
+                .contains("value=continued"));
+            assert!(application(endpoint, "write-final").await.starts_with("OK"));
+        }
+        cluster.hold_next_copy(victim);
+        cluster
+            .replace_pair(
+                victim,
+                receipt.clone(),
+                degraded["configuration_epoch"].as_i64().unwrap(),
+            )
+            .await;
+        let idle = cluster
+            .until_node(victim, "fresh pair copying", |status| {
+                status["replica_role"] == 2
+                    && status["runtime_root"].as_str().is_some_and(|root| {
+                        Path::new(root)
+                            .join("deployment/HostingLocalStatefulApp_App1/work/local-copy.held")
+                            .exists()
+                    })
+            })
+            .await;
+        let fresh = cluster.pair(victim);
+        assert_ne!(fresh.host, lost.host);
+        assert_ne!(fresh.application, lost.application);
+        assert!(fresh.placement.identity.instance > lost.placement.identity.instance);
+        assert!(fresh.placement.replica_id > lost.placement.replica_id);
+        assert_eq!(idle["replica_role"], 2);
+        assert_eq!(idle["local_configuration_complete"], false);
+        assert_eq!(
+            cluster.status().unwrap()["completed_configuration"],
+            degraded["completed_configuration"]
+        );
+        let data: Value = serde_json::from_str(&application(endpoint, "state").await).unwrap();
+        let peer = data["peers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|peer| peer["replica"] == idle["replica_id"])
+            .unwrap();
+        assert_eq!(peer["building"], true);
+        assert_eq!(peer["configured"], false);
+        if interrupt_copy {
+            fresh.crash_host();
+            assert_eq!(reap(&mut cluster.nodes[victim]).await.signal(), Some(9));
+            wait_application_stopped(fresh.application).await;
+            let blocked = cluster.until_failed().await;
+            assert!(blocked["service_endpoint"].is_null());
+            assert_eq!(
+                blocked["completed_configuration"],
+                degraded["completed_configuration"]
+            );
+            cluster.cleanup_failed_except(Some(victim)).await;
+            return;
+        }
+        fs::write(cluster.work(victim).join("local-copy.release"), b"release").unwrap();
+        let admitted = cluster.until("serving").await;
+        assert_eq!(
+            admitted["completed_configuration"]["members"]
+                .as_object()
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(
+            admitted["completed_configuration"]["members"][&fresh.placement.identity.id]
+                ["replica_id"],
+            fresh.placement.replica_id
+        );
+        assert_eq!(admitted["service_endpoint"], endpoint);
+        // A delayed supervisor frame must not retire the new owner of the slot.
+        let mut delayed = serde_json::to_vec(&receipt).unwrap();
+        delayed.push(b'\n');
+        cluster.fm.command(&delayed).unwrap();
+        if victim == 0 {
+            assert!(application(endpoint, "write-more").await.starts_with("OK"));
+        } else {
+            assert!(application(endpoint, "read").await.contains("value=final"));
+        }
+        wait_replicated(endpoint).await;
+    }
+    shutdown(cluster).await;
+}
+
 async fn pair_loss(fault: PairFault, startup: Startup, victim: usize) {
     let mut cluster = Cluster::start_pairs(startup);
     let before = if startup == Startup::HoldRegistration(victim) {
@@ -160,17 +279,7 @@ async fn pair_loss(fault: PairFault, startup: Startup, victim: usize) {
         .await
         .contains("value=continued"));
 
-    terminate(&cluster.fm);
-    let shutdown = cluster.until("awaiting_node_shutdown").await;
-    assert_eq!(shutdown["deleted_nodes"], 2);
-    for (index, _) in &survivors {
-        terminate(&cluster.nodes[*index]);
-    }
-    for (index, _) in survivors {
-        finish(&mut cluster.nodes[index]).await;
-    }
-    finish(&mut cluster.fm).await;
-    assert_eq!(cluster.status().unwrap()["phase"], "stopped");
+    shutdown(cluster).await;
 }
 
 #[tokio::test]
@@ -349,18 +458,30 @@ async fn lifecycle(mut cluster: Cluster, fault: Fault) {
         }
     }
 
+    shutdown(cluster).await;
+}
+
+pub(super) async fn shutdown(mut cluster: Cluster) {
     terminate(&cluster.fm);
     let status = cluster.until("awaiting_node_shutdown").await;
     assert!(status["service_endpoint"].is_null());
-    for node in &cluster.nodes {
-        terminate(node);
+    let live: Vec<_> = cluster
+        .nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(index, node)| (!node.status().reaped).then_some(index))
+        .collect();
+    assert_eq!(status["deleted_nodes"], live.len());
+    for &index in &live {
+        terminate(&cluster.nodes[index]);
     }
-    for node in &mut cluster.nodes {
-        finish(node).await;
+    for &index in &live {
+        finish(&mut cluster.nodes[index]).await;
     }
     finish(&mut cluster.fm).await;
     assert_eq!(cluster.status().unwrap()["phase"], "stopped");
-    for config in &cluster.configs {
+    for index in live {
+        let config = &cluster.configs[index];
         let status: Value =
             serde_json::from_slice(&fs::read(config.run_directory.join("status.json")).unwrap())
                 .unwrap();
