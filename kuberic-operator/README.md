@@ -8,6 +8,30 @@ experimental `unstable-runtime-reconcile-on` feature. Each KubericSet UID has it
 FM/process admission and a reserved concrete Pod-IP listener. Name reuse cannot
 reuse another UID's authority.
 
+## Experimental disposable pairs
+
+The default is still fixed Nodes (schema 1). For a **fresh** volatile 3/2
+set, both `kuberic-operator run --experimental-disposable-pairs` and
+`spec.disposablePairs: true` are required. The generated Deployment does
+not set the flag. The [KinD journey](../kuberic-kind-tests/README.md#disposable-pair-qualification)
+enables it only in its own namespace.
+
+The operator must have seen the exact Pod UID and container ID running
+before it can accept an abnormal termination. It requires a private PID
+namespace, a single non-restarting Node container, matching kubelet exit
+evidence and an incarnation-bound supervisor crash report. A missing Pod,
+EOF, signal request or timeout does not suffice. The normal teardown report
+is not used as a crash receipt.
+
+After survivor removal, the operator replaces the Pod and ConfigMap at
+the same names with new UIDs. The new Pod may have a different IP. Nodes
+watch and directly read their named parent to validate assignment changes;
+the replacement registers empty and joins through native copy and admission.
+See the [authority protocol](../docs/replica-manager/authority.md). This
+does not cover machine loss, partitions, simultaneous crashes, or FM restart.
+
+## Fixed-Node lifecycle
+
 Before new client publication, the reconciler commits the native-completed
 Primary and configuration epoch by KubericSet status CAS. This gate covers
 bootstrap, handoff, application-loss reconfiguration and final repair

@@ -117,9 +117,10 @@ in the current fixed-Node profile or evidence that an RA store is required.
   Secondary, replay the old finalizer action and delete the parent between
   removal and release. Survivor-only teardown requires both real native and
   cleanup receipts.
-- [ ] **Deployment:** qualify kubelet termination, container containment,
-  changed Pod IPs, Node-side observation and live routing before enabling
-  this profile in `PodProcesses`.
+- [x] **Opt-in deployment:** the [KinD journey](../../kuberic-kind-tests/README.md#disposable-pair-qualification)
+  exercises application and RA host loss, kubelet termination, changed
+  Pod IPs, scoped Node API access, two rebuilds and live ClusterIP routing.
+  It requires an intact supervisor, a running operator and healthy workers.
 - [ ] **Kuberic integration tests:** qualify the unequal-progress variant.
   Fube [models history-aware redirection](../../fube/crates/libs/fube-ra/tests/entity.rs),
   but its [restart journey](../../fube/crates/tools/fube-cluster/src/tests/restart.rs)

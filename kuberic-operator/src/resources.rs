@@ -210,23 +210,48 @@ pub(crate) fn matches_config(map: &ConfigMap, cohort: &FrozenCohort, index: usiz
     else {
         return Ok(false);
     };
-    let mut expected = runner_config(cohort, index)?;
+    let expected = runner_config(cohort, index)?;
     if cohort.allocation.spec.disposable_pairs {
         // A survivor's immutable launch map predates any live peer updates.
         let launched: kuberic_node::Config = serde_json::from_str(json)?;
-        launched.validate().map_err(anyhow::Error::msg)?;
-        for (peer, original) in expected.peers.iter_mut().zip(&launched.peers) {
-            if peer.identity.id != original.identity.id
-                || peer.address != original.address
-                || (peer != original
-                    && !(peer.identity.instance > original.identity.instance
-                        && peer.replica_id > original.replica_id
-                        && peer.replica_instance > original.replica_instance))
-            {
-                return Ok(false);
-            }
-            *peer = original.clone();
-        }
+        return Ok(map.immutable == Some(true) && launch_matches(&launched, cohort, index)?);
     }
     Ok(map.immutable == Some(true) && *json == serde_json::to_string(&expected)?)
+}
+
+pub fn launch_matches(
+    launched: &kuberic_node::Config,
+    current: &FrozenCohort,
+    index: usize,
+) -> Result<bool> {
+    launched.validate().map_err(anyhow::Error::msg)?;
+    let original = &launched
+        .authority
+        .as_ref()
+        .context("missing launch authority")?
+        .cohort;
+    if original.allocation != current.allocation
+        || original.bindings[index] != current.bindings[index]
+        || serde_json::to_value(launched)? != serde_json::to_value(runner_config(original, index)?)?
+    {
+        return Ok(false);
+    }
+    Ok(current
+        .bindings
+        .iter()
+        .zip(&original.bindings)
+        .all(|(now, old)| {
+            now == old
+                || now
+                    .pair
+                    .as_ref()
+                    .zip(old.pair.as_ref())
+                    .is_some_and(|(next, prev)| {
+                        next.node_instance > prev.node_instance
+                            && next.replica.replica_id > prev.replica.replica_id
+                            && next.replica.replica_instance > prev.replica.replica_instance
+                            && now.pod_uid != old.pod_uid
+                            && now.config_map_uid != old.config_map_uid
+                    })
+        }))
 }

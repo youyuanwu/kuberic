@@ -251,6 +251,96 @@ async fn deployed_process_backend_cannot_enable_local_pair_recovery() {
 }
 
 #[tokio::test]
+async fn disposable_pair_requires_matching_running_container_and_abnormal_report() {
+    let fixture = Fixture::new().await;
+    fixture.serving().await;
+    let mut cohort = fixture.set().await.status.unwrap().cohort().unwrap();
+    cohort.allocation.spec.disposable_pairs = true;
+    for (binding, node) in cohort.bindings.iter_mut().zip(&cohort.allocation.nodes) {
+        binding.pair = Some(kuberic_operator::PairIdentity {
+            node_instance: 1,
+            replica: kuberic_operator::NativeReplicaIdentity {
+                replica_id: node.replica_id,
+                replica_instance: 1,
+            },
+        });
+    }
+    let pods: Api<Pod> = Api::namespaced(fixture.client.clone(), NAMESPACE);
+    let name = &cohort.allocation.nodes[0].pod_name;
+    let id = "containerd://original";
+    let report = serde_json::json!({
+        "resource_uid": cohort.allocation.resource_uid, "pod_uid": cohort.bindings[0].pod_uid,
+        "deployment": cohort.allocation.deployment, "placement": cohort.fm_config().unwrap().nodes[0],
+        "host_pid": 42, "application_pid": 43
+    });
+    for case in [
+        "unobserved",
+        "changed",
+        "restart",
+        "wrong Pod",
+        "missing",
+        "exact",
+    ] {
+        let owner = PodProcesses::new(fixture.client.clone(), NAMESPACE).with_disposable_pairs();
+        owner.reserve(&cohort.allocation).await.unwrap();
+        let mut pod = pods.get(name).await.unwrap();
+        let mut container = ContainerStatus {
+            name: "node".into(),
+            container_id: Some(id.into()),
+            state: Some(ContainerState {
+                running: Some(Default::default()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        if case != "unobserved" {
+            pod.status.as_mut().unwrap().container_statuses = Some(vec![container.clone()]);
+            pod = pods
+                .replace_status(name, &PostParams::default(), &pod)
+                .await
+                .unwrap();
+            owner.observe(&cohort).await.unwrap();
+        }
+        let mut message = report.clone();
+        if case == "wrong Pod" {
+            message["pod_uid"] = "another".into();
+        }
+        if case == "changed" {
+            container.container_id = Some("containerd://other".into());
+        }
+        if case == "restart" {
+            container.restart_count = 1;
+        }
+        container.state = Some(ContainerState {
+            terminated: Some(ContainerStateTerminated {
+                exit_code: 1,
+                container_id: container.container_id.clone(),
+                finished_at: Some(serde_json::from_str("\"2026-01-01T00:00:00Z\"").unwrap()),
+                message: (case != "missing").then(|| message.to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        pod.status.as_mut().unwrap().container_statuses = Some(vec![container]);
+        pods.replace_status(name, &PostParams::default(), &pod)
+            .await
+            .unwrap();
+        let observed = owner.observe(&cohort).await.unwrap().unwrap();
+        let exit = owner.pair_exit().await.unwrap();
+        if case == "exact" {
+            assert_eq!(exit.unwrap().container_id.as_deref(), Some(id));
+            assert_eq!(observed.nodes[0].outcome, CleanupState::Pending);
+        } else {
+            assert!(exit.is_none(), "{case}");
+            assert!(
+                matches!(observed.nodes[0].outcome, CleanupState::Failed(_)),
+                "{case}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn deployed_receipts_are_original_cached_evidence_and_failures_withdraw_routing() {
     let fixture = Fixture::new().await;
     fixture.serving().await;

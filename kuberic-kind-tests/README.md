@@ -50,6 +50,24 @@ just kind-diagnostics
 installation separately for debugging. CI runs the real-cluster journeys and
 always attempts owned-cluster deletion.
 
+## Disposable pair qualification
+
+With the owned cluster and environment above, run just this journey with:
+
+```sh
+cargo test --locked -p kuberic-kind-tests --test kind disposable_pairs -- --ignored --nocapture
+```
+
+The test explicitly enables the experimental operator flag and the set's
+`disposablePairs` field. It checks scoped Node credentials, kills the Primary
+application, waits for replacement and full native membership, then kills
+the next Primary's RA host. Each cycle requires a different Pod UID,
+ConfigMap UID and IP, unchanged survivors and operator, and preserved reads
+and continuing writes through the client ClusterIP. The rebuilt replica
+becomes Primary on the second cycle. Final cleanup is matched to the last
+cohort, not the original Pod names. Only the host injects faults; the driver
+has no workload mutation privileges.
+
 ## What is exercised
 
 The host test process prepares and observes the isolated cluster. Ordinary

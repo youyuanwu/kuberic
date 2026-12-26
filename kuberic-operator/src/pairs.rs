@@ -126,6 +126,10 @@ pub(crate) fn plan(observation: &Observation, settings: &Settings) -> Result<Opt
     );
     let exit = exit.context("missing physical pair termination proof")?;
     ensure!(
+        retired.is_none_or(|r| r.container_id == exit.container_id),
+        "terminated container changed"
+    );
+    ensure!(
         binding.pod_uid == exit.pod_uid && exit.placement == cohort.fm_config()?.nodes[index],
         "pair exit changed its Pod UID or incarnation"
     );
@@ -334,18 +338,17 @@ pub(crate) fn plan(observation: &Observation, settings: &Settings) -> Result<Opt
     let Some(ip) = pod.status.as_ref().and_then(|s| s.pod_ip.as_ref()) else {
         return Ok(Some(Plan::Wait));
     };
-    ensure!(
-        *ip == binding.ip,
-        "local replacement requires the same address"
-    );
     let Some(pair) = &report.status.pair_replacement else {
         return Ok(Some(Plan::PairEvent(Box::new(PairEvent::Replace {
             predecessor,
             removal_epoch,
+            ip: Some(ip.parse()?),
         }))));
     };
     ensure!(
-        pair.predecessor == predecessor && pair.removal_epoch == removal_epoch,
+        pair.predecessor == predecessor
+            && pair.removal_epoch == removal_epoch
+            && pair.replacement.address.ip().to_string() == *ip,
         "changed FM assignment"
     );
     let mut next = status.clone();

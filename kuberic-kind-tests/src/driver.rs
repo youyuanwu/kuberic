@@ -36,14 +36,14 @@ pub fn inspect_node(cohort: &FrozenCohort, node_index: usize) -> Result<serde_js
     let projected: serde_json::Value =
         serde_json::from_slice(&std::fs::read("/etc/fube/node.json")?)?;
     ensure!(
-        projected == serde_json::to_value(&config)?,
+        resources::launch_matches(&serde_json::from_value(projected)?, cohort, node_index)?,
         "fault injection configuration differs from the accepted original cohort"
     );
     let status: serde_json::Value =
         serde_json::from_slice(&std::fs::read(config.run_directory.join("status.json"))?)?;
     ensure!(
         status["deployment"] == config.deployment
-            && status["node"]["id"] == config.node.identity.id
+            && status["node"] == serde_json::to_value(&config.node.identity)?
             && status["stage"] == "running",
         "original node is not running: {status}"
     );
@@ -166,12 +166,12 @@ pub fn copy_barrier(
     }))
 }
 
-pub fn crash_primary_app(cohort: &FrozenCohort, node_index: usize) -> Result<()> {
-    crash_application(cohort, node_index, 4, "primary_app_crashed")
+pub fn crash_primary_app(cohort: &FrozenCohort, node_index: usize, host: bool) -> Result<()> {
+    crash_application(cohort, node_index, 4, "primary_app_crashed", host)
 }
 
 pub fn crash_secondary_app(cohort: &FrozenCohort, node_index: usize) -> Result<()> {
-    crash_application(cohort, node_index, 3, "secondary_app_crashed")
+    crash_application(cohort, node_index, 3, "secondary_app_crashed", false)
 }
 
 fn crash_application(
@@ -179,6 +179,7 @@ fn crash_application(
     node_index: usize,
     role: i32,
     event: &str,
+    host: bool,
 ) -> Result<()> {
     let status = inspect_node(cohort, node_index)?;
     ensure!(
@@ -198,9 +199,27 @@ fn crash_application(
                 .is_some_and(|name| name == "hosting-local-app"),
         "fault target is not the original sample application"
     );
+    let target = if host {
+        let parent = std::fs::read_to_string(format!("/proc/{pid}/status"))?
+            .lines()
+            .find_map(|line| line.strip_prefix("PPid:"))
+            .context("missing application parent")?
+            .trim()
+            .parse::<u64>()?;
+        ensure!(
+            cohort.allocation.spec.disposable_pairs
+                && parent > 1
+                && std::fs::read_link(format!("/proc/{parent}/exe"))?
+                    == std::path::Path::new("/opt/kuberic/kuberic-node-host"),
+            "unexpected paired application parent"
+        );
+        parent
+    } else {
+        pid
+    };
     ensure!(
         std::process::Command::new("/bin/kill")
-            .args(["-KILL", &pid.to_string()])
+            .args(["-KILL", &target.to_string()])
             .status()?
             .success(),
         "crashing the exact original application failed"
@@ -208,7 +227,7 @@ fn crash_application(
     println!(
         "{}",
         serde_json::json!({
-            "event": event, "set_uid": cohort.allocation.resource_uid,
+            "event": event, "set_uid": cohort.allocation.resource_uid, "host_fault": host,
             "pod_uid": cohort.bindings[node_index].pod_uid, "application_pid": pid,
             "node_index": node_index, "replica_id": status["replica_id"],
             "replica_instance": status["replica_instance"]

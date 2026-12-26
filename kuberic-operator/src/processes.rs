@@ -8,7 +8,7 @@ use tokio::sync::Mutex;
 
 use crate::{
     node::Report, resources, Allocation, BackendAdmission, CleanupState, FrozenCohort, NodeCleanup,
-    ProcessApi, ProcessObservation,
+    PairExit, ProcessApi, ProcessObservation,
 };
 
 pub const FINALIZER: &str = "operator.kuberic.io/cleanup-report";
@@ -18,6 +18,121 @@ pub struct PodProcesses {
     pods: Api<Pod>,
     cohort: Mutex<Option<FrozenCohort>>,
     reports: Mutex<BTreeMap<String, Report>>,
+    pairs: Option<Mutex<PairTracker>>,
+}
+
+#[derive(Default)]
+struct PairTracker {
+    running: BTreeMap<String, String>,
+    exit: Option<PairExit>,
+}
+
+impl PairTracker {
+    fn observe(&mut self, pod: &Pod, cohort: &FrozenCohort, index: usize) -> Result<bool> {
+        let uid = &cohort.bindings[index].pod_uid;
+        let spec = pod.spec.as_ref().context("missing pair Pod spec")?;
+        ensure!(
+            pod.uid().as_ref() == Some(uid)
+                && spec.restart_policy.as_deref() == Some("Never")
+                && spec.host_pid != Some(true)
+                && spec.share_process_namespace != Some(true)
+                && spec.containers.len() == 1
+                && spec.containers[0].name == "node",
+            "pair requires an isolated, non-restarting container"
+        );
+        let Some(containers) = pod
+            .status
+            .as_ref()
+            .and_then(|s| s.container_statuses.as_ref())
+        else {
+            return Ok(false);
+        };
+        ensure!(
+            containers.len() == 1 && containers[0].name == "node",
+            "unexpected pair containers"
+        );
+        let container = &containers[0];
+        ensure!(
+            container.restart_count == 0
+                && container
+                    .last_state
+                    .as_ref()
+                    .is_none_or(|s| s.terminated.is_none()),
+            "pair container lifetime changed"
+        );
+        let Some(state) = &container.state else {
+            return Ok(false);
+        };
+        if state.running.is_none() && state.terminated.is_none() {
+            return Ok(false);
+        }
+        let id = container
+            .container_id
+            .as_ref()
+            .filter(|id| !id.is_empty())
+            .context("unidentified container")?;
+        if state.running.is_some() {
+            ensure!(
+                state.terminated.is_none()
+                    && self
+                        .running
+                        .entry(uid.clone())
+                        .or_insert_with(|| id.clone())
+                        == id,
+                "pair container identity changed"
+            );
+            return Ok(false);
+        }
+        let terminated = state
+            .terminated
+            .as_ref()
+            .context("missing termination state")?;
+        ensure!(
+            self.running.get(uid) == Some(id)
+                && terminated.container_id.as_ref() == Some(id)
+                && terminated.finished_at.is_some(),
+            "termination does not match observed running container"
+        );
+        if terminated.exit_code == 0 {
+            return Ok(false);
+        }
+        ensure!(
+            pod.metadata.deletion_timestamp.is_none()
+                && pod.finalizers().iter().any(|f| f == FINALIZER)
+                && terminated.exit_code == 1
+                && terminated.signal.unwrap_or(0) == 0,
+            "unverified abnormal container termination"
+        );
+        let crash: crate::node::PairCrash = serde_json::from_str(
+            terminated
+                .message
+                .as_deref()
+                .context("missing supervisor crash report")?,
+        )?;
+        ensure!(
+            crash.resource_uid == cohort.allocation.resource_uid
+                && crash.pod_uid == *uid
+                && crash.deployment == cohort.allocation.deployment
+                && crash.placement == cohort.fm_config()?.nodes[index]
+                && crash.host_pid > 1
+                && crash.application_pid > 1
+                && crash.host_pid != crash.application_pid,
+            "foreign pair crash report"
+        );
+        let proof = PairExit {
+            pod_uid: uid.clone(),
+            placement: crash.placement,
+            container_id: Some(id.clone()),
+            host_pid: crash.host_pid,
+            application_pid: crash.application_pid,
+        };
+        ensure!(
+            self.exit.as_ref().is_none_or(|old| old == &proof),
+            "another pair failed during recovery"
+        );
+        self.exit = Some(proof);
+        Ok(true)
+    }
 }
 
 impl PodProcesses {
@@ -27,7 +142,13 @@ impl PodProcesses {
             pods: Api::namespaced(client, namespace),
             cohort: Mutex::new(None),
             reports: Mutex::new(BTreeMap::new()),
+            pairs: None,
         }
+    }
+
+    pub fn with_disposable_pairs(mut self) -> Self {
+        self.pairs = Some(Mutex::default());
+        self
     }
 
     pub async fn reports(&self, cohort: &FrozenCohort) -> Result<BTreeMap<String, Report>> {
@@ -36,12 +157,16 @@ impl PodProcesses {
             self.cohort.lock().await.as_ref() == Some(cohort),
             "cleanup report cohort changed"
         );
+        let exit = self.pair_exit().await?;
         let reports = self.reports.lock().await;
         ensure!(
-            reports.len() == cohort.bindings.len(),
+            reports.len() + usize::from(exit.is_some()) == cohort.bindings.len(),
             "missing original physical cleanup reports"
         );
         for binding in &cohort.bindings {
+            if exit.as_ref().is_some_and(|e| e.pod_uid == binding.pod_uid) {
+                continue;
+            }
             reports
                 .get(&binding.pod_uid)
                 .context("missing Pod cleanup report")?
@@ -62,6 +187,57 @@ impl PodProcesses {
 
 #[async_trait]
 impl ProcessApi for PodProcesses {
+    fn supports_pairs(&self) -> bool {
+        self.pairs.is_some()
+    }
+
+    async fn pair_exit(&self) -> Result<Option<PairExit>> {
+        match &self.pairs {
+            Some(pairs) => Ok(pairs.lock().await.exit.clone()),
+            None => Ok(None),
+        }
+    }
+
+    async fn bind_pair(
+        &self,
+        cohort: &FrozenCohort,
+        assignment: &kuberic_fm::PairReplacement,
+    ) -> Result<()> {
+        let mut active = self.cohort.lock().await;
+        let old = active.as_ref().context("missing current cohort")?;
+        crate::pairs::validate_rebind(old, cohort, assignment)?;
+        if old == cohort {
+            return Ok(());
+        }
+        let mut pairs = self
+            .pairs
+            .as_ref()
+            .context("pair backend disabled")?
+            .lock()
+            .await;
+        let exit = pairs
+            .exit
+            .as_ref()
+            .context("missing terminated container")?;
+        let index = old
+            .fm_config()?
+            .nodes
+            .iter()
+            .position(|p| *p == assignment.predecessor.placement)
+            .context("missing predecessor placement")?;
+        ensure!(
+            exit.pod_uid == old.bindings[index].pod_uid
+                && exit.placement == assignment.predecessor.placement
+                && exit.host_pid == assignment.predecessor.host_pid
+                && exit.application_pid == assignment.predecessor.application_pid,
+            "pair assignment changed termination proof"
+        );
+        pairs.running.remove(&old.bindings[index].pod_uid);
+        pairs.exit = None;
+        *active = Some(cohort.clone());
+        Ok(())
+    }
+
     async fn reserve(&self, allocation: &Allocation) -> Result<()> {
         self.admission.reserve(allocation).await
     }
@@ -105,7 +281,24 @@ impl ProcessApi for PodProcesses {
         drop(original);
         let mut reports = self.reports.lock().await;
         let mut nodes = Vec::new();
-        for (node, binding) in cohort.allocation.nodes.iter().zip(&cohort.bindings) {
+        for (index, (node, binding)) in cohort
+            .allocation
+            .nodes
+            .iter()
+            .zip(&cohort.bindings)
+            .enumerate()
+        {
+            if self
+                .pair_exit()
+                .await?
+                .is_some_and(|e| e.pod_uid == binding.pod_uid)
+            {
+                nodes.push(NodeCleanup {
+                    pod_uid: binding.pod_uid.clone(),
+                    outcome: CleanupState::Pending,
+                });
+                continue;
+            }
             let pod = self.pods.get_opt(&node.pod_name).await?;
             let outcome = match pod {
                 Some(pod) => {
@@ -141,6 +334,27 @@ impl ProcessApi for PodProcesses {
                             ),
                         });
                         continue;
+                    }
+                    if cohort.allocation.spec.disposable_pairs {
+                        let mut tracker = self
+                            .pairs
+                            .as_ref()
+                            .context("pair backend disabled")?
+                            .lock()
+                            .await;
+                        match tracker.observe(&pod, cohort, index) {
+                            Ok(false) => {}
+                            result => {
+                                nodes.push(NodeCleanup {
+                                    pod_uid: binding.pod_uid.clone(),
+                                    outcome: match result {
+                                        Ok(_) => CleanupState::Pending,
+                                        Err(error) => CleanupState::Failed(format!("{error:#}")),
+                                    },
+                                });
+                                continue;
+                            }
+                        }
                     }
                     let container = pod
                         .status

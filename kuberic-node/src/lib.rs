@@ -329,8 +329,12 @@ impl Host {
             .enumerate()
             .filter_map(|(index, peer)| {
                 let id = peer.placement.identity.native().expect("validated peer");
-                (self.config.replacement.is_some() || number < u128::from_le_bytes(id.id))
-                    .then_some((u128::from_le_bytes(id.id), index))
+                (self.config.replacement.is_some()
+                    || (self.lifetime == Lifetime::DisposablePair
+                        && self.config.authority.is_some()
+                        && local.instance > 1)
+                    || number < u128::from_le_bytes(id.id))
+                .then_some((u128::from_le_bytes(id.id), index))
             })
             .collect();
         outgoing.sort_unstable();
@@ -826,7 +830,9 @@ pub async fn run_with_pair_events(
         config,
         stop,
         None,
-        Some(kuberic_fm::pair_events().map_err(err)?),
+        Some(replacement::Events::Supervisor(
+            kuberic_fm::pair_events().map_err(err)?,
+        )),
     )
     .await
 }

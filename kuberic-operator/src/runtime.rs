@@ -46,6 +46,7 @@ struct Owner {
 }
 
 pub struct Operator {
+    disposable_pairs: bool,
     client: Client,
     config: Config,
     owners: Mutex<BTreeMap<String, Arc<Owner>>>,
@@ -77,6 +78,7 @@ impl Operator {
         );
         let (native_events, native_receiver) = mpsc::unbounded_channel();
         Ok(Self {
+            disposable_pairs: false,
             client,
             config,
             owners: Mutex::new(BTreeMap::new()),
@@ -84,6 +86,11 @@ impl Operator {
             native_events,
             native_receiver: Mutex::new(Some(native_receiver)),
         })
+    }
+
+    pub fn with_disposable_pairs(mut self) -> Self {
+        self.disposable_pairs = true;
+        self
     }
 
     async fn owner(&self, set: &KubericSet) -> Result<Arc<Owner>> {
@@ -114,10 +121,12 @@ impl Operator {
                     .context("operator native event queue closed")
             },
         ));
-        let processes = Arc::new(PodProcesses::new(
-            self.client.clone(),
-            &self.config.namespace,
-        ));
+        let processes = PodProcesses::new(self.client.clone(), &self.config.namespace);
+        let processes = Arc::new(if self.disposable_pairs && set.spec.disposable_pairs {
+            processes.with_disposable_pairs()
+        } else {
+            processes
+        });
         let reconciler = Reconciler::new(
             self.client.clone(),
             Settings {
@@ -224,9 +233,11 @@ impl Operator {
         if !native.joined || native.status.phase != kuberic_fm::Phase::Stopped {
             return Ok(());
         }
+        let exit = owner.processes.pair_exit().await?;
         ensure!(
             native.status.error.is_none()
-                && native.status.deleted_nodes == native.cohort.bindings.len(),
+                && native.status.deleted_nodes + usize::from(exit.is_some())
+                    == native.cohort.bindings.len(),
             "native FM joined without original deletion acknowledgements"
         );
         let reports = owner.processes.reports(&native.cohort).await?;

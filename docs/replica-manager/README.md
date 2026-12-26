@@ -1,6 +1,6 @@
 # Replica management without a persistent RA store
 
-**Design proposal with standalone and mock-controller Linux prototypes.** This is an alternative to the
+**Experimental profile with local and KinD qualification.** This is an alternative to the
 [original-Node restart design](../operator-restart-design.md), not a change
 to [current support](../../README.md#current-scope). The first target is one
 volatile Service Fabric (SF) partition, three replicas, a write quorum of two,
@@ -11,8 +11,9 @@ shared process fate, survivor reconfiguration and a cold rebuild back to three.
 The real unequal-progress election case is still [open](validation.md#required-variant-responsive-survivors-with-unequal-progress).
 The [local controller journey](implementation-plan.md#local-controller-prototype)
 uses the production reconciler with a mock API and real child processes.
-The diagram below describes the target; the deployed operator still requires
-the fixed-Node profile.
+The [deployed journey](../../kuberic-kind-tests/README.md#disposable-pair-qualification)
+uses real Pod termination, Node API access, address changes and Service
+routing. The deployed operator defaults to fixed Nodes.
 
 **Reconstruct the assignment, not the lost agent.** Kubernetes remembers
 which configuration the Failover Manager (FM) accepted. A surviving

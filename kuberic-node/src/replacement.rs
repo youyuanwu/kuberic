@@ -4,14 +4,24 @@ use fube_node::control::wire::{self, Target};
 use kuberic_fm::PairReplacement;
 use tokio::{net::TcpListener, sync::mpsc, time::Instant};
 
-use crate::{err, ra, Host, Peer, Result};
+use crate::{err, ra, Host, Peer, Placement, Result};
 
-pub(super) type Events = mpsc::Receiver<anyhow::Result<PairReplacement>>;
+pub(super) enum Events {
+    Supervisor(mpsc::Receiver<anyhow::Result<PairReplacement>>),
+    Parent(mpsc::Receiver<Update>),
+}
+
+pub(super) struct Update {
+    pub previous: Placement,
+    pub replacement: Placement,
+    pub survivors: [Placement; 2],
+    pub removal_epoch: i64,
+}
 
 #[derive(Default)]
 pub(super) struct Updates {
     pub events: Option<Events>,
-    pending: Option<(PairReplacement, Instant)>,
+    pending: Option<(Update, Instant)>,
     listener: Option<(usize, TcpListener, Instant)>,
 }
 
@@ -47,27 +57,36 @@ impl Host {
         let (assignment, deadline) = match self.replacement.pending.take() {
             Some(pending) => pending,
             None => {
-                let events = self
-                    .replacement
-                    .events
-                    .as_mut()
-                    .expect("standalone pair owner");
-                let Ok(event) = events.try_recv() else {
-                    return Ok(());
+                let events = self.replacement.events.as_mut().expect("pair owner");
+                let update = match events {
+                    Events::Supervisor(events) => {
+                        let Ok(event) = events.try_recv() else {
+                            return Ok(());
+                        };
+                        let pair = event.map_err(err)?;
+                        pair.validate(&self.config.deployment, &self.config.partition)
+                            .map_err(err)?;
+                        Update {
+                            previous: pair.predecessor.placement,
+                            replacement: pair.replacement,
+                            survivors: pair.survivors,
+                            removal_epoch: pair.removal_epoch,
+                        }
+                    }
+                    Events::Parent(events) => {
+                        let Ok(event) = events.try_recv() else {
+                            return Ok(());
+                        };
+                        event
+                    }
                 };
-                (
-                    event.map_err(err)?,
-                    Instant::now() + self.config.startup_budget(),
-                )
+                (update, Instant::now() + self.config.startup_budget())
             }
         };
         if Instant::now() >= deadline {
             return Err("peer replacement did not drain before deadline".into());
         }
-        assignment
-            .validate(&self.config.deployment, &self.config.partition)
-            .map_err(err)?;
-        let old = &assignment.predecessor.placement;
+        let old = &assignment.previous;
         if self.peers.iter().any(|peer| {
             peer.placement.identity.id == old.identity.id
                 && peer.placement.identity.instance > old.identity.instance

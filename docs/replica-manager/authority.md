@@ -26,11 +26,13 @@ replica identity alongside the Pod UID, ConfigMap UID, IP and control port.
 3. New resources carry the retired UID in the `operator.kuberic.io/replaces`
    annotation. The operator commits the successor allocation and exact new
    bindings before publishing a launch configuration. The local supervisor
-   relays the committed assignment to both survivors. The final three-member
+   relays the committed assignment to both survivors; deployed Nodes read
+   it directly from the named parent. The final three-member
    completion clears the outstanding retirement.
 
-This is a local, live-owner protocol. The deployed backend must additionally
-identify the exact container incarnation and qualify its termination evidence.
+This is a live-owner protocol. The deployed backend additionally checks the
+running and terminated container IDs and retains `pairRetirement.containerId`
+in the loss CAS. Pod names or PIDs alone never establish termination.
 
 ## Proposed durable state
 

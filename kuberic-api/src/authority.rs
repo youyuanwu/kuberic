@@ -425,7 +425,6 @@ fn validate_pairs(
             retired.vacated
                 && current.pod_uid != retired.predecessor.pod_uid
                 && current.config_map_uid != retired.predecessor.config_map_uid
-                && current.ip == retired.predecessor.ip
                 && current.control_port == retired.predecessor.control_port
                 && old.node_instance.checked_add(1) == Some(new.node_instance)
                 && repair.successor.as_ref() == Some(&new.replica),

@@ -15,6 +15,8 @@ struct Arguments {
 #[derive(Subcommand)]
 enum Operation {
     Run {
+        #[arg(long)]
+        experimental_disposable_pairs: bool,
         #[arg(long, env = "POD_NAMESPACE")]
         namespace: String,
         #[arg(long, env = "POD_IP")]
@@ -49,6 +51,7 @@ async fn main() -> Result<()> {
             )?)?
         ),
         Operation::Run {
+            experimental_disposable_pairs,
             namespace,
             advertise_ip,
             node_port,
@@ -62,7 +65,7 @@ async fn main() -> Result<()> {
                 signal(SignalKind::terminate()).context("installing operator SIGTERM handler")?;
             let mut interrupt =
                 signal(SignalKind::interrupt()).context("installing operator SIGINT handler")?;
-            let operator = Arc::new(Operator::new(
+            let operator = Operator::new(
                 kube::Client::try_default().await?,
                 Config {
                     namespace,
@@ -71,7 +74,12 @@ async fn main() -> Result<()> {
                     teardown_timeout_ms,
                     requeue: Duration::from_millis(requeue_ms),
                 },
-            )?);
+            )?;
+            let operator = Arc::new(if experimental_disposable_pairs {
+                operator.with_disposable_pairs()
+            } else {
+                operator
+            });
             operator
                 .run(async move {
                     tokio::select! {

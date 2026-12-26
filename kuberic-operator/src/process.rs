@@ -47,6 +47,7 @@ pub struct ProcessObservation {
 /// Independently verified physical exit, never a successful native cleanup.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PairExit {
+    pub container_id: Option<String>,
     pub pod_uid: String,
     pub placement: kuberic_fm::Placement,
     pub host_pid: u32,

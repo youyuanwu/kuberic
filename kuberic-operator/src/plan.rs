@@ -861,7 +861,22 @@ pub(crate) fn native_work_plan(observation: &Observation) -> Result<Option<Plan>
         "original native work owner is unavailable"
     );
     let authority = AuthorityView::new(&observation.set)?;
-    if let Some(status) = authority.native_status(proposal)? {
+    if let Some(mut status) = authority.native_status(proposal)? {
+        if matches!(
+            proposal.pair_event(),
+            Some(kuberic_fm::PairEvent::Terminated(_))
+        ) {
+            let exit = observation
+                .pair_exit
+                .as_ref()
+                .context("missing pair exit")?;
+            status
+                .pair_retirement
+                .as_mut()
+                .context("missing pair retirement")?
+                .container_id
+                .clone_from(&exit.container_id);
+        }
         return Ok(Some(Plan::Status(Box::new(status))));
     }
     let canonical = authority.projection();

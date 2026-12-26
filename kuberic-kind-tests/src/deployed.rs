@@ -28,6 +28,8 @@ pub async fn run(scenario: Scenario) -> Result<()> {
     ))?;
     desired.metadata.namespace = Some(namespace.clone());
     desired.spec.image = image;
+    let pairs = scenario == Scenario::DisposablePairs;
+    desired.spec.disposable_pairs = pairs;
     if scenario == Scenario::CopyHeldSecondaryRepair {
         desired.spec.package_path = "/opt/fube/gated-package".into();
         let arguments = desired
@@ -79,7 +81,7 @@ pub async fn run(scenario: Scenario) -> Result<()> {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
-    let cohort = started
+    let mut cohort = started
         .status
         .as_ref()
         .and_then(|status| status.cohort())
@@ -99,7 +101,7 @@ pub async fn run(scenario: Scenario) -> Result<()> {
         .and_then(|status| status.native_authority.as_ref())
         .context("missing discovery owner")?
         .owner;
-    if scenario == Scenario::NodeAuthority {
+    if scenario == Scenario::NodeAuthority || pairs {
         println!(
             "{}",
             serde_json::json!({
@@ -233,10 +235,11 @@ pub async fn run(scenario: Scenario) -> Result<()> {
         if matches!(
             scenario,
             Scenario::PrimaryAppFailover
+                | Scenario::DisposablePairs
                 | Scenario::SecondaryAppRepair
                 | Scenario::CopyHeldSecondaryRepair
         ) {
-            let secondary = scenario != Scenario::PrimaryAppFailover;
+            let secondary = scenario != Scenario::PrimaryAppFailover && !pairs;
             let mut previous_endpoint = started
                 .status
                 .as_ref()
@@ -297,7 +300,7 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                     let status = current.status.as_ref().context("failover status")?;
                     ensure!(
                         current.uid().as_deref() == Some(&uid)
-                            && status.cohort().as_ref() == Some(&cohort)
+                            && (pairs || status.cohort().as_ref() == Some(&cohort))
                             && status.phase != ControllerPhase::Blocked,
                         "failover changed original authority or blocked: {current:?}"
                     );
@@ -313,6 +316,29 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                     );
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 };
+                if pairs {
+                    let status = promoted
+                        .status
+                        .as_ref()
+                        .context("missing restored status")?;
+                    let next = status.cohort().context("missing new cohort")?;
+                    let old = &cohort.bindings[victim];
+                    let new = &next.bindings[victim];
+                    ensure!(
+                        next.allocation == cohort.allocation
+                            && status.pair_retirement.is_none()
+                            && old.pod_uid != new.pod_uid
+                            && old.config_map_uid != new.config_map_uid
+                            && old.ip != new.ip
+                            && (0..3)
+                                .filter(|i| *i != victim)
+                                .all(|i| next.bindings[i] == cohort.bindings[i])
+                            && next.fm_config()?.nodes[victim].identity.instance
+                                > cohort.fm_config()?.nodes[victim].identity.instance,
+                        "repair did not replace exactly one pair and its address: {next:?}"
+                    );
+                    cohort = next;
+                }
                 let service = services.get(&resources::write_service_name(&name)).await?;
                 ensure!(
                     service
@@ -369,7 +395,8 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                         "set_uid": uid, "cohort": cohort,
                         "primary_node_id": cohort.allocation.nodes[primary].node_id,
                         "cycle": cycle,
-                        "data_preserved": true, "writes_continued": true, "original_nodes_unchanged": true
+                        "data_preserved": true, "writes_continued": true, "original_nodes_unchanged": !pairs,
+                        "pair_replaced": pairs
                     })
                 );
                 previous_endpoint = promoted

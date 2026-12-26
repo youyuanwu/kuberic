@@ -15,7 +15,7 @@ fn retired(observation: &Observation) -> Option<&crate::PairRetirement> {
         .status
         .as_ref()?
         .pair_retirement
-        .as_ref()
+        .as_deref()
         .filter(|r| r.vacated && r.removal_epoch.is_some())
 }
 

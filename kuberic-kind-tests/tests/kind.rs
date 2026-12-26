@@ -4,6 +4,15 @@ use kuberic_kind_tests::{host::Cluster, Scenario};
 
 #[test]
 #[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn disposable_pairs_replace_terminated_pods_and_preserve_service_writes() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::DisposablePairs)
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
 fn node_authority_uses_projected_parent_scoped_read_only_access_and_cleans_up() {
     Cluster::from_env()
         .unwrap()

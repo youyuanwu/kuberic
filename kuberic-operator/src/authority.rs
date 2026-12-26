@@ -96,12 +96,13 @@ impl<'a> AuthorityView<'a> {
                         .iter()
                         .position(|node| *node == receipt.placement)
                         .context("foreign terminated placement")?;
-                    next.pair_retirement = Some(crate::PairRetirement {
+                    next.pair_retirement = Some(Box::new(crate::PairRetirement {
+                        container_id: None,
                         node_id: receipt.placement.identity.id.clone(),
                         predecessor: cohort.bindings[index].clone(),
                         removal_epoch: None,
                         vacated: false,
-                    });
+                    }));
                 }
                 if let Some(completed) = &proposal.after().completed {
                     if completed.members.len() == 2 {

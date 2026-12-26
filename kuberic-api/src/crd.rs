@@ -168,6 +168,8 @@ pub struct PairIdentity {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PairRetirement {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_id: Option<String>,
     pub node_id: String,
     pub predecessor: Binding,
     pub removal_epoch: Option<i64>,
@@ -485,7 +487,7 @@ impl From<&kuberic_fm::Switchover> for SwitchoverStatus {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct KubericSetStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pair_retirement: Option<PairRetirement>,
+    pub pair_retirement: Option<Box<PairRetirement>>,
     pub phase: ControllerPhase,
     pub allocation: Option<Allocation>,
     pub bindings: Option<Vec<Binding>>,

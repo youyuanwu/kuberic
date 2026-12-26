@@ -58,8 +58,7 @@ only the final native configuration reply returns the FM to `serving`.
 
 **Phase 3 is partial.** The local journey covers two successive rebuilds
 and promotion of a rebuilt member. [Unequal progress at GetLSN](validation.md#required-variant-responsive-survivors-with-unequal-progress)
-remains unqualified, as do a stalled RA with healthy IPC and container-wide
-containment.
+remains unqualified, as does a stalled RA with healthy IPC.
 
 ```sh
 cargo test --locked -p kuberic-tests --test reconciliation --test wire --test processes disposable_pair
@@ -70,21 +69,32 @@ cargo test --locked -p kuberic-tests --test reconciliation --test wire --test pr
 The [Phase 4a journeys](../../kuberic-tests/tests/processes/controller.rs)
 opt fresh sets into `spec.disposablePairs: true`. The production reconciler
 requires a process backend capable of verifying pair exit and delivering
-replacement assignments. Only the [local supervisor](../../kuberic-tests/src/process/controller.rs)
-provides this today. `PodProcesses` refuses the profile before allocation;
-the flag alone cannot authorize replacement on a cluster.
+replacement assignments. In this harness the [local supervisor](../../kuberic-tests/src/process/controller.rs)
+provides this evidence. `PodProcesses` requires a separate operator opt-in;
+the spec field alone cannot authorize replacement on a cluster.
 
 The FM submits loss and allocation decisions through the same retained
 native-work channel as configuration completions. The reconciler commits
 the [version 2 bindings and retirement](authority.md#local-version-2-records)
 before dependent effects. The replacement gets a fresh Pod UID, ConfigMap UID
-and runtime directory at the **same name and loopback IP**. Changing the
-address, proving container termination and using Node-side API observation
-for live peer updates remain deployment work. No restart adoption is implied.
+and runtime directory at the **same name and loopback IP**. No restart
+adoption is implied.
 
 ```sh
 cargo test --locked -p kuberic-tests --test processes controller::disposable_pair
 ```
+
+## Deployed prototype
+
+The [Phase 4b journey](../../kuberic-kind-tests/README.md#disposable-pair-qualification)
+adds `--experimental-disposable-pairs` to the isolated operator Deployment.
+The supervisor writes a distinct failure message on unexpected host exit.
+The process backend cross-checks it against the kubelet's termination record
+and the previously observed running container. Survivors use scoped watches
+and direct GETs to consume the new binding. The FM and peer listeners use
+the successor's actual Pod IP rather than the original slot's address.
+This qualification covers application and RA crashes on healthy KinD nodes,
+not node isolation or loss of the supervisor itself.
 
 ## Initial scope and constraints
 

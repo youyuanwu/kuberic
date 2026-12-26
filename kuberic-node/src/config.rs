@@ -33,7 +33,8 @@ impl AuthorityBinding {
             .position(|binding| binding.pod_uid == self.pod_uid)
             .ok_or("Node authority Pod is not in the original cohort")?;
         let allocation = &self.cohort.allocation;
-        if config.deployment != allocation.deployment
+        if config.schema_version != native.schema_version
+            || config.deployment != allocation.deployment
             || config.name != allocation.nodes[index].pod_name
             || config.node != native.nodes[index]
             || config.fm != native.fm
@@ -160,12 +161,10 @@ impl Config {
             startup_timeout_ms: 30_000,
             shutdown_timeout_ms: 20_000,
             remote_replica_progress_query_wait_ms: 30_000,
-            authority: (!allocation.spec.disposable_pairs).then(|| {
-                Box::new(AuthorityBinding {
-                    cohort: cohort.clone(),
-                    pod_uid: binding.pod_uid.clone(),
-                })
-            }),
+            authority: Some(Box::new(AuthorityBinding {
+                cohort: cohort.clone(),
+                pod_uid: binding.pod_uid.clone(),
+            })),
         };
         config.validate().map_err(anyhow::Error::msg)?;
         Ok(config)
@@ -229,13 +228,11 @@ impl Config {
         let deployment = uuid::Uuid::parse_str(&self.deployment).map_err(err)?;
         let partition = uuid::Uuid::parse_str(&self.partition).map_err(err)?;
         let lifetime = Lifetime::from_schema(self.schema_version)?;
-        if lifetime == Lifetime::DisposablePair && self.authority.is_some() {
-            return Err("disposable pairs require a standalone Node without a Pod binding".into());
-        }
         if let Some(pair) = &self.replacement {
             pair.validate(&self.deployment, &self.partition)
                 .map_err(err)?;
             if lifetime != Lifetime::DisposablePair
+                || self.authority.is_some()
                 || self.node != pair.replacement
                 || self.peers != pair.survivors
             {

@@ -409,6 +409,7 @@ impl Cluster {
         let application_fault = matches!(
             scenario,
             Scenario::PrimaryAppFailover
+                | Scenario::DisposablePairs
                 | Scenario::SecondaryAppRepair
                 | Scenario::CopyHeldSecondaryRepair
                 | Scenario::Switchover
@@ -546,13 +547,15 @@ impl Cluster {
             })
             .context("successful driver omitted final lifecycle verification")?;
         ensure!(
-            scenario != Scenario::NodeAuthority
-                || node_access_verified
-                    && events
-                        .iter()
-                        .any(|event| event["event"] == "node_authority_access"
-                            && event["set_uid"] == completed["set_uid"]
-                            && event["read_only"] == true),
+            !matches!(
+                scenario,
+                Scenario::NodeAuthority | Scenario::DisposablePairs
+            ) || node_access_verified
+                && events
+                    .iter()
+                    .any(|event| event["event"] == "node_authority_access"
+                        && event["set_uid"] == completed["set_uid"]
+                        && event["read_only"] == true),
             "Node authority journey omitted actual credential-scope verification"
         );
         if application_fault {
@@ -567,7 +570,10 @@ impl Cluster {
             );
             ensure!(
                 events.iter().any(|event| event["event"]
-                    == if scenario != Scenario::PrimaryAppFailover {
+                    == if !matches!(
+                        scenario,
+                        Scenario::PrimaryAppFailover | Scenario::DisposablePairs
+                    ) {
                         "secondary_app_repair"
                     } else {
                         "primary_app_failover"
@@ -576,7 +582,11 @@ impl Cluster {
                     && event["cohort"] == completed["cohort"]
                     && event["data_preserved"] == true
                     && event["writes_continued"] == true
-                    && event["original_nodes_unchanged"] == true),
+                    && if scenario == Scenario::DisposablePairs {
+                        event["pair_replaced"] == true
+                    } else {
+                        event["original_nodes_unchanged"] == true
+                    }),
                 "successful driver omitted actual application-crash repair evidence"
             );
             ensure!(
@@ -730,7 +740,10 @@ impl Cluster {
                 .as_bool()
                 .context("post-handoff lost role")?
         } else {
-            scenario != Scenario::PrimaryAppFailover
+            !matches!(
+                scenario,
+                Scenario::PrimaryAppFailover | Scenario::DisposablePairs
+            )
         };
         let cohort: kuberic_operator::FrozenCohort =
             serde_json::from_value(event["cohort"].clone())?;
@@ -777,7 +790,9 @@ impl Cluster {
         }
         let name = &cohort.allocation.nodes[index].pod_name;
         let operator = self.operator_uid(namespace)?;
-        let logs = self.kubectl(&[
+        let encoded = serde_json::to_string(&cohort)?;
+        let slot = index.to_string();
+        let mut args = vec![
             "-n",
             namespace,
             "exec",
@@ -792,10 +807,15 @@ impl Cluster {
                 "crash-primary-app"
             },
             "--cohort",
-            &serde_json::to_string(&cohort)?,
+            &encoded,
             "--node-index",
-            &index.to_string(),
-        ])?;
+            &slot,
+        ];
+        let host_fault = scenario == Scenario::DisposablePairs && event["cycle"] == 1;
+        if host_fault {
+            args.push("--host");
+        }
+        let logs = self.kubectl(&args)?;
         let report: Value = serde_json::from_str(logs.trim())?;
         ensure!(
             report["event"]
@@ -806,6 +826,7 @@ impl Cluster {
                 }
                 && report["set_uid"] == cohort.allocation.resource_uid
                 && report["pod_uid"] == cohort.bindings[index].pod_uid
+                && report["host_fault"] == host_fault
                 && report["application_pid"]
                     .as_u64()
                     .is_some_and(|pid| pid > 1),
@@ -973,10 +994,6 @@ impl Cluster {
     }
 
     fn verify_restoration(&self, namespace: &str, event: &Value, fault: &Value) -> Result<bool> {
-        ensure!(
-            event["cohort"] == fault["cohort"],
-            "restoration changed original cohort"
-        );
         let cohort: kuberic_operator::FrozenCohort =
             serde_json::from_value(event["cohort"].clone())?;
         cohort.fm_config()?;
@@ -986,6 +1003,24 @@ impl Cluster {
                 && fault["report"]["node_index"].as_u64() == Some(u64::try_from(victim)?),
             "repair changed original fault scope"
         );
+        if cohort.allocation.spec.disposable_pairs {
+            let previous: kuberic_operator::FrozenCohort =
+                serde_json::from_value(fault["cohort"].clone())?;
+            ensure!(
+                cohort.allocation == previous.allocation
+                    && cohort.bindings[victim].pod_uid != previous.bindings[victim].pod_uid
+                    && cohort.bindings[victim].ip != previous.bindings[victim].ip
+                    && (0..3)
+                        .filter(|i| *i != victim)
+                        .all(|i| cohort.bindings[i] == previous.bindings[i]),
+                "replacement did not preserve both survivors"
+            );
+        } else {
+            ensure!(
+                event["cohort"] == fault["cohort"],
+                "restoration changed original cohort"
+            );
+        }
         for (index, node) in cohort.allocation.nodes.iter().enumerate() {
             self.original_pod(namespace, &cohort, index)?;
             let status: Value = serde_json::from_str(&self.kubectl(&[
@@ -1019,6 +1054,16 @@ impl Cluster {
                 let old = &fault["report"];
                 if status["replica_id"] == old["replica_id"] {
                     return Ok(false);
+                }
+                if cohort.allocation.spec.disposable_pairs {
+                    let pair = &cohort.fm_config()?.nodes[index];
+                    ensure!(
+                        status["replica_id"] == pair.replica_id
+                            && status["replica_instance"] == pair.replica_instance
+                            && status["host_replacement_count"] == 0,
+                        "unexpected replacement status: {status}"
+                    );
+                    continue;
                 }
                 ensure!(
                     status["replica_id"].as_i64().context("restored replica")?
@@ -1062,6 +1107,7 @@ fn scenario_resources(
         Scenario::DeleteDuringBootstrap => vec!["run", "--early-delete"],
         Scenario::StaggeredShutdown => vec!["run", "--staggered-shutdown"],
         Scenario::PrimaryAppFailover => vec!["run", "--primary-app-failover"],
+        Scenario::DisposablePairs => vec!["run", "--disposable-pairs"],
         Scenario::SecondaryAppRepair => vec!["run", "--secondary-app-repair"],
         Scenario::CopyHeldSecondaryRepair => vec!["run", "--secondary-app-repair", "--hold-copy"],
         Scenario::Switchover => vec!["run", "--switchover"],
@@ -1121,7 +1167,17 @@ fn scenario_resources(
          }}}
     ]});
     if !scripted {
-        let installation = kuberic_operator::deploy::installation(namespace, image)?;
+        let mut installation = kuberic_operator::deploy::installation(namespace, image)?;
+        if scenario == Scenario::DisposablePairs {
+            let deployment = installation["items"]
+                .as_array_mut()
+                .context("installation")?
+                .iter_mut()
+                .find(|item| item["kind"] == "Deployment")
+                .context("missing operator")?;
+            deployment["spec"]["template"]["spec"]["containers"][0]["args"] =
+                json!(["run", "--experimental-disposable-pairs"]);
+        }
         resources["items"]
             .as_array_mut()
             .context("scenario resources")?

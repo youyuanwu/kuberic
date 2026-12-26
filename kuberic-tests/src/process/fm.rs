@@ -256,6 +256,7 @@ impl Cluster {
         let mut request = serde_json::to_vec(&kuberic_fm::PairEvent::Replace {
             predecessor: predecessor.clone(),
             removal_epoch,
+            ip: None,
         })
         .unwrap();
         request.push(b'\n');

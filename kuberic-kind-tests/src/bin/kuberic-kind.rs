@@ -19,6 +19,8 @@ enum Operation {
     Diagnostics,
     Crd,
     Run {
+        #[arg(long, conflicts_with_all = ["early_delete", "staggered_shutdown", "primary_app_failover", "secondary_app_repair", "hold_copy", "switchover", "node_authority"])]
+        disposable_pairs: bool,
         #[arg(long, conflicts_with_all = ["staggered_shutdown", "primary_app_failover", "secondary_app_repair"])]
         early_delete: bool,
         #[arg(long, conflicts_with_all = ["primary_app_failover", "secondary_app_repair"])]
@@ -35,6 +37,8 @@ enum Operation {
         node_authority: bool,
     },
     CrashPrimaryApp {
+        #[arg(long)]
+        host: bool,
         #[arg(long)]
         cohort: String,
         #[arg(long)]
@@ -89,6 +93,7 @@ async fn main() -> Result<()> {
             serde_json::to_string_pretty(&kuberic_operator::KubericSet::crd())?
         ),
         Operation::Run {
+            disposable_pairs,
             early_delete,
             staggered_shutdown,
             primary_app_failover,
@@ -97,7 +102,9 @@ async fn main() -> Result<()> {
             switchover,
             node_authority,
         } => {
-            let scenario = if node_authority {
+            let scenario = if disposable_pairs {
+                Scenario::DisposablePairs
+            } else if node_authority {
                 Scenario::NodeAuthority
             } else if switchover {
                 Scenario::Switchover
@@ -116,8 +123,12 @@ async fn main() -> Result<()> {
             };
             driver::run(scenario).await?;
         }
-        Operation::CrashPrimaryApp { cohort, node_index } => {
-            driver::crash_primary_app(&serde_json::from_str(&cohort)?, node_index)?;
+        Operation::CrashPrimaryApp {
+            cohort,
+            node_index,
+            host,
+        } => {
+            driver::crash_primary_app(&serde_json::from_str(&cohort)?, node_index, host)?;
         }
         Operation::CrashSecondaryApp { cohort, node_index } => {
             driver::crash_secondary_app(&serde_json::from_str(&cohort)?, node_index)?;

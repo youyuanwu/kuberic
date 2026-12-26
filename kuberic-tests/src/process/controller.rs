@@ -266,6 +266,7 @@ impl Supervisor {
                 let mut exit = self.evidence.exit.lock().await;
                 assert!(exit.is_none(), "concurrent pair failure");
                 *exit = Some(kuberic_operator::PairExit {
+                    container_id: None,
                     pod_uid: uid.clone(),
                     placement: pair.placement,
                     host_pid: pair.host,

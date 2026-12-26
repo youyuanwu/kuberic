@@ -434,7 +434,7 @@ async fn drive(
             }
             accepted = listener.accept() => {
                 let (stream, source) = accepted?;
-                let node = config.nodes.iter().position(|node| source.ip() == *node.address.ip());
+                let node = (0..config.nodes.len()).find(|index| source.ip() == *state.placement(*index).address.ip());
                 if let Some(node) = node.filter(|node| !admitted[*node] && !stopping) {
                     let channel = wire::accept(
                         stream,

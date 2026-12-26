@@ -11,7 +11,7 @@ struct Arguments {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     match kuberic_operator::node::run(&Arguments::parse().config).await {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(error) => {
             let message = format!("node cleanup observer failed: {error:#}");
             eprintln!("{message}");

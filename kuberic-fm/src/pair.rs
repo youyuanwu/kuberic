@@ -13,6 +13,8 @@ pub enum PairEvent {
     Replace {
         predecessor: PairTermination,
         removal_epoch: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ip: Option<std::net::Ipv4Addr>,
     },
 }
 
@@ -31,12 +33,18 @@ impl PairReplacement {
         predecessor: PairTermination,
         removal_epoch: i64,
         survivors: [Placement; 2],
+        ip: std::net::Ipv4Addr,
     ) -> Result<Self> {
         ensure!(
             removal_epoch > predecessor.configuration_epoch,
             "missing removal epoch"
         );
         let mut replacement = predecessor.placement.clone();
+        replacement.address.set_ip(ip);
+        ensure!(
+            survivors.iter().all(|node| *node.address.ip() != ip),
+            "replacement reused a survivor address"
+        );
         replacement.identity.instance = replacement
             .identity
             .instance
@@ -50,6 +58,7 @@ impl PairReplacement {
         )?;
         replacement.replica_id = identity.replica_id;
         replacement.replica_instance = identity.replica_instance;
+        replacement.validate().map_err(anyhow::Error::msg)?;
         Ok(Self {
             predecessor,
             removal_epoch,
@@ -66,7 +75,8 @@ impl PairReplacement {
                     == Self::allocate(
                         self.predecessor.clone(),
                         self.removal_epoch,
-                        self.survivors.clone()
+                        self.survivors.clone(),
+                        *self.replacement.address.ip()
                     )?,
             "foreign or changed pair assignment"
         );

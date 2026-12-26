@@ -745,8 +745,9 @@ impl State {
                     crate::PairEvent::Replace {
                         predecessor,
                         removal_epoch,
+                        ip,
                     } => {
-                        self.begin_pair_repair(predecessor, removal_epoch)?;
+                        self.begin_pair_repair_at(predecessor, removal_epoch, ip)?;
                     }
                 }
                 Ok(NativeOutcome {
@@ -2822,10 +2823,22 @@ impl State {
         predecessor: PairTermination,
         removal_epoch: i64,
     ) -> Result<Option<usize>> {
+        self.begin_pair_repair_at(predecessor, removal_epoch, None)
+    }
+
+    fn begin_pair_repair_at(
+        &mut self,
+        predecessor: PairTermination,
+        removal_epoch: i64,
+        ip: Option<std::net::Ipv4Addr>,
+    ) -> Result<Option<usize>> {
         self.healthy()?;
+        let ip = ip.unwrap_or(*predecessor.placement.address.ip());
         if let Some(pair) = self.replacement() {
             ensure!(
-                pair.predecessor == predecessor && pair.removal_epoch == removal_epoch,
+                pair.predecessor == predecessor
+                    && pair.removal_epoch == removal_epoch
+                    && *pair.replacement.address.ip() == ip,
                 "conflicting pair replacement request"
             );
             return Ok(None);
@@ -2849,7 +2862,11 @@ impl State {
         );
         let survivors =
             std::array::from_fn(|i| self.config.nodes[if i < node { i } else { i + 1 }].clone());
-        let assignment = PairReplacement::allocate(predecessor, removal_epoch, survivors)?;
+        let assignment = PairReplacement::allocate(predecessor, removal_epoch, survivors, ip)?;
+        ensure!(
+            assignment.replacement.address != self.config.fm.address,
+            "replacement collides with FM"
+        );
         let mut repair = self.fresh_repair(node)?;
         repair.target.node = assignment
             .replacement

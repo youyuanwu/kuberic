@@ -54,8 +54,9 @@ identity or uncertain survivor authority still blocks progress.
 
 **Survivors must remain operable.** The schema 2 [Node host](../../kuberic-node/src/lib.rs)
 isolates a lost peer while retaining the FM and healthy links. Schema 1
-still treats peer loss as control uncertainty. The [standalone replacement path](../../kuberic-node/src/replacement.rs)
-opens a one-peer listener only for a supervisor-relayed assignment.
+still treats peer loss as control uncertainty. The [replacement path](../../kuberic-node/src/replacement.rs)
+opens a one-peer listener only for a supervisor-relayed assignment or a
+[directly validated parent update](../../kuberic-node/src/observer/pairs.rs).
 Drain outstanding work before
 [replacing the peer](../../fube/crates/libs/fube-ra/src/peer.rs). Update RA,
 transport targets and connection state consistently; a partial rebind must

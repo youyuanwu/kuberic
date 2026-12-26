@@ -33,18 +33,18 @@ Matched Secondary application-host loss removes that exact replica through a
 same-Primary configuration, then uses the same fresh-replica restoration path
 without changing the Primary or withdrawing its routing.
 
-Each KubericSet supports one fresh volatile partition with three immutable
-original nodes. The Kubernetes-facing library and experimental
+By default each KubericSet supports one fresh volatile partition with three
+immutable original nodes. The Kubernetes-facing library and experimental
 [`kuberic-operator`](kuberic-operator/README.md) are qualified against a mock
 API, local processes and an isolated KinD cluster. The operator provides a
 namespace-scoped watch/requeue loop, image build and installation manifests;
-it is not production-ready or restart-recoverable. The supported failover is
+it is not production-ready or restart-recoverable. The default failover is
 an application-process crash, not Node/Pod loss or a network partition.
 Repeated/reverse healthy planned 3/2 switchovers are supported through the
 original native owners, including after completed application-crash repair.
 An application crash after completed handoff uses the same native failover
 and fresh-replica restoration path on its original Pod.
-There is no replica persistence/restart recovery, Node replacement, reconnect,
+The default profile has no replica persistence/restart recovery, Node replacement, reconnect,
 resize or rolling upgrade. FM state is in-memory; restarting the FM does not
 recover the deployment. A lost original
 channel or invalid completion produces explicit control uncertainty and withdraws
@@ -58,9 +58,9 @@ FM authority on KubericSet, watch-driven reconciliation and native recovery;
 it does not change current restart support.
 The [move-forward proposal](docs/move-forward-proposal.md) sequences Kuberic's
 own FM-core and durable-reconciler work, with explicit fube recovery gates.
-The [replica manager proposal](docs/replica-manager/README.md) explores an
-alternative: the RA host and application run as separate processes, but the
-FM replaces them together without a persistent local RA store.
+The [experimental disposable pair profile](kuberic-operator/README.md#experimental-disposable-pairs)
+replaces the RA host and application together after verified container
+termination. It does not need a persistent local RA store.
 
 ## Build and basic tests
 
@@ -81,8 +81,8 @@ write/readback, application-crash failover/restoration and lifecycle cleanup.
 The [standalone schema 2 prototype](docs/replica-manager/implementation-plan.md#standalone-prototype)
 also exercises confirmed pair loss, two-survivor writes, cold replacement
 and later promotion of a rebuilt replica. The [local controller prototype](docs/replica-manager/implementation-plan.md#local-controller-prototype)
-also drives replacement through mock Pod and ConfigMap UIDs. The deployed
-backend remains fixed-Node only. Neither prototype recovers a restarted FM.
+also drives replacement through mock Pod and ConfigMap UIDs. The [KinD journey](kuberic-kind-tests/README.md#disposable-pair-qualification)
+uses real kubelet termination and changed Pod IPs. Neither profile recovers a restarted FM.
 Use `cargo test --workspace -- --list` for the live inventory.
 
 Real-process safety journeys also pause an owned Secondary before a
