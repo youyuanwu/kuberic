@@ -2,9 +2,10 @@ use std::{fs, net::Ipv4Addr, path::PathBuf, time::Duration};
 
 use crate::{
     fm as support,
-    process::{binaries, reap, reserve, stage_gated_package, start, terminate},
+    process::{binaries, crash, reap, reserve, stage_gated_package, start, terminate},
 };
 use fube_local_host::process::OwnedApp;
+use kuberic_node::{Lifetime, Placement};
 use serde_json::Value;
 use tokio::time::Instant;
 
@@ -16,12 +17,54 @@ pub struct Cluster {
     _root: tempfile::TempDir,
 }
 
+#[derive(Debug)]
+pub struct Pair {
+    pub placement: Placement,
+    pub host: u32,
+    pub application: u64,
+}
+
+impl Pair {
+    fn check_owner(&self) {
+        let stat = fs::read_to_string(format!("/proc/{}/stat", self.application)).unwrap();
+        let mut fields = stat[stat.rfind(')').unwrap() + 1..].split_whitespace();
+        assert!(!matches!(fields.next(), Some("Z" | "X")), "{self:?}");
+        assert_eq!(
+            fields.next().unwrap().parse::<u32>().unwrap(),
+            self.host,
+            "{self:?}"
+        );
+    }
+
+    pub fn crash_host(&self) {
+        self.check_owner();
+        crash(self.host.into());
+    }
+
+    pub fn crash_application(&self) {
+        self.check_owner();
+        crash(self.application);
+    }
+}
+
 impl Cluster {
     pub fn start() -> Self {
         Self::start_with_timeout(Duration::from_secs(30))
     }
 
     pub fn start_with_timeout(timeout: Duration) -> Self {
+        Self::launch(timeout, Lifetime::FixedNode, None)
+    }
+
+    pub fn start_pairs(hold_registration: Option<usize>) -> Self {
+        Self::launch(
+            Duration::from_secs(30),
+            Lifetime::DisposablePair,
+            hold_registration,
+        )
+    }
+
+    fn launch(timeout: Duration, lifetime: Lifetime, hold_registration: Option<usize>) -> Self {
         let binaries = binaries();
         let root = tempfile::tempdir().unwrap();
         let package = stage_gated_package(root.path(), &binaries.app);
@@ -31,6 +74,7 @@ impl Cluster {
             .unwrap();
 
         let mut config = support::config();
+        config.schema_version = lifetime as u32;
         config.deployment = uuid::Uuid::new_v4().to_string();
         config.partition = uuid::Uuid::new_v4().to_string();
         config.fm.address = reserve(Ipv4Addr::LOCALHOST);
@@ -47,7 +91,7 @@ impl Cluster {
         let configs: Vec<_> = config.nodes.iter().enumerate().map(|(index, placement)| {
             kuberic_node::Config {
                 authority: None,
-                schema_version: 1,
+                schema_version: config.schema_version,
                 deployment: config.deployment.clone(),
                 name: format!("node{}", index + 1),
                 node: placement.clone(),
@@ -66,8 +110,9 @@ impl Cluster {
                     ("TargetReplicaSetSize".into(), "3".into()),
                     ("MinReplicaSetSize".into(), "2".into()),
                     ("Arguments".into(), format!(
-                        "--kuberic-test-control-root {} --stateful-lifecycle --data-replicator --replication-listen {}:0 --service-listen {}:0",
-                        controls.path().display(), placement.address.ip(), placement.address.ip()
+                        "--kuberic-test-control-root {} --stateful-lifecycle --data-replicator --replication-listen {}:0 --service-listen {}:0{}",
+                        controls.path().display(), placement.address.ip(), placement.address.ip(),
+                        if hold_registration == Some(index) { " --block-registration" } else { "" }
                     )),
                 ],
                 run_directory: root.path().join(format!("node{}", index + 1)),
@@ -97,6 +142,49 @@ impl Cluster {
             &fs::read(self.configs[node].run_directory.join("status.json")).unwrap(),
         )
         .unwrap()
+    }
+
+    pub fn pair(&self, index: usize) -> Pair {
+        let config = &self.configs[index];
+        let status = self.node_status(index);
+        assert_eq!(status["deployment"], config.deployment);
+        assert_eq!(
+            status["node"],
+            serde_json::to_value(&config.node.identity).unwrap()
+        );
+        if !status["replica_id"].is_null() {
+            assert_eq!(status["replica_id"], config.node.replica_id);
+            assert_eq!(status["replica_instance"], config.node.replica_instance);
+        }
+        let pair = Pair {
+            placement: config.node.clone(),
+            host: self.nodes[index].pid(),
+            application: status["application_pid"].as_u64().unwrap(),
+        };
+        pair.check_owner();
+        pair
+    }
+
+    pub async fn until_registration_held(&mut self, index: usize) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if self.configs[index]
+                .run_directory
+                .join("status.json")
+                .is_file()
+                && self.node_status(index)["runtime_root"].is_string()
+                && self.work(index).join("local-registration.held").is_file()
+            {
+                assert_eq!(self.node_status(index)["registered"], false);
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "registration barrier: {}",
+                self.diagnostics()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     pub fn work(&self, node: usize) -> PathBuf {
@@ -166,12 +254,22 @@ impl Cluster {
     }
 
     pub async fn cleanup_failed(&mut self) {
+        self.cleanup_failed_except(None).await;
+    }
+
+    pub async fn cleanup_failed_except(&mut self, crashed: Option<usize>) {
         assert_eq!(self.status().unwrap()["phase"], "control_unknown");
         assert!(!reap(&mut self.fm).await.success());
-        for node in &self.nodes {
-            terminate(node);
+        for (index, node) in self.nodes.iter().enumerate() {
+            if crashed != Some(index) {
+                terminate(node);
+            }
         }
         for (index, node) in self.nodes.iter_mut().enumerate() {
+            if crashed == Some(index) {
+                assert!(node.status().reaped);
+                continue;
+            }
             let exit = reap(node).await;
             let status: Value = serde_json::from_slice(
                 &fs::read(self.configs[index].run_directory.join("status.json")).unwrap(),

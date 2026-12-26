@@ -1,35 +1,67 @@
 use std::{
     fs,
-    os::unix::process::CommandExt,
+    os::unix::process::{CommandExt, ExitStatusExt},
     path::Path,
     process::{Child, Command, Stdio},
 };
 
 use kuberic_tests::process::{
-    application, assert_application_stopped, crash_application, finish, fm::Cluster, terminate,
-    wait_replicated,
+    application, assert_application_stopped, crash_application, finish, fm::Cluster, reap,
+    terminate, wait_application_stopped, wait_replicated,
 };
 use serde_json::Value;
 
 #[tokio::test]
 async fn real_fm_and_fube_nodes_create_serve_delete_and_join_owned_processes() {
-    lifecycle(Fault::None).await;
+    lifecycle(Cluster::start(), Fault::None).await;
+}
+
+#[tokio::test]
+async fn disposable_pairs_preserve_normal_native_deletion_and_cleanup() {
+    lifecycle(Cluster::start_pairs(None), Fault::None).await;
+}
+
+#[tokio::test]
+async fn disposable_pair_host_death_stops_child_during_registration_and_serving() {
+    for registering in [true, false] {
+        let victim = 1;
+        let mut cluster = Cluster::start_pairs(registering.then_some(victim));
+        let endpoint = if registering {
+            cluster.until_registration_held(victim).await;
+            None
+        } else {
+            let status = cluster.until("serving").await;
+            let endpoint = status["service_endpoint"].as_str().unwrap().to_owned();
+            assert!(application(&endpoint, "write").await.starts_with("OK"));
+            Some(endpoint)
+        };
+        let pair = cluster.pair(victim);
+        pair.crash_host();
+        assert_eq!(reap(&mut cluster.nodes[victim]).await.signal(), Some(9));
+        wait_application_stopped(pair.application).await;
+        if let Some(endpoint) = endpoint {
+            assert!(tokio::net::TcpStream::connect(endpoint).await.is_err());
+        }
+        assert!(cluster.node_status(victim)["cleanup"].is_null());
+        assert!(cluster.until_failed().await["service_endpoint"].is_null());
+        cluster.cleanup_failed_except(Some(victim)).await;
+    }
 }
 
 #[tokio::test]
 async fn real_primary_application_crash_preserves_data_continues_writes_and_cleans_original_nodes()
 {
-    lifecycle(Fault::Primary).await;
+    lifecycle(Cluster::start(), Fault::Primary).await;
 }
 
 #[tokio::test]
 async fn real_secondary_application_crashes_rebuild_fresh_replicas_without_changing_primary() {
-    lifecycle(Fault::Secondary).await;
+    lifecycle(Cluster::start(), Fault::Secondary).await;
 }
 
 #[tokio::test]
 async fn real_secondary_restoration_accepts_successful_forced_predecessor_cleanup() {
-    lifecycle(Fault::ForcedSecondary).await;
+    lifecycle(Cluster::start(), Fault::ForcedSecondary).await;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -70,8 +102,7 @@ fn node_status(config: &kuberic_node::Config) -> Value {
     serde_json::from_slice(&fs::read(config.run_directory.join("status.json")).unwrap()).unwrap()
 }
 
-async fn lifecycle(fault: Fault) {
-    let mut cluster = Cluster::start();
+async fn lifecycle(mut cluster: Cluster, fault: Fault) {
     let status = cluster.until("serving").await;
     let endpoint = status["service_endpoint"].as_str().unwrap();
     assert!(application(endpoint, "write").await.starts_with("OK"));

@@ -213,28 +213,44 @@ pub fn crash_application(config: &kuberic_node::Config) -> u64 {
             .unwrap();
     assert_eq!(status["deployment"], config.deployment);
     let pid = status["application_pid"].as_u64().unwrap();
+    crash(pid);
+    pid
+}
+
+fn crash(pid: u64) {
     assert!(Command::new("kill")
         .args(["-KILL", &pid.to_string()])
         .status()
         .unwrap()
         .success());
-    pid
 }
 
 pub fn assert_application_stopped(pid: u64) {
+    assert!(
+        application_stopped(pid),
+        "original application {pid} is still running"
+    );
+}
+
+pub async fn wait_application_stopped(pid: u64) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !application_stopped(pid) {
+        assert!(Instant::now() < deadline, "orphaned application {pid}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+fn application_stopped(pid: u64) -> bool {
     let stat = match fs::read_to_string(Path::new("/proc").join(pid.to_string()).join("stat")) {
         Ok(stat) => stat,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
         Err(error) => panic!("observing original application {pid}: {error}"),
     };
     let state = stat[stat.rfind(')').unwrap() + 1..]
         .split_whitespace()
         .next()
         .unwrap();
-    assert!(
-        matches!(state, "Z" | "X"),
-        "original application {pid} is still running: {stat}"
-    );
+    matches!(state, "Z" | "X")
 }
 
 pub async fn wait_replicated(endpoint: &str) {
