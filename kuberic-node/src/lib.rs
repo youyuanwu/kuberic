@@ -90,6 +90,9 @@ struct Host {
     fm_incoming: Option<Incoming>,
     add_replica_submissions: u64,
     activate_submissions: u64,
+    last_activate_generation: Option<i64>,
+    activation_replays: u64,
+    get_lsn_submissions: u64,
     fm_loss: Option<String>,
     node: Option<Node>,
     store: Option<Arc<Store>>,
@@ -174,6 +177,9 @@ impl Host {
             fm_incoming: None,
             add_replica_submissions: 0,
             activate_submissions: 0,
+            last_activate_generation: None,
+            activation_replays: 0,
+            get_lsn_submissions: 0,
             fm_loss: None,
             node: None,
             store: None,
@@ -321,6 +327,9 @@ impl Host {
             status["fm_quiescent"] = self.adapter.fm_quiescent(node).into();
             status["add_replica_submissions"] = self.add_replica_submissions.into();
             status["activate_submissions"] = self.activate_submissions.into();
+            status["last_activate_generation"] = self.last_activate_generation.into();
+            status["activation_replays"] = self.activation_replays.into();
+            status["get_lsn_submissions"] = self.get_lsn_submissions.into();
             status["remote_builds"] = state.remote_idles.iter().filter_map(|remote| {
                 let request = remote.fm_request.as_ref()?;
                 if request.unit != state.body.unit {
@@ -545,10 +554,14 @@ impl Host {
             }
         }
         self.adapter.capture(node);
+        // Retain timer-driven Activate retries and delayed replies until
+        // the successor's exact replay has been submitted to the RA.
+        let hold_peers = self.handover.waiting_for_activation_replay();
         let target = self
             .adapter
             .peer_replies()
             .front()
+            .filter(|_| !hold_peers)
             .and_then(|reply| peer_target(&reply.effect));
         let selected = target.and_then(|target| {
             self.peers.iter().position(|peer| {
@@ -574,9 +587,6 @@ impl Host {
         if control_unknown && !stopping {
             return Ok(());
         }
-        // Do not let a delayed ActivateReply advance the intermediate Primary
-        // before the successor has checked both completed Secondary inventories.
-        let hold_peers = self.handover.waiting_for_activation_replay();
         for peer in &mut self.peers {
             if hold_peers {
                 break;
@@ -622,8 +632,19 @@ impl Host {
                     stopping,
                 )? {
                     Some(id) => {
-                        if incoming.action()? == "Activate" {
-                            self.activate_submissions = self.activate_submissions.saturating_add(1);
+                        match incoming.action()?.as_str() {
+                            "Activate" => {
+                                self.activate_submissions =
+                                    self.activate_submissions.saturating_add(1);
+                                self.last_activate_generation = decode_activate(&incoming.message)
+                                    .ok()
+                                    .map(|(_, header)| header.number.generation);
+                            }
+                            "GetLSN" => {
+                                self.get_lsn_submissions =
+                                    self.get_lsn_submissions.saturating_add(1)
+                            }
+                            _ => {}
                         }
                         self.adapter.track_peer_command(id)?;
                     }
@@ -676,6 +697,13 @@ impl Host {
                 match self.ingress.fm_incoming(node, link, &incoming, stopping)? {
                     Admission::Retained => self.fm_incoming = Some(incoming),
                     Admission::Submitted(acknowledgement) => {
+                        if matches!(
+                            self.handover,
+                            handover::Handover::Replay(handover::Replay::Activation)
+                        ) {
+                            self.activation_replays = self.activation_replays.saturating_add(1);
+                            self.handover = handover::Handover::Active;
+                        }
                         if incoming.action()? == "AddReplica" {
                             self.add_replica_submissions =
                                 self.add_replica_submissions.saturating_add(1);

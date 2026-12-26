@@ -44,7 +44,179 @@ fn retained_request(state: &ra::EntityState) -> Result<&Configuration> {
     Ok(&completed.request)
 }
 
-// Only the original Primary waiting for the built replacement's ActivateReply.
+// The completed swap retains election progress. The subsequent admission
+// deliberately omits those samples, but must preserve both voters and endpoints.
+fn promotion_matches(
+    initial: &Configuration,
+    intent: &Configuration,
+    result: &Configuration,
+    request: &Configuration,
+) -> bool {
+    let [primary, survivor, fresh] = request.replicas.0.as_slice() else {
+        return false;
+    };
+    let [old, candidate, other] = intent.replicas.0.as_slice() else {
+        return false;
+    };
+    let mut expected_unit = request.unit.clone();
+    expected_unit.current = request.unit.previous;
+    expected_unit.previous = Epoch::default();
+    if result.unit != expected_unit
+        || result.service != request.service
+        || result.replicas.0.len() != 2
+        || primary.service_endpoint.is_empty()
+        || old.node.id != fresh.node.id
+        || old.node.instance.checked_add(1) != Some(fresh.node.instance)
+        || old.previous_role != NativeReplicaRole::Primary
+        || old.current_role != NativeReplicaRole::None
+        || old.up
+        || old.state != NativeReplicaState::Dropped
+        || old.service_endpoint.is_empty()
+        || request.unit.current.data_loss != request.unit.previous.data_loss
+    {
+        return false;
+    }
+    expected_unit.previous = initial.unit.current;
+    if intent.unit != expected_unit
+        || intent.service != request.service
+        || initial.service != request.service
+        || initial.unit.current.data_loss != intent.unit.current.data_loss
+        || initial
+            .unit
+            .current
+            .configuration
+            .checked_add(0x1_0000_0001)
+            != Some(intent.unit.current.configuration)
+        || intent.unit.current.configuration.checked_add(1)
+            != Some(request.unit.current.configuration)
+        || initial.replicas.0.len() != 3
+    {
+        return false;
+    }
+    for (prior, next) in initial.replicas.0.iter().zip(&intent.replicas.0) {
+        let mut expected = prior.clone();
+        expected.previous_role = prior.current_role;
+        expected.first_lsn = -1;
+        expected.last_lsn = -1;
+        if prior.node == old.node {
+            expected.current_role = NativeReplicaRole::None;
+            expected.up = false;
+            expected.state = NativeReplicaState::Dropped;
+        } else if prior.node == primary.node {
+            expected.current_role = NativeReplicaRole::Primary;
+        }
+        if *next != expected {
+            return false;
+        }
+    }
+    [(candidate, primary), (other, survivor)]
+        .into_iter()
+        .all(|(elected, voter)| {
+            if elected.node != voter.node
+                || elected.id != voter.id
+                || elected.instance != voter.instance
+                || elected.previous_role != NativeReplicaRole::Secondary
+                || elected.current_role != voter.current_role
+                || elected.replication_endpoint != voter.replication_endpoint
+            {
+                return false;
+            }
+            result.replicas.0.iter().any(|actual| {
+                let mut stable = actual.clone();
+                stable.previous_role = stable.current_role;
+                stable.first_lsn = -1;
+                stable.last_lsn = -1;
+                actual.previous_role == NativeReplicaRole::None
+                    && actual.first_lsn >= 0
+                    && actual.last_lsn >= 0
+                    && stable == *voter
+            })
+        })
+}
+
+#[test]
+fn promotion_history_binds_both_voters_and_the_retired_primary() {
+    use NativeReplicaRole::{Idle, Primary, Secondary};
+    let mut initial = Configuration::default();
+    initial.unit.current = Epoch {
+        data_loss: 1,
+        configuration: 0x1_0000_0002,
+    };
+    for id in 1..=3 {
+        initial.replicas.0.push(Replica {
+            node: NodeInstance {
+                id: [id; 16],
+                instance: 1,
+            },
+            id: i64::from(id) * 10,
+            instance: 1,
+            current_role: if id == 1 { Primary } else { Secondary },
+            replication_endpoint: format!("replication-{id}"),
+            service_endpoint: if id == 1 {
+                "original".into()
+            } else {
+                String::new()
+            },
+            ..Default::default()
+        });
+    }
+    let mut intent = initial.clone();
+    intent.unit.previous = initial.unit.current;
+    intent.unit.current.configuration = 0x2_0000_0003;
+    for r in &mut intent.replicas.0 {
+        r.previous_role = r.current_role;
+    }
+    let lost = &mut intent.replicas.0[0];
+    lost.current_role = NativeReplicaRole::None;
+    lost.state = NativeReplicaState::Dropped;
+    lost.up = false;
+    intent.replicas.0[1].current_role = Primary;
+    let mut result = intent.clone();
+    result.unit.previous = Epoch::default();
+    result.replicas.0.remove(0);
+    result.replicas.0[0].service_endpoint = "winner".into();
+    for r in &mut result.replicas.0 {
+        r.previous_role = NativeReplicaRole::None;
+        r.first_lsn = 1;
+        r.last_lsn = 7;
+    }
+    let mut request = result.clone();
+    request.unit.previous = result.unit.current;
+    request.unit.current.configuration += 1;
+    for r in &mut request.replicas.0 {
+        r.previous_role = r.current_role;
+        r.first_lsn = -1;
+        r.last_lsn = -1;
+    }
+    request.replicas.0.push(Replica {
+        node: NodeInstance {
+            id: [1; 16],
+            instance: 2,
+        },
+        id: 31,
+        instance: 31,
+        previous_role: Idle,
+        current_role: Secondary,
+        ..Default::default()
+    });
+    assert!(promotion_matches(&initial, &intent, &result, &request));
+    for fault in 0..7 {
+        let mut intent = intent.clone();
+        let mut result = result.clone();
+        match fault {
+            0 => intent.unit.previous.configuration -= 1,
+            1 => intent.replicas.0[0].instance += 1,
+            2 => intent.replicas.0.swap(1, 2),
+            3 => result.unit.current.configuration += 1,
+            4 => result.replicas.0[0].service_endpoint = "other".into(),
+            5 => result.replicas.0[1].replication_endpoint.clear(),
+            _ => result.replicas.0[0].last_lsn = -1,
+        }
+        assert!(!promotion_matches(&initial, &intent, &result, &request));
+    }
+}
+
+// Only a Primary waiting for the built replacement's ActivateReply.
 // Replaying this request asks fube for that reply, not another role change.
 fn activation_request(state: &ra::EntityState) -> Result<&Configuration> {
     let pending = state.reconfiguration.as_ref().ok_or("missing activation")?;
@@ -53,10 +225,8 @@ fn activation_request(state: &ra::EntityState) -> Result<&Configuration> {
         return Err("unexpected activation membership".into());
     };
     if !state.fm_primary
-        || state.swap.is_some()
         || state.phase != ra::Phase::Ready
         || state.runtime.is_none()
-        || !pending.secondary_loss
         || pending.stage != ra::ConfigurationStage::Activate
         || pending.error != 0
         || state.body.unit != request.unit
@@ -74,6 +244,29 @@ fn activation_request(state: &ra::EntityState) -> Result<&Configuration> {
         || pending.activated.as_slice() != std::slice::from_ref(&survivor.node)
     {
         return Err("not the retained single-Secondary activation".into());
+    }
+    match &state.swap {
+        None if pending.secondary_loss => {}
+        Some(swap) if !pending.secondary_loss => {
+            let [initial] = pending.history.as_slice() else {
+                return Err("missing pre-failover admission".into());
+            };
+            if !swap.failover
+                || swap.stage != ra::SwapStage::Complete
+                || swap.error != 0
+                || swap.change.is_some()
+                || !swap.restarting.is_empty()
+                || swap.activated.as_slice() != std::slice::from_ref(&survivor.node)
+                || swap.deactivated.as_slice() != std::slice::from_ref(&survivor.node)
+                || state
+                    .primary_deactivation
+                    .is_none_or(|(e, lsn)| e != request.unit.current || lsn < 0)
+                || !promotion_matches(initial, &swap.intent, &swap.body, request)
+            {
+                return Err("activation does not follow the retained Primary failover".into());
+            }
+        }
+        _ => return Err("conflicting activation history".into()),
     }
     Ok(request)
 }
@@ -175,7 +368,8 @@ impl Handover {
     pub fn waiting_for_activation_replay(&self) -> bool {
         matches!(
             self,
-            Self::Negotiating(Replay::Activation)
+            Self::Connecting(_, Replay::Activation)
+                | Self::Negotiating(Replay::Activation)
                 | Self::Updated(Replay::Activation)
                 | Self::Replay(Replay::Activation)
         )
@@ -258,7 +452,9 @@ impl Handover {
                         "candidate request is not an exact replay of retained configuration".into(),
                     );
                 }
-                *self = Self::Active;
+                if !matches!(kind, Replay::Activation) {
+                    *self = Self::Active;
+                }
                 Ok(())
             }
             _ => Err("non-negotiation work on candidate FM link".into()),
@@ -366,6 +562,34 @@ impl Host {
             }
         } else if activating {
             activation_request(&state)?;
+            let launch = self
+                .config
+                .authority
+                .as_ref()
+                .ok_or("missing original assignment")?;
+            let original = launch.cohort.fm_config().map_err(err)?;
+            if state.swap.is_some() != (self.config.node.identity.id != original.primary_node_id) {
+                return Err("activation history contradicts the original Primary".into());
+            }
+            if let Some(swap) = &state.swap {
+                let predecessor = &recovery
+                    .pending_admission
+                    .as_ref()
+                    .and_then(|before| before.repair.as_ref())
+                    .ok_or("missing repair predecessor")?
+                    .predecessor;
+                let old = &swap.intent.replicas.0[0];
+                if old.node
+                    != original.nodes[original.primary_index().map_err(err)?]
+                        .identity
+                        .native()?
+                    || old.id != predecessor.identity.replica_id
+                    || old.instance != predecessor.identity.replica_instance
+                    || swap.intent.unit.previous.configuration != predecessor.configuration_epoch
+                {
+                    return Err("promotion changed the retired Primary".into());
+                }
+            }
         } else {
             let request = retained_request(&state)?;
             let lost = recovery

@@ -64,7 +64,7 @@ pub(crate) struct RepairRecoveryPolicy {
     secondary: bool,
     build: bool,
     admission: bool,
-    activation: bool,
+    activation: kuberic_fm::ActivationRecovery,
 }
 
 impl RepairRecoveryPolicy {
@@ -142,7 +142,12 @@ impl Operator {
     }
 
     pub fn with_activation_restart(mut self) -> Self {
-        self.repair_restart.activation = true;
+        self.repair_restart.activation.original = true;
+        self.with_admission_restart()
+    }
+
+    pub fn with_promoted_activation_restart(mut self) -> Self {
+        self.repair_restart.activation.promoted = true;
         self.with_admission_restart()
     }
 

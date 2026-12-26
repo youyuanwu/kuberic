@@ -261,14 +261,14 @@ already bound. The new owner must not infer that T ran from the binding.
 
 ### Interrupted Secondary activation
 
-The [activation opt-in](../../kuberic-operator/README.md#restart-during-secondary-activation)
-extends pending admission for the first replacement of a lost Secondary.
-C still names the two original voters. T is the same-Primary `admitRepair`
+The [activation opt-ins](../../kuberic-operator/README.md#restart-during-secondary-activation)
+extend pending admission for the first replacement. C names the two
+surviving voters. T is the same-Primary `admitRepair`
 for the bound replacement. No additional epoch, replica ID, checkpoint or
 Kubernetes record is allocated.
 
-1. The original Primary must retain the exact P/P, S/S, I/S request at
-   `Activate`, with the same intermediate configuration, no error or swap,
+1. The committed Primary must retain the exact P/P, S/S, I/S request at
+   `Activate`, with the same intermediate configuration, no error,
    and only the surviving Secondary in both its deactivated and activated
    sets. The replacement's `ActivateReply` is the only missing reply.
    Its local role can already say Secondary while its application callback
@@ -276,9 +276,10 @@ Kubernetes record is allocated.
 2. Keep client routing disabled. The [Node](../../kuberic-node/src/handover.rs)
    waits for the replacement's original callback and peer obligations to
    drain before handover. The Primary can negotiate generation two while
-   still at `Activate`, but holds incoming peer work until the exact
-   successor replay. Delayed traffic remains subject to native generation
-   checks; old replies are not relabelled for the successor.
+   still at `Activate`, but holds incoming peer work and outgoing retries
+   until submission of the exact successor replay. Delayed traffic remains
+   subject to native generation checks; old replies are not relabelled
+   for the successor.
 3. Both Secondaries must upload matching **completed** configurations at
    T's epoch. The [FM](../../kuberic-fm/src/recovery.rs) reconstructs the
    canonical request from each. Compare the Primary's intermediate LFUM
@@ -292,9 +293,28 @@ Kubernetes record is allocated.
    `DoReconfigurationReply` and the normal admission status CAS before
    publishing the result. No new `AddReplica` or election is involved.
 
-Without the additional flag, an intermediate Primary is rejected. Missing
-participants, callback failure or timeout, other incomplete stages and a
-promoted Primary with pending activation remain unsupported.
+The original-Primary flag still requires Secondary loss and no swap. The
+promoted-Primary flag instead requires a **completed** failover to the
+first candidate and a separate, later repair. The launch allocation and
+retained predecessor must identify the same dropped Primary. The promoted
+RA checks its pre-failover admission, the swap intent and stable two-voter
+result against the repair:
+
+- The swap advances the original epoch by `0x1_0000_0001`. It removes
+  the prior Primary and promotes the committed candidate. No redirection,
+  pending swap, down survivor or substitute incarnation is accepted.
+- The completed swap must retain both voters, their identities, endpoints
+  and initialized progress. The admission preserves those voters and the
+  promoted service endpoint but omits historical LSNs. Its previous epoch
+  is the completed failover epoch; its current epoch is exactly one higher.
+- The repair catch-up must have recorded deactivation information at the
+  admission epoch. The surviving Secondary already acknowledged both the
+  failover and the pending admission. The FM neither reruns GetLSN nor
+  replays the swap.
+
+One FM replay may coexist with native `RetryConfiguration` timer effects.
+Those effects target only the unacknowledged replacement. Missing participants,
+callback failure or timeout and other incomplete stages remain unsupported.
 
 ### Remaining recovery cuts
 

@@ -142,8 +142,13 @@ in the current fixed-Node profile or evidence that an RA store is required.
   preserve acknowledged writes through its subsequent promotion.
 - [x] **Activation interrupted after Secondary replacement:** [KinD](../../kuberic-kind-tests/README.md#restart-during-secondary-activation)
   holds the new replica's Secondary callback across operator restart. Require
-  one extra `Activate` for that replica only, no new build, the same C/T
-  until the final reply, and promotion with acknowledged data intact.
+  a successor-generation `Activate` for that replica only, no new build,
+  the same C/T until the final reply, and promotion with acknowledged data intact.
+- [x] **Activation interrupted after Primary failover:** hold the first
+  replacement's callback with the promoted candidate at `Activate`. Require
+  the same completed election, endpoint and progress, one accepted FM
+  replay, unchanged `GetLSN` and `AddReplica` counts, and no activation
+  retries to the surviving Secondary. The rebuilt member must later lead.
 - [x] **Admission completed before status commit:** [KinD](../../kuberic-kind-tests/README.md#restart-during-the-admission-status-commit)
   rejects the original operator's final write after Primary replacement.
   The new FM must prove the same admission, retain all three processes and
@@ -215,7 +220,7 @@ a successful availability test.
 | Peer connection lost, old process alive | Keep unaffected links usable. No inference of death or permission to rebind. |
 | Build completes but reply is lost | Require matching replay or observation before admitting that Idle; a new Idle cannot inherit completion. |
 | FM exits while copy is active | Preserve the original build and its reply ownership. Block if the Primary cannot drain the old session. |
-| FM exits during the first replacement's Secondary callback | With the activation opt-in, require both completed Secondary views and the original Primary's exact pending activation. Otherwise block. |
+| FM exits during the first replacement's Secondary callback | Require the matching activation flag, both completed Secondary views and the committed Primary's exact pending activation. After promotion also require completed failover history. Otherwise block. |
 | Replacement fails before admission | Do not count its vote or reuse its identity. Block further allocation until retirement and a new allocation fence are defined. |
 | B.1 loses volatile state after A.1+B.1 acknowledge X; A.1 then disappears | B.2+C.1 must not elect a Primary or claim X survived. |
 | FM dies after promotion, before C is committed | Recover the exact result from original participants or block. A role label alone is insufficient. |

@@ -149,7 +149,7 @@ impl ReservedListener {
 /// join this owner; dropping an observer is not a physical cleanup receipt.
 #[must_use]
 pub struct ProcessFm {
-    resume_activation: bool,
+    resume_activation: kuberic_fm::ActivationRecovery,
     admission: BackendAdmission,
     session: Mutex<Option<Session>>,
     listener: Mutex<Option<ReservedListener>>,
@@ -166,7 +166,7 @@ impl Default for ProcessFm {
 impl ProcessFm {
     pub fn new() -> Self {
         Self {
-            resume_activation: false,
+            resume_activation: Default::default(),
             admission: BackendAdmission::default(),
             session: Mutex::new(None),
             listener: Mutex::new(None),
@@ -175,8 +175,11 @@ impl ProcessFm {
         }
     }
 
-    pub(crate) fn with_activation_restart(mut self, enabled: bool) -> Self {
-        self.resume_activation = enabled;
+    pub(crate) fn with_activation_restart(
+        mut self,
+        policy: kuberic_fm::ActivationRecovery,
+    ) -> Self {
+        self.resume_activation = policy;
         self
     }
 

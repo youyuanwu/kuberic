@@ -148,7 +148,7 @@ pub fn copy_barrier(
         let held = work.join("local-secondary-role.held");
         let released = work.join("local-secondary-role.release");
         ensure!(
-            cohort.allocation.spec.disposable_pairs && node_index == 0,
+            cohort.allocation.spec.disposable_pairs && node_index < 2,
             "not the first replacement"
         );
         if hold {
@@ -179,9 +179,21 @@ pub fn copy_barrier(
         }));
     }
     if cohort.allocation.spec.disposable_pairs {
+        let original = cohort.fm_config()?.primary_index()?;
+        // Arm the future winner before the original Primary exits. On every
+        // subsequent observation it must have completed that failover.
+        let promoted = activation && node_index == 0 && original == 1;
         ensure!(
-            status["replica_role"] == 4 && node_index == cohort.fm_config()?.primary_index()?,
-            "copy-state barrier requires the original Primary"
+            if promoted && hold {
+                status["replica_role"] == 3 && status["primary_swap_stage"].is_null()
+            } else {
+                status["replica_role"] == 4
+                    && (node_index == original
+                        || (promoted
+                            && status["primary_swap_stage"] == "Complete"
+                            && status["failover_progress"].is_object()))
+            },
+            "copy-state barrier changed the expected Primary: {status}"
         );
         let held = work.join("local-copy-state.held");
         let retired = work.join("local-copy-state.retired");

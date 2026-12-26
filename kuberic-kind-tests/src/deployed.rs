@@ -348,10 +348,11 @@ pub async fn run(scenario: Scenario) -> Result<()> {
             {
                 let secondary = fixed_secondary || (scenario.secondary_first() && cycle == 0);
                 let missing = scenario.removed_slot() == Some(victim) && cycle == 0;
-                let activation = scenario == Scenario::ActivationFmRestart && cycle == 0;
+                let activation =
+                    scenario.activation_slots() == Some((victim, primary)) && cycle == 0;
                 let interrupt_admission =
                     (scenario.interrupts_repair() && cycle == 0) || activation;
-                let admission_epoch = if activation {
+                let admission_epoch = if secondary {
                     0x1_0000_0004
                 } else {
                     0x2_0000_0004
@@ -528,6 +529,8 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                             ensure!(
                                 native.owner == *owner
                                     && native.members.len() == 2
+                                    && replay.expected.primary_node_id
+                                        == cohort.allocation.nodes[primary].node_id
                                     && if interrupt_build {
                                         replay.pending_build.is_some()
                                             && replay.expected.configuration_epoch == 0x2_0000_0003
@@ -655,7 +658,8 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                         .as_ref()
                         .context("missing restored status")?;
                     ensure!(
-                        !missing || status.service_endpoint.as_ref() == Some(&promoted_endpoint),
+                        !(missing || activation)
+                            || status.service_endpoint.as_ref() == Some(&promoted_endpoint),
                         "replay did not retain the committed Primary's endpoint"
                     );
                     let next = status.cohort().context("missing new cohort")?;

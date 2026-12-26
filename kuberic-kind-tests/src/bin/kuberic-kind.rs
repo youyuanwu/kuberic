@@ -35,6 +35,8 @@ enum Operation {
         admission_restart: bool,
         #[arg(long, requires = "admission_restart")]
         activation_restart: bool,
+        #[arg(long, requires = "activation_restart")]
+        after_promotion: bool,
         #[arg(long, requires = "disposable_pairs", conflicts_with_all = ["healthy_fm_restart", "after_secondary_removal", "after_primary_removal", "admission_restart"])]
         build_restart: bool,
         #[arg(long, requires = "build_restart")]
@@ -121,6 +123,7 @@ async fn main() -> Result<()> {
             after_primary_removal,
             admission_restart,
             activation_restart,
+            after_promotion,
             build_restart,
             active_copy,
             disposable_pairs,
@@ -132,7 +135,9 @@ async fn main() -> Result<()> {
             switchover,
             node_authority,
         } => {
-            let scenario = if activation_restart {
+            let scenario = if after_promotion {
+                Scenario::PromotedActivationFmRestart
+            } else if activation_restart {
                 Scenario::ActivationFmRestart
             } else if active_copy {
                 Scenario::ActiveCopyFmRestart

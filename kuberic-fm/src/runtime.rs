@@ -15,7 +15,7 @@ use crate::{
 use std::sync::Arc;
 
 pub struct NativeControl {
-    pub resume_activation: bool,
+    pub resume_activation: crate::ActivationRecovery,
     pub work: mpsc::Sender<NativeWork>,
     pub notify: Arc<dyn Fn() -> Result<()> + Send + Sync>,
     pub pair_events: Option<mpsc::Receiver<Result<PairEvent>>>,

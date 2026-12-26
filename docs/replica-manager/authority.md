@@ -128,7 +128,9 @@ keeps C1 and T through takeover. The three-member target is a condition
 to verify, not a second source of membership authority. The replay result
 passes through the same status CAS as a live completion.
 
-For a first Secondary replacement, [interrupted activation](reconfiguration.md#interrupted-secondary-activation)
+For a first replacement, [interrupted activation](reconfiguration.md#interrupted-secondary-activation)
 can also retain C and the original admission T while the replacement
 finishes its application role callback. Neither the local role nor a
-partially acknowledged configuration counts as the final result.
+partially acknowledged configuration counts as the final result. When
+replacing the old Primary, C names the committed winner. Its retained
+failover history verifies that decision; it cannot select a new winner.

@@ -140,10 +140,17 @@ one acknowledgement at the Primary and a completed surviving Secondary.
 It kills the operator, waits for generation two on the Primary and disabled
 client routing, then releases the callback.
 
-The same three processes must finish the original admission epoch.
-The host checks `activate_submissions` for one extra `Activate` on the
-replacement only, unchanged `add_replica_submissions` on every Node and
-two acknowledgements on the Primary. The driver verifies promotion of the
+`promoted_activation_fm_restart` arms the first candidate's copy-state
+barrier before crashing the original Primary. After promotion it holds
+the replacement's role callback as above. The host requires the same
+promoted endpoint, completed swap and election progress across restart.
+
+Both journeys require the same three processes, one accepted FM activation
+replay on the Primary and no new `GetLSN` or `AddReplica` submissions.
+Only the replacement may receive another `Activate`, and it must receive
+one in the successor generation. The native retry timer can produce more
+than one peer delivery. The Primary must finish with both acknowledgements
+at the original admission epoch. The driver verifies promotion of the
 replacement after the next Primary crash, data continuity, writes and teardown.
 
 ## Restart during the admission status commit

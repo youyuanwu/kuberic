@@ -58,6 +58,15 @@ fn activation_fm_restart_finishes_the_retained_admission_after_role_change() {
 
 #[test]
 #[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn promoted_activation_fm_restart_preserves_the_elected_primary_and_finishes_repair() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::PromotedActivationFmRestart)
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
 fn admission_fm_restart_commits_the_replayed_result_without_reallocating() {
     Cluster::from_env()
         .unwrap()

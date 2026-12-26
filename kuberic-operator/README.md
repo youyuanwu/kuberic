@@ -109,12 +109,17 @@ incomplete activation cannot satisfy [this contract](../docs/replica-manager/rec
 
 ## Restart during Secondary activation
 
-`--experimental-activation-restart` extends `--experimental-admission-restart`
-and requires that flag and its prerequisites. It covers one additional
-case: the first **Secondary** replacement has finished copy, `admitRepair`
-is committed, and the original Primary is waiting only for the replacement's
-activation acknowledgement. Do not use it to resume an election, a build
-or activation after Primary failover.
+Two independent flags extend `--experimental-admission-restart` and
+require that flag and its prerequisites. In both cases the first replacement
+has finished copy, `admitRepair` is committed and the current Primary is
+waiting only for the replacement's activation acknowledgement.
+
+- `--experimental-activation-restart` covers Secondary loss with the
+  original Primary still in charge.
+- `--experimental-promoted-activation-restart` covers Primary loss **after**
+  the first candidate's promotion is complete and committed. The promoted
+  RA must retain the exact failover and the newer repair. It cannot
+  restart or redirect an election.
 
 The replacement must finish its existing application role callback before
 uploading its configuration. The successor checks both completed Secondary

@@ -17,6 +17,22 @@ pub struct RemovedPair {
     pub service_endpoint: Option<String>,
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct ActivationRecovery {
+    pub original: bool,
+    pub promoted: bool,
+}
+
+impl ActivationRecovery {
+    fn allows(self, config: &Config, primary: usize) -> Result<bool> {
+        Ok(if primary == config.primary_index()? {
+            self.original
+        } else {
+            self.promoted
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Recovery {
     /// Required replay result, not authority to publish it.
@@ -359,13 +375,13 @@ impl Recovery {
         index: usize,
         info: &FailoverUnitInfo,
         request: &DoReconfiguration,
-        enabled: bool,
+        policy: ActivationRecovery,
     ) -> Result<()> {
+        let (primary, _) = self.layout(config)?;
         ensure!(
-            enabled
+            policy.allows(config, primary)?
                 && self.pending_admission.is_some()
-                && index == config.primary_index()?
-                && self.expected.primary_node_id == config.primary_node_id
+                && index == primary
                 && info.report_from_primary
                 && !info.local_deleted
                 && info.intermediate == info.unit.current
@@ -374,7 +390,7 @@ impl Recovery {
                     .0
                     .iter()
                     .all(|r| r.intermediate_role == r.description.current_role),
-            "activation replay requires the original Primary's intermediate configuration"
+            "activation replay requires the committed Primary's enabled intermediate configuration"
         );
         ensure!(
             info.unit == request.configuration.unit
@@ -509,7 +525,7 @@ impl Recovery {
         listener: &TcpListener,
         links: &mut [Option<Link>],
         state: &State,
-        resume_activation: bool,
+        resume_activation: ActivationRecovery,
     ) -> Result<State> {
         let (primary_index, _) = self.layout(config)?;
         let generation = config.generation()?;
@@ -570,7 +586,8 @@ impl Recovery {
             let info = self.inventory(config, index, &body)?;
             if index == primary_index && info.intermediate != Epoch::default() {
                 ensure!(
-                    resume_activation && self.pending_admission.is_some(),
+                    resume_activation.allows(config, primary_index)?
+                        && self.pending_admission.is_some(),
                     "intermediate Primary replay is disabled"
                 );
                 activating = Some(info.clone());
