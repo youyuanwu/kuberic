@@ -390,8 +390,8 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                         "cycle": cycle, "victim": victim, "primary_endpoint": previous_endpoint
                     })
                 );
-                if scenario == Scenario::ActiveCopyFmRestart {
-                    return interrupted_copy(&sets, &services, &started, &cohort).await;
+                if scenario.expects_refusal() {
+                    return interrupted_repair(&sets, &services, &started, &cohort, scenario).await;
                 }
                 if fixed_secondary {
                     println!(
@@ -931,12 +931,14 @@ pub async fn run(scenario: Scenario) -> Result<()> {
     Ok(())
 }
 
-async fn interrupted_copy(
+async fn interrupted_repair(
     sets: &Api<KubericSet>,
     services: &Api<Service>,
     started: &KubericSet,
     original: &kuberic_operator::FrozenCohort,
+    scenario: Scenario,
 ) -> Result<()> {
+    let promotion = scenario == Scenario::ActivePromotionFmRestart;
     let uid = &original.allocation.resource_uid;
     let name = started.name_any();
     let deadline = Instant::now() + Duration::from_secs(180);
@@ -952,7 +954,7 @@ async fn interrupted_copy(
         let cohort = status.cohort().context("missing repair cohort")?;
         ensure!(
             current.uid().as_ref() == Some(uid) && cohort.allocation == original.allocation,
-            "copy interruption changed the set"
+            "interruption changed the set"
         );
         if let Some(baseline) = &before {
             let old = baseline
@@ -963,11 +965,13 @@ async fn interrupted_copy(
                 status.cohort() == baseline.cohort()
                     && status.configuration_epoch == baseline.configuration_epoch
                     && status.primary_node_id == baseline.primary_node_id
+                    && status.target_primary_node_id == baseline.target_primary_node_id
                     && native.members == old.members
-                    && native.accepted.is_none()
+                    && native.accepted == old.accepted
                     && native.repair == old.repair
-                    && status.pair_retirement == baseline.pair_retirement,
-                "copy interruption changed membership or admitted the Idle: {status:?}"
+                    && status.pair_retirement == baseline.pair_retirement
+                    && (!promotion || status.service_endpoint.is_none()),
+                "interruption changed membership or the original intent: {status:?}"
             );
             if native.owner != old.owner {
                 ensure!(
@@ -980,56 +984,116 @@ async fn interrupted_copy(
                                 | ControllerPhase::Recovering
                                 | ControllerPhase::Blocked
                         ),
-                    "unexpected takeover during copy: {status:?}"
+                    "unexpected takeover during repair: {status:?}"
                 );
                 if status.phase != ControllerPhase::Configuring {
                     let service = services.get(&resources::write_service_name(&name)).await?;
                     ensure!(
                         service.spec.context("client Service")?.selector
                             == Some(resources::disabled_selector(&current)?),
-                        "client routing enabled during copy recovery"
+                        "client routing enabled during recovery"
                     );
                     if status.phase == ControllerPhase::Blocked {
-                        let expected = format!(
-                            "Primary {} did not connect for build replay",
-                            original.allocation.nodes[1].node_id
-                        );
+                        let expected = if promotion {
+                            format!(
+                                "candidate {} did not connect for promotion replay",
+                                original.allocation.nodes[0].node_id
+                            )
+                        } else {
+                            format!(
+                                "Primary {} did not connect for build replay",
+                                original.allocation.nodes[1].node_id
+                            )
+                        };
                         ensure!(
                             recovering
                                 && status
                                     .reason
                                     .as_ref()
                                     .is_some_and(|s| s.contains(&expected)),
-                            "unexpected copy recovery refusal: {status:?}"
+                            "unexpected recovery refusal: {status:?}"
                         );
+                        if promotion {
+                            // RAP grants reads while writes are still pending.
+                            // Check the actual listener, bypassing the Service.
+                            let candidate = format!(
+                                "{}:{}",
+                                cohort.bindings[0].ip, cohort.allocation.spec.client_port
+                            );
+                            let read = application(&candidate, "read").await?;
+                            let write = application(&candidate, "write-more").await?;
+                            let after = application(&candidate, "read").await?;
+                            ensure!(
+                                read.starts_with("OK role=Primary epoch=1:8589934595 read=Granted write=ReconfigurationPending ")
+                                    && read.trim_end().ends_with("value=acknowledged")
+                                    && write.trim() == "ERR NotPrimary"
+                                    && after == read,
+                                "unexpected candidate access: {read:?}; {write:?}; {after:?}"
+                            );
+                            println!(
+                                "{}",
+                                serde_json::json!({
+                                    "event":"candidate_access", "set_uid":uid, "read":read, "write":write,
+                                })
+                            );
+                        }
                         println!(
                             "{}",
-                            serde_json::json!({"event":"copy_restart_blocked", "set_uid":uid, "cohort":cohort, "reason":status.reason})
+                            serde_json::json!({"event":if promotion { "promotion_restart_blocked" } else { "copy_restart_blocked" }, "set_uid":uid, "cohort":cohort, "reason":status.reason})
                         );
                         return Ok(());
                     }
                     if !recovering {
                         println!(
                             "{}",
-                            serde_json::json!({"event":"copy_release_ready","set_uid":uid,"cohort":cohort})
+                            serde_json::json!({"event":if promotion { "promotion_release_ready" } else { "copy_release_ready" },"set_uid":uid,"cohort":cohort})
                         );
                         recovering = true;
                     }
                 }
             }
-        } else if cohort.bindings[0] != original.bindings[0] {
-            ensure!(
-                status.phase == ControllerPhase::Restoring
-                    && status.configuration_epoch == Some(0x1_0000_0003)
-                    && native.members.len() == 2
-                    && native.accepted.is_none()
-                    && status.primary_node_id.as_deref()
-                        == Some(&original.allocation.nodes[1].node_id)
-                    && kuberic_api::restart_recovery(&current)?
-                        .pending_build
-                        .is_some(),
-                "unexpected initial copy authority: {status:?}"
-            );
+        } else if (promotion && status.phase == ControllerPhase::Reconfiguring)
+            || (!promotion && cohort.bindings[0] != original.bindings[0])
+        {
+            let recovery = kuberic_api::restart_recovery(&current)?;
+            if promotion {
+                let initial = started.status.as_ref().context("initial status")?;
+                let voters = initial
+                    .native_authority
+                    .as_ref()
+                    .context("initial authority")?;
+                ensure!(
+                    &cohort == original
+                        && native.owner == voters.owner
+                        && native.members == voters.members
+                        && status.configuration_epoch == initial.configuration_epoch
+                        && status.primary_node_id == initial.primary_node_id
+                        && status.service_endpoint.is_none()
+                        && recovery.pending_removal.is_some()
+                        && recovery.primary_removed()
+                        && recovery.expected.primary_node_id
+                            == original.allocation.nodes[0].node_id
+                        && services
+                            .get(&resources::write_service_name(&name))
+                            .await?
+                            .spec
+                            .context("client Service")?
+                            .selector
+                            == Some(resources::disabled_selector(&current)?),
+                    "promotion did not preserve the original fenced loss: {status:?}"
+                );
+            } else {
+                ensure!(
+                    status.phase == ControllerPhase::Restoring
+                        && status.configuration_epoch == Some(0x1_0000_0003)
+                        && native.members.len() == 2
+                        && native.accepted.is_none()
+                        && status.primary_node_id.as_deref()
+                            == Some(&original.allocation.nodes[1].node_id)
+                        && recovery.pending_build.is_some(),
+                    "unexpected initial copy authority: {status:?}"
+                );
+            }
             before = Some(status.clone());
             println!(
                 "{}",
@@ -1038,7 +1102,7 @@ async fn interrupted_copy(
         }
         ensure!(
             Instant::now() < deadline && status.phase != ControllerPhase::Blocked,
-            "copy restart did not reach the expected refusal: {status:?}"
+            "restart did not reach the expected refusal: {status:?}"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }

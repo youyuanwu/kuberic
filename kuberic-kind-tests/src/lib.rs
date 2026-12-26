@@ -20,6 +20,7 @@ pub enum Scenario {
     RemovedSecondaryFmRestart,
     PendingRemovalFmRestart,
     PendingPromotionFmRestart,
+    ActivePromotionFmRestart,
     RemovedPrimaryFmRestart,
     BuildFmRestart,
     ActiveCopyFmRestart,
@@ -42,13 +43,28 @@ impl Scenario {
     }
 
     fn interrupts_repair(self) -> bool {
-        self.pending_removal() || matches!(self, Self::BuildFmRestart | Self::AdmissionFmRestart)
+        matches!(
+            self,
+            Self::PendingRemovalFmRestart
+                | Self::PendingPromotionFmRestart
+                | Self::BuildFmRestart
+                | Self::AdmissionFmRestart
+        )
+    }
+
+    fn expects_refusal(self) -> bool {
+        matches!(
+            self,
+            Self::ActiveCopyFmRestart | Self::ActivePromotionFmRestart
+        )
     }
 
     fn pending_removal(self) -> bool {
         matches!(
             self,
-            Self::PendingRemovalFmRestart | Self::PendingPromotionFmRestart
+            Self::PendingRemovalFmRestart
+                | Self::PendingPromotionFmRestart
+                | Self::ActivePromotionFmRestart
         )
     }
 
@@ -64,7 +80,9 @@ impl Scenario {
     fn removed_slot(self) -> Option<usize> {
         match self {
             Self::RemovedSecondaryFmRestart | Self::PendingRemovalFmRestart => Some(0),
-            Self::RemovedPrimaryFmRestart | Self::PendingPromotionFmRestart => Some(1),
+            Self::RemovedPrimaryFmRestart
+            | Self::PendingPromotionFmRestart
+            | Self::ActivePromotionFmRestart => Some(1),
             _ => None,
         }
     }
@@ -105,6 +123,7 @@ impl Scenario {
             Self::RemovedSecondaryFmRestart => "removed-secondary-fm-restart",
             Self::PendingRemovalFmRestart => "pending-removal-fm-restart",
             Self::PendingPromotionFmRestart => "pending-promotion-fm-restart",
+            Self::ActivePromotionFmRestart => "active-promotion-fm-restart",
             Self::RemovedPrimaryFmRestart => "removed-primary-fm-restart",
             Self::BuildFmRestart => "build-fm-restart",
             Self::ActiveCopyFmRestart => "active-copy-fm-restart",

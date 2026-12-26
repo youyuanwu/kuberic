@@ -318,11 +318,15 @@ async fn drive(
         )
         .await
         .with_context(|| {
-            if recovery.pending_build.is_some()
-                && config.nodes.iter().zip(links.iter()).any(|(node, link)| {
-                    node.identity.id == recovery.expected.primary_node_id && link.is_none()
-                })
-            {
+            let missing_primary = config.nodes.iter().zip(links.iter()).any(|(node, link)| {
+                node.identity.id == recovery.expected.primary_node_id && link.is_none()
+            });
+            if missing_primary && recovery.pending_removal.is_some() && recovery.primary_removed() {
+                format!(
+                    "FM recovery deadline: candidate {} did not connect for promotion replay",
+                    recovery.expected.primary_node_id
+                )
+            } else if missing_primary && recovery.pending_build.is_some() {
                 format!(
                     "FM recovery deadline: Primary {} did not connect for build replay",
                     recovery.expected.primary_node_id

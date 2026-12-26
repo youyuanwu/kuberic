@@ -35,6 +35,8 @@ enum Operation {
         after_primary_removal: bool,
         #[arg(long, requires = "after_primary_removal")]
         pending_promotion: bool,
+        #[arg(long, requires = "pending_promotion")]
+        active_promotion: bool,
         #[arg(long, requires = "disposable_pairs", conflicts_with_all = ["healthy_fm_restart", "after_secondary_removal", "after_primary_removal"])]
         admission_restart: bool,
         #[arg(long, requires = "admission_restart")]
@@ -89,6 +91,8 @@ enum Operation {
         node_index: usize,
     },
     CopyBarrier {
+        #[arg(long, conflicts_with = "activation")]
+        promotion: bool,
         #[arg(long)]
         activation: bool,
         #[arg(long)]
@@ -127,6 +131,7 @@ async fn main() -> Result<()> {
             pending_removal,
             after_primary_removal,
             pending_promotion,
+            active_promotion,
             admission_restart,
             activation_restart,
             after_promotion,
@@ -151,6 +156,8 @@ async fn main() -> Result<()> {
                 Scenario::BuildFmRestart
             } else if admission_restart {
                 Scenario::AdmissionFmRestart
+            } else if active_promotion {
+                Scenario::ActivePromotionFmRestart
             } else if pending_promotion {
                 Scenario::PendingPromotionFmRestart
             } else if after_primary_removal {
@@ -210,6 +217,7 @@ async fn main() -> Result<()> {
         }
         Operation::CopyBarrier {
             activation,
+            promotion,
             cohort,
             node_index,
             hold,
@@ -222,7 +230,13 @@ async fn main() -> Result<()> {
                     node_index,
                     hold,
                     release,
-                    activation
+                    if promotion {
+                        driver::Barrier::Promotion
+                    } else if activation {
+                        driver::Barrier::Activation
+                    } else {
+                        driver::Barrier::Copy
+                    }
                 )?
             );
         }

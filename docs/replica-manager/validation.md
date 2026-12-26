@@ -141,6 +141,13 @@ in the current fixed-Node profile or evidence that an RA store is required.
   rejects the original owner's two-voter write after a completed swap.
   Require the same winner, progress, endpoint and `GetLSN` counts across
   takeover, followed by cold replacement, a second failover and writes.
+- [x] **FM exit during Primary role change (refusal only):** [KinD](../../kuberic-kind-tests/README.md#restart-during-primary-role-change)
+  holds the candidate at `Catchup` until its handover is refused. The
+  callback then returns but the swap stops at `Deactivate`. Both survivors
+  remain at generation one with unchanged election and build counts.
+  The candidate serves the acknowledged value directly but rejects a
+  write. The Service stays disabled and the parent retains the original
+  loss, three voters and failed Pod.
 - [x] **FM exit during active copy (refusal only):** [KinD](../../kuberic-kind-tests/README.md#restart-during-active-copy)
   holds the Primary's copy-state enumeration across restart. Completion
   leaves an unsent reply on the fenced session. No additional `AddReplica`
@@ -234,6 +241,7 @@ a successful availability test.
 | Replacement fails before admission | Do not count its vote or reuse its identity. Block further allocation until retirement and a new allocation fence are defined. |
 | B.1 loses volatile state after A.1+B.1 acknowledge X; A.1 then disappears | B.2+C.1 must not elect a Primary or claim X survived. |
 | FM dies after promotion, before C is committed | Recover the exact result from original participants or block. A role label alone is insufficient. |
+| FM dies during the candidate's Primary callback | Block without a completed swap. Check direct access separately from Service routing; a successful read is not write authority. |
 | One pair dies and FM restarts before repair | Fence old FM sessions, account for the absent binding and resume with original survivors or block. No dependency on a dead RA's ACK. |
 | Coordinator dies during demotion, GetLSN, catch-up, deactivation, activation or final reply | Test each stage separately, then with FM restart. No rollback to C, blind epoch advance or reuse of a lost vote. |
 | Lagging Secondary is force-closed during handoff | No all-up completion is invented. Retire the pair only under a validated down-member result. |

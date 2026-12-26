@@ -99,6 +99,11 @@ candidate. It does not rerun the election or accept a redirected winner.
 The failed Pod stays retained and routing stays disabled until the two-voter
 configuration and new Primary commit together.
 
+An [unfinished role change](../docs/replica-manager/reconfiguration.md#unfinished-primary-role-change)
+can expose a direct Pod listener even while this Service is disabled.
+The candidate may serve reads with writes still pending. Neither the role
+nor the listener authorizes recovery; missing proof leaves the set `Blocked`.
+
 ## Restart after copy, before admission
 
 `--experimental-build-restart` requires `--experimental-healthy-fm-restart`,

@@ -27,8 +27,9 @@ when an explicit target directory is set, separate from the outer test
 runner's lock. Image staging uses that same target root. Only staged executables and sample manifests enter Docker's
 build context. Each scenario gets its own namespace, service account, Role,
 RoleBinding and non-restarting driver Job. Successful lifecycle namespaces
-are deleted. The [active-copy refusal](#restart-during-active-copy) retains
-its blocked set until the owned cluster is deleted.
+are deleted. The [active-copy](#restart-during-active-copy) and
+[unfinished promotion](#restart-during-primary-role-change) refusal tests
+retain their blocked sets until the owned cluster is deleted.
 The default kubeconfig, existing clusters and mismatched ownership receipts
 are rejected; Kubernetes commands always specify kubeconfig and context.
 
@@ -123,6 +124,24 @@ then requires the successor to commit the nominated Primary and removal
 epoch before replacement. The host compares the promoted endpoint, both
 progress samples and `GetLSN` counts across restart and repair. A second
 Primary crash must promote the rebuilt member and preserve writes.
+
+## Restart during Primary role change
+
+`active_promotion_fm_restart` enables pending-promotion recovery without
+rejecting any status writes. Before crashing the Primary, the host arms
+the original candidate's application role barrier. The RA already reports
+Primary at `Catchup`. The host restarts the operator there and releases
+the callback only after the original FM disconnects and the successor
+enters `Recovering` with client routing disabled.
+
+Both survivors must remain at generation one. Check the retained election
+progress, process identities and counts of `GetLSN`, `Activate` and
+`AddReplica` submissions. Require `Blocked` with the missing candidate
+identified, the three original voters, pending loss and failed Pod still
+retained. Once the candidate reaches `Deactivate`, a direct Pod read must
+return the acknowledged value with `write=ReconfigurationPending`. A
+direct write must return `ERR NotPrimary` and leave the next read unchanged.
+Do not remove finalizers to simulate successful teardown.
 
 ## Restart during active copy
 

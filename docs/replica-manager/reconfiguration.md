@@ -222,6 +222,28 @@ swap returning the two voters, new endpoint and initialized native progress
 allows the successor to commit T. The old Primary, three voters and pending
 intent remain unchanged until that single status write.
 
+### Unfinished Primary role change
+
+An interrupted swap is **not** the pending status commit above. With
+the candidate's application callback held, its RA reports Primary at
+`Catchup` with both progress samples but no service endpoint. The other
+survivor has installed the requested epoch for `GetLSN` and still retains
+the previous completed configuration. Neither can prove a completed swap.
+The [Node handover checks](../../kuberic-node/src/handover.rs) reject both
+views before generation negotiation.
+
+Releasing the callback after refusal opens a listener and advances the
+candidate to `Deactivate`, not `Complete`. The old FM is disconnected;
+the new one cannot replay the result. Keep the loss, three voters and
+failed Pod. Do not retry the election, advertise the endpoint or allocate
+a replacement.
+
+**Disabled routing does not fence direct reads.** At this cut the
+[native access policy](../../fube/crates/libs/fube-runtime/src/read_write_status.rs)
+grants reads but reports `ReconfigurationPending` for writes. The old
+Primary is verifiably dead. Reading the last acknowledged value here
+does not establish read safety during a partition or after supersession.
+
 ### Completed build before admission
 
 The [build opt-in](../../kuberic-operator/README.md#restart-after-copy-before-admission)

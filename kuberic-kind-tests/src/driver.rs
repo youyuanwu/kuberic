@@ -119,12 +119,19 @@ pub async fn probe_node_authority(
     }))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Barrier {
+    Copy,
+    Activation,
+    Promotion,
+}
+
 pub fn copy_barrier(
     cohort: &FrozenCohort,
     node_index: usize,
     hold: bool,
     release: bool,
-    activation: bool,
+    barrier: Barrier,
 ) -> Result<serde_json::Value> {
     ensure!(!(hold && release), "conflicting copy barrier actions");
     let status = inspect_node(cohort, node_index)?;
@@ -143,33 +150,48 @@ pub fn copy_barrier(
         cohort.allocation.spec.service.application_type,
         cohort.allocation.spec.service.application_number,
     ));
-    if activation && config.node.identity.instance == 2 {
-        let gate = work.join("local-secondary-role.block");
-        let held = work.join("local-secondary-role.held");
-        let released = work.join("local-secondary-role.release");
+    let activation = barrier == Barrier::Activation;
+    let promotion = barrier == Barrier::Promotion;
+    if promotion || (activation && config.node.identity.instance == 2) {
+        let role = if promotion { "primary" } else { "secondary" };
+        let gate = work.join(format!("local-{role}-role.block"));
+        let held = work.join(format!("local-{role}-role.held"));
+        let released = work.join(format!("local-{role}-role.release"));
         ensure!(
-            cohort.allocation.spec.disposable_pairs && node_index < 2,
-            "not the first replacement"
+            cohort.allocation.spec.disposable_pairs
+                && if promotion {
+                    node_index == 0
+                        && cohort.fm_config()?.primary_index()? == 1
+                        && config.node.identity.instance == 1
+                } else {
+                    node_index < 2
+                },
+            "unexpected role barrier target"
         );
         if hold {
             ensure!(
-                status["replica_role"] == 2
+                status["replica_role"] == if promotion { 3 } else { 2 }
+                    && status["primary_swap_stage"].is_null()
                     && !gate.exists()
                     && !held.exists()
                     && !released.exists(),
-                "replacement is not an unactivated Idle"
+                "not the original role before transition: {status}"
             );
-            std::fs::write(&gate, b"hold replacement Secondary callback")?;
+            std::fs::write(&gate, b"hold application role callback")?;
         } else if release {
             ensure!(
                 held.exists()
                     && !released.exists()
                     && status["fm_connected"] == false
                     && status["fm_instance"] == 1
-                    && status["local_configuration_stage"] == "Secondary",
+                    && if promotion {
+                        status["primary_swap_stage"] == "Catchup" && status["replica_role"] == 4
+                    } else {
+                        status["local_configuration_stage"] == "Secondary"
+                    },
                 "role change did not span the original FM disconnect: {status}"
             );
-            std::fs::write(&released, b"finish original Secondary callback")?;
+            std::fs::write(&released, b"finish original role callback")?;
             std::fs::remove_file(gate)?;
         }
         return Ok(serde_json::json!({

@@ -245,11 +245,15 @@ disconnect but its unsent reply prevents Primary handover. Review the
 [narrow adapter proposal](validation.md#unsent-build-reply-at-handover)
 before changing fube. Do not relax quiescence in Kuberic.
 
-**Next: interrupted promotion before native completion.** Hold the first
-candidate's role change across operator restart. Verify that an unfinished
-swap cannot satisfy the completed-promotion path, even if the candidate
-already reports the Primary role. Require disabled routing, retained loss
-and predecessor, and no new election or replacement without exact proof.
+**Interrupted promotion: refusal at the role callback.** The candidate
+can report Primary and later open a listener without completing the swap.
+See [direct access versus FM authority](reconfiguration.md#unfinished-primary-role-change).
+
+**Next: late promotion before the native reply.** Hold the candidate's
+current-configuration callback after peer activation. Check both native
+stages, reply ownership and direct access across restart. Distinguish
+native write access from Service publication; do not infer a completed
+swap or a stopped writer from routing alone.
 
 ## Later phases
 
