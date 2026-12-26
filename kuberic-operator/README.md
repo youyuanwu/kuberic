@@ -71,6 +71,20 @@ configuration. The current Primary must replay its exact native result before
 the controller can release the failed Pod and resume cold replacement.
 See the [replay contract](../docs/replica-manager/reconfiguration.md#completed-pair-removal).
 
+## Restart before the Secondary removal status commit
+
+`--experimental-pending-removal-restart` requires healthy FM restart and
+disposable pairs, not the committed-removal flags. Use it when the original
+Primary completed the first Secondary removal but the parent still records
+three voters and the accepted loss. The loss must contain the original
+container ID, supervisor PIDs and dropped replication endpoint. Older loss
+records without these inputs cannot recover.
+
+The successor keeps routing disabled and the failed Pod retained until
+both survivors agree and the Primary replays the exact completed request.
+Only the [two-voter status commit](../docs/replica-manager/reconfiguration.md#pending-secondary-removal)
+permits retirement. This flag does not resume an in-progress removal or election.
+
 ## Restart after copy, before admission
 
 `--experimental-build-restart` requires `--experimental-healthy-fm-restart`,

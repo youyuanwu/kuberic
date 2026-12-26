@@ -182,6 +182,27 @@ Only the reply supplies progress omitted by LFUM. No progress is persisted,
 no GetLSN round is repeated, and a redirected candidate or incomplete
 failover cannot use this path.
 
+### Pending Secondary removal
+
+If the first Secondary removal finished natively but the parent write
+failed, C still has three voters at `0x1_0000_0002`. The accepted loss
+names the exact predecessor and T is `0x1_0000_0003` with no candidate.
+The [separate opt-in](../../kuberic-operator/README.md#restart-before-the-secondary-removal-status-commit)
+requires the dropped endpoint retained with that loss, the original failed
+Pod and supervisor evidence, and no `removalEpoch` or successor.
+
+Derive the only acceptable result by subtracting that Secondary from C.
+Run the same two-survivor checks as for a completed removal, **against T**.
+Neither two matching inventories nor a disconnected peer substitutes for
+the original Primary's retained successful `DoReconfiguration` replay.
+An unfinished RA cannot hand over at this cut.
+
+Keep the FM in `Recovering` and routing disabled. The ordinary native
+proposal barrier compares C, the accepted loss and retirement evidence,
+then commits the two voters, clears the loss and sets `removalEpoch`
+together. A retry can accept the identical committed result. Only after
+acceptance does the FM publish `Degraded` and allow predecessor deletion.
+
 ### Completed build before admission
 
 The [build opt-in](../../kuberic-operator/README.md#restart-after-copy-before-admission)

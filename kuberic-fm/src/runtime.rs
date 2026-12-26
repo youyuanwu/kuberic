@@ -331,9 +331,13 @@ async fn drive(
                 "FM recovery deadline".to_string()
             }
         })??;
-        if let Some(before) = recovery.pending_admission {
+        if let Some(before) = recovery.pending_admission.or(recovery.pending_removal) {
             // Replay proved execution. The parent still holds C and T until
             // the reconciler commits the result and releases this barrier.
+            let decision = match recovery.removed {
+                Some(removed) => crate::native::NativeDecision::ReplayedRemoval(Box::new(removed)),
+                None => crate::native::NativeDecision::ReplayedAdmission,
+            };
             let proposal = NativeProposal::new(
                 acceptance.next()?,
                 config,
@@ -341,17 +345,20 @@ async fn drive(
                 recovered.authority_projection(),
                 recovered.status(),
                 None,
-                crate::native::NativeDecision::ReplayedAdmission,
+                decision,
             );
             let permit = acceptance.permit(proposal).await?;
-            let result = if links
-                .iter()
-                .all(|link| link.as_ref().is_some_and(Link::is_live))
-            {
+            let result = if links.iter().zip(&config.nodes).all(|(link, node)| {
+                if recovery.expected.members.contains_key(&node.identity.id) {
+                    link.as_ref().is_some_and(Link::is_live)
+                } else {
+                    link.is_none()
+                }
+            }) {
                 publish(&recovered, previous, observe)
             } else {
                 Err(anyhow::anyhow!(
-                    "lost a survivor before admission acceptance"
+                    "lost a survivor before configuration acceptance"
                 ))
             };
             finish_native(permit, result)?;

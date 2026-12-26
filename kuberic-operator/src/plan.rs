@@ -968,20 +968,27 @@ pub(crate) fn native_work_plan(observation: &Observation) -> Result<Option<Plan>
     );
     let authority = AuthorityView::new(&observation.set)?;
     if let Some(mut status) = authority.native_status(proposal)? {
-        if matches!(
-            proposal.pair_event(),
-            Some(kuberic_fm::PairEvent::Terminated(_))
-        ) {
+        if let Some(kuberic_fm::PairEvent::Terminated(receipt)) = proposal.pair_event() {
             let exit = observation
                 .pair_exit
                 .as_ref()
                 .context("missing pair exit")?;
-            status
+            let retired = status
                 .pair_retirement
                 .as_mut()
-                .context("missing pair retirement")?
-                .container_id
-                .clone_from(&exit.container_id);
+                .context("missing pair retirement")?;
+            retired.container_id.clone_from(&exit.container_id);
+            if let Some(endpoint) = proposal
+                .lost_secondary_endpoint()
+                .filter(|_| exit.container_id.is_some())
+            {
+                retired.removal_replay = Some(kuberic_api::RemovalReplay {
+                    replication_endpoint: endpoint.to_owned(),
+                    service_endpoint: None,
+                    host_pid: receipt.host_pid,
+                    application_pid: receipt.application_pid,
+                });
+            }
         }
         return Ok(Some(Plan::Status(Box::new(status))));
     }

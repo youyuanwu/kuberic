@@ -18,7 +18,7 @@ replica identity alongside the Pod UID, ConfigMap UID, IP and control port.
 
 1. The process owner verifies physical exit for the bound UID. The loss
    status CAS retains `pairRetirement.predecessor` and the Node ID alongside
-   the accepted transition. Raw PIDs stay with the local owner.
+   the accepted transition. The local process backend keeps PIDs in memory.
 2. Exact two-survivor completion commits `removalEpoch`. Only then can the
    operator delete the old Pod, release its cleanup finalizer and remove
    its immutable ConfigMap. `vacated` records observation of both names
@@ -32,9 +32,11 @@ replica identity alongside the Pod UID, ConfigMap UID, IP and control port.
 
 The deployed backend additionally checks the
 running and terminated container IDs and retains `pairRetirement.containerId`
-in the loss CAS. On completed removal, `removalReplay` records the dropped
-replica's replication endpoint, its old service endpoint **only for Primary
-loss**, and the two supervisor-reported PIDs. The old endpoints are absent
+in the loss CAS. For Secondary loss the same write records the dropped
+replica's replication endpoint and the two supervisor-reported PIDs in
+`removalReplay`. For Primary loss this record is written on completed
+failover and also includes the old service endpoint. Only `removalEpoch`
+records completion; replay inputs alone do not. The old endpoints are absent
 from stable survivor inventory and never authorize routing. The PIDs are only
 cross-checks against the retained crash report, never proof of termination.
 The local supervisor does not write this record. Older records without it

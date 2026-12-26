@@ -348,10 +348,11 @@ pub async fn run(scenario: Scenario) -> Result<()> {
             {
                 let secondary = fixed_secondary || (scenario.secondary_first() && cycle == 0);
                 let missing = scenario.removed_slot() == Some(victim) && cycle == 0;
+                let pending_removal = missing && scenario == Scenario::PendingRemovalFmRestart;
                 let activation =
                     scenario.activation_slots() == Some((victim, primary)) && cycle == 0;
                 let interrupt_admission =
-                    (scenario.interrupts_repair() && cycle == 0) || activation;
+                    (scenario.interrupts_repair() && !missing && cycle == 0) || activation;
                 let admission_epoch = if secondary {
                     0x1_0000_0004
                 } else {
@@ -404,6 +405,8 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                 }
                 let deadline = Instant::now() + Duration::from_secs(180);
                 let mut removal = None;
+                let mut loss: Option<kuberic_operator::KubericSetStatus> = None;
+                let mut removal_committed = false;
                 let mut admission: Option<kuberic_operator::KubericSetStatus> = None;
                 let mut arm_role = activation;
                 let mut release_role = activation;
@@ -564,7 +567,47 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                     "wrong owner after pair removal"
                                 );
                             }
-                            if status.configuration_epoch == Some(*epoch) {
+                            if let Some(before) = loss.as_ref().filter(|before| {
+                                status.configuration_epoch == before.configuration_epoch
+                            }) {
+                                let accepted =
+                                    before.native_authority.as_ref().context("loss intent")?;
+                                ensure!(
+                                    native.members == accepted.members
+                                        && native.repair == accepted.repair
+                                        && native.accepted == accepted.accepted
+                                        && status.pair_retirement == before.pair_retirement
+                                        && status.cohort().as_ref() == Some(&cohort)
+                                        && status.primary_node_id == before.primary_node_id
+                                        && status.service_endpoint.is_none()
+                                        && !removal_committed,
+                                    "uncommitted removal changed the retained loss or bindings"
+                                );
+                            } else if status.configuration_epoch == Some(*epoch) {
+                                if pending_removal && !removal_committed {
+                                    let before =
+                                        loss.as_ref().context("missing interrupted loss")?;
+                                    let mut expected = before
+                                        .pair_retirement
+                                        .clone()
+                                        .context("missing predecessor")?;
+                                    expected.removal_epoch = Some(*epoch);
+                                    ensure!(
+                                        native.owner != *owner
+                                            && native.accepted.is_none()
+                                            && status.phase == ControllerPhase::Restoring
+                                            && status.pair_retirement.as_ref() == Some(&expected)
+                                            && status.cohort().as_ref() == Some(&cohort)
+                                            && native.repair
+                                                == before
+                                                    .native_authority
+                                                    .as_ref()
+                                                    .context("loss intent")?
+                                                    .repair,
+                                        "predecessor released before committing the exact removal"
+                                    );
+                                    removal_committed = true;
+                                }
                                 // Normal repair can route the two-member quorum
                                 // after replay and binding, before Idle admission.
                                 ensure!(
@@ -593,8 +636,11 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                 ensure!(native.owner != *owner && status.configuration_epoch == Some(*epoch + 1),
                                     "restart advanced membership without a single successor admission");
                             }
-                        } else if status.phase == ControllerPhase::Restoring
-                            && native.members.len() == 2
+                        } else if (pending_removal
+                            && status.phase == ControllerPhase::Reconfiguring)
+                            || (!pending_removal
+                                && status.phase == ControllerPhase::Restoring
+                                && native.members.len() == 2)
                         {
                             let replay = kuberic_api::restart_recovery(&current)?;
                             let retired = status
@@ -604,6 +650,7 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                             ensure!(
                                 native.owner == *owner
                                     && replay.removed.is_some()
+                                    && replay.pending_removal.is_some() == pending_removal
                                     && replay.primary_removed() != secondary
                                     && replay.expected.primary_node_id
                                         == cohort.allocation.nodes[primary].node_id
@@ -611,6 +658,24 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                     && retired.predecessor == cohort.bindings[victim],
                                 "missed original pair removal"
                             );
+                            let mut survivors = native.members.clone();
+                            if pending_removal {
+                                ensure!(
+                                    survivors.len() == 3
+                                        && survivors.remove(&retired.node_id).is_some()
+                                        && retired.removal_epoch.is_none()
+                                        && status.configuration_epoch == Some(0x1_0000_0002)
+                                        && services
+                                            .get(&resources::write_service_name(&name))
+                                            .await?
+                                            .spec
+                                            .context("client Service")?
+                                            .selector
+                                            == Some(resources::disabled_selector(&current)?),
+                                    "loss did not retain the original fenced membership"
+                                );
+                                loss = Some(status.clone());
+                            }
                             removal = Some((
                                 replay.expected.configuration_epoch,
                                 retired.predecessor.clone(),
@@ -620,7 +685,7 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                     .context("missing repair")?
                                     .predecessor
                                     .clone(),
-                                native.members.clone(),
+                                survivors,
                             ));
                             println!(
                                 "{}",
@@ -650,7 +715,7 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                         "skipped admission restart"
                     );
                     ensure!(
-                        !missing || removal.is_some(),
+                        !missing || (removal.is_some() && (!pending_removal || removal_committed)),
                         "repair skipped the missing-pair restart"
                     );
                     let status = promoted

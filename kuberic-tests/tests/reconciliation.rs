@@ -26,6 +26,7 @@ fn healthy_replay_recovers_only_the_exact_original_admission() {
     let reply = completion(&admission.message);
     state.observe(admission.node, &reply).unwrap();
     let recovery = kuberic_fm::Recovery {
+        pending_removal: None,
         pending_build: None,
         pending_admission: None,
         removed: None,
@@ -106,6 +107,7 @@ fn healthy_replay_reproduces_first_pair_readmission_after_either_role_is_lost() 
         let reply = completion(&admission.message);
         state.observe(admission.node, &reply).unwrap();
         let mut recovery = kuberic_fm::Recovery {
+            pending_removal: None,
             pending_build: None,
             pending_admission: None,
             removed: None,
@@ -255,6 +257,7 @@ fn build_replay_matches_the_original_request_only_for_consistent_idle_views() {
         let pair = state.status().pair_replacement.unwrap();
         config.nodes[victim] = pair.replacement.clone();
         let recovery = kuberic_fm::Recovery {
+            pending_removal: None,
             pending_build: Some(Box::new(pair)),
             pending_admission: None,
             removed: None,
@@ -313,7 +316,16 @@ fn removed_pair_replay_requires_the_committed_exit_and_both_survivors() {
     for victim in [0, 1, 2] {
         let mut state = initial.clone();
         let receipt = pair_termination(&config, &baseline, victim);
-        state.confirm_pair_termination(receipt.clone()).unwrap();
+        let loss = state
+            .propose_native_pair(
+                1,
+                kuberic_fm::PairEvent::Terminated(receipt.clone()),
+                Duration::ZERO,
+            )
+            .unwrap();
+        state
+            .accept_native_proposal(loss.clone(), Duration::ZERO)
+            .unwrap();
         let removal = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
         let original = decode_do_reconfiguration(&removal.message).unwrap().0;
         let reply = completion(&removal.message);
@@ -322,6 +334,7 @@ fn removed_pair_replay_requires_the_committed_exit_and_both_survivors() {
             .unwrap();
         let removed = proposal.removed_pair();
         let recovery = kuberic_fm::Recovery {
+            pending_removal: None,
             pending_build: None,
             pending_admission: None,
             expected: proposal.after().completed.clone().unwrap(),
@@ -340,6 +353,45 @@ fn removed_pair_replay_requires_the_committed_exit_and_both_survivors() {
             .0;
         members.reverse();
         assert_eq!(recovery.replay(&config, &members).unwrap(), original);
+        let mut pending = recovery.clone();
+        pending.pending_removal = Some(Box::new(loss.after().clone()));
+        if recovery.primary_removed() {
+            assert!(loss.lost_secondary_endpoint().is_none());
+            assert!(pending.replay(&config, &members).is_err());
+        } else {
+            assert_eq!(
+                loss.lost_secondary_endpoint(),
+                Some(
+                    recovery
+                        .removed
+                        .as_ref()
+                        .unwrap()
+                        .replication_endpoint
+                        .as_str()
+                )
+            );
+            assert_eq!(pending.replay(&config, &members).unwrap(), original);
+            for fault in 0..5 {
+                let mut changed = pending.clone();
+                let before = changed.pending_removal.as_mut().unwrap();
+                match fault {
+                    0 => before.accepted = None,
+                    1 => before.completed.as_mut().unwrap().configuration_epoch += 1,
+                    2 => {
+                        before
+                            .repair
+                            .as_mut()
+                            .unwrap()
+                            .predecessor
+                            .identity
+                            .replica_instance += 1
+                    }
+                    3 => before.repair.as_mut().unwrap().predecessor_deleted = true,
+                    _ => before.completed.as_mut().unwrap().members.clear(),
+                }
+                assert!(changed.replay(&config, &members).is_err());
+            }
+        }
         assert!(recovery.replay(&config, &members[..1]).is_err());
         assert!(recovery.replay(&config, &baseline.replicas.0).is_err());
         for fault in 0..9 {

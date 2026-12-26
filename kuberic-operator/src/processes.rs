@@ -705,6 +705,55 @@ mod tests {
     }
 
     #[test]
+    fn pending_removal_preserves_three_voters_and_requires_the_original_secondary_loss() {
+        let mut set = removed_set(0);
+        let status = set.status.as_mut().unwrap();
+        status.phase = crate::ControllerPhase::Reconfiguring;
+        status.configuration_epoch = Some(0x1_0000_0002);
+        let native = status.native_authority.as_mut().unwrap();
+        let retired = status.pair_retirement.as_mut().unwrap();
+        native.accepted = Some(crate::AcceptedNativeIntent::Loss {
+            configuration_epoch: retired.removal_epoch.take().unwrap(),
+            candidate_node_id: None,
+        });
+        native.members.insert(
+            retired.node_id.clone(),
+            retired.predecessor.pair.as_ref().unwrap().replica.clone(),
+        );
+        let recovery = kuberic_api::restart_recovery(&set).unwrap();
+        assert!(!crate::runtime::RepairRecoveryPolicy::default().allows(&recovery));
+        assert!(kuberic_api::healthy_recovery(&set).is_err());
+        assert_eq!(recovery.expected.members.len(), 2);
+        assert_eq!(recovery.expected.configuration_epoch, 0x1_0000_0003);
+        assert_eq!(
+            *recovery.pending_removal.unwrap(),
+            kuberic_api::validate_authority(&set).unwrap()
+        );
+        for fault in 0..8 {
+            let mut changed = set.clone();
+            let status = changed.status.as_mut().unwrap();
+            let retired = status.pair_retirement.as_mut().unwrap();
+            match fault {
+                0 => retired.removal_replay = None,
+                1 => retired.container_id = None,
+                2 => retired.removal_epoch = Some(0x1_0000_0003),
+                3 => retired.vacated = true,
+                4 => status.service_endpoint = Some("routed".into()),
+                5 => {
+                    retired.removal_replay.as_mut().unwrap().service_endpoint =
+                        Some("primary".into())
+                }
+                6 => status.phase = crate::ControllerPhase::Restoring,
+                _ => retired.predecessor.pod_uid.push('x'),
+            }
+            assert!(
+                kuberic_api::restart_recovery(&changed).is_err(),
+                "fault {fault}"
+            );
+        }
+    }
+
+    #[test]
     fn removed_secondary_restart_excludes_missing_evidence_and_started_replacement() {
         let set = removed_set(0);
         assert!(kuberic_api::healthy_recovery(&set).is_err());

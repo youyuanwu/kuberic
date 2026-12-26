@@ -358,8 +358,10 @@ impl Cluster {
     }
 
     fn hold_repair_commit(&self, namespace: &str, scenario: Scenario) -> Result<()> {
-        // Reject only the first owner's admission intent or final membership CAS.
-        let cut = if scenario == Scenario::BuildFmRestart {
+        // Reject only the first owner's selected intent or membership CAS.
+        let cut = if scenario == Scenario::PendingRemovalFmRestart {
+            "object.status.configurationEpoch == 4294967299 && size(object.status.nativeAuthority.members) == 2"
+        } else if scenario == Scenario::BuildFmRestart {
             "has(object.status.nativeAuthority.accepted) && object.status.nativeAuthority.accepted != null && object.status.nativeAuthority.accepted.kind == 'admitRepair'"
         } else {
             "object.status.configurationEpoch == 8589934596"
@@ -613,7 +615,7 @@ impl Cluster {
                                 "not the owned operator"
                             );
                             self.kubectl(&[&cmd[..], &["/bin/kill", "-KILL", &pid]].concat())?;
-                            if missing.is_some() {
+                            if missing.is_some() && scenario != Scenario::PendingRemovalFmRestart {
                                 self.apply(&json!({
                                     "apiVersion":"rbac.authorization.k8s.io/v1", "kind":"Role",
                                     "metadata":{"namespace":namespace,"name":"kuberic-operator"},
@@ -1059,6 +1061,17 @@ impl Cluster {
                     "unexpected build or admission state: {status}"
                 );
             } else if let Some(slot) = missing {
+                if scenario == Scenario::PendingRemovalFmRestart {
+                    ensure!(
+                        status["local_configuration_complete"] == true
+                            && status["configuration_members"] == generation + 1
+                            && status["replica_role"] == if index == 1 { 4 } else { 3 }
+                            && status["primary_swap_stage"].is_null()
+                            && status["get_lsn_submissions"].is_u64(),
+                        "unexpected native Secondary removal or promotion: {status}"
+                    );
+                    processes.push(status["get_lsn_submissions"].clone());
+                }
                 let removal_epoch = if slot == cohort.fm_config()?.primary_index()? {
                     if generation == 1 {
                         ensure!(
@@ -1583,6 +1596,12 @@ fn scenario_resources(
         Scenario::RemovedSecondaryFmRestart => {
             vec!["run", "--disposable-pairs", "--after-secondary-removal"]
         }
+        Scenario::PendingRemovalFmRestart => vec![
+            "run",
+            "--disposable-pairs",
+            "--after-secondary-removal",
+            "--pending-removal",
+        ],
         Scenario::RemovedPrimaryFmRestart => {
             vec!["run", "--disposable-pairs", "--after-primary-removal"]
         }
@@ -1679,7 +1698,7 @@ fn scenario_resources(
     if !scripted {
         let mut installation = kuberic_operator::deploy::installation(namespace, image)?;
         if scenario.disposable_pairs() {
-            if scenario.removed_slot().is_some() {
+            if scenario.removed_slot().is_some() && scenario != Scenario::PendingRemovalFmRestart {
                 // Keep the failed Pod and its crash evidence until the original
                 // operator is gone. No fault-injection hook in the operator.
                 let role = installation["items"]
@@ -1725,10 +1744,11 @@ fn scenario_resources(
                         "run",
                         "--experimental-disposable-pairs",
                         "--experimental-healthy-fm-restart",
-                        if scenario != Scenario::AdmissionFmRestart {
-                            "--experimental-build-restart"
-                        } else {
-                            "--experimental-admission-restart"
+                        match scenario {
+                            Scenario::PendingRemovalFmRestart =>
+                                "--experimental-pending-removal-restart",
+                            Scenario::AdmissionFmRestart => "--experimental-admission-restart",
+                            _ => "--experimental-build-restart",
                         }
                     ])
                 } else if scenario.removed_slot().is_some() {

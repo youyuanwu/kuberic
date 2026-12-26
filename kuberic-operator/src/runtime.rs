@@ -62,6 +62,7 @@ pub struct Operator {
 pub(crate) struct RepairRecoveryPolicy {
     primary: bool,
     secondary: bool,
+    pending_removal: bool,
     build: bool,
     admission: bool,
     activation: kuberic_fm::ActivationRecovery,
@@ -69,7 +70,9 @@ pub(crate) struct RepairRecoveryPolicy {
 
 impl RepairRecoveryPolicy {
     pub(crate) fn allows(self, recovery: &kuberic_fm::Recovery) -> bool {
-        if recovery.pending_build.is_some() {
+        if recovery.pending_removal.is_some() {
+            self.pending_removal
+        } else if recovery.pending_build.is_some() {
             self.build
         } else if recovery.pending_admission.is_some() {
             self.admission
@@ -133,6 +136,11 @@ impl Operator {
 
     pub fn with_removed_primary_restart(mut self) -> Self {
         self.repair_restart.primary = true;
+        self
+    }
+
+    pub fn with_pending_removal_restart(mut self) -> Self {
+        self.repair_restart.pending_removal = true;
         self
     }
 
@@ -202,8 +210,11 @@ impl Operator {
                     })
                 && kuberic_api::restart_recovery(set).is_ok_and(|recovery| {
                     s.phase == crate::ControllerPhase::Serving
-                        || (s.phase == crate::ControllerPhase::Restoring
-                            && self.repair_restart.allows(&recovery))
+                        || (matches!(
+                            s.phase,
+                            crate::ControllerPhase::Restoring
+                                | crate::ControllerPhase::Reconfiguring
+                        ) && self.repair_restart.allows(&recovery))
                 })
         });
         if let Some(retired) = recovery

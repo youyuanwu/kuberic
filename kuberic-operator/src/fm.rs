@@ -395,8 +395,10 @@ impl FmApi for ProcessFm {
         let mut status = session
             .pending_native
             .as_ref()
-            // A verified replay is not Serving until its parent CAS is accepted.
-            .filter(|work| !work.proposal.is_replayed_admission())
+            // Do not expose a replayed result until its parent CAS is accepted.
+            .filter(|work| {
+                !work.proposal.is_replayed_admission() && work.proposal.replayed_removal().is_none()
+            })
             .map(|work| work.proposal.status().clone())
             .unwrap_or_else(|| session.status.borrow().clone());
         if let Some(error) = &session.failure {

@@ -152,13 +152,39 @@ pub(crate) fn plan(observation: &Observation, settings: &Settings) -> Result<Opt
         "pair exit changed its Pod UID or incarnation"
     );
     if report.status.phase == Phase::Recovering {
-        ensure!(
-            status.phase == crate::ControllerPhase::Recovering
-                && report.native_work.is_none()
-                && kuberic_api::restart_recovery(set)?.removed.is_some(),
-            "unexpected recovery session during retirement"
-        );
-        return Ok(Some(Plan::Wait));
+        let replay = kuberic_api::restart_recovery(set)?;
+        let removed = replay
+            .removed
+            .as_ref()
+            .context("missing retained removal")?;
+        if let Some(work) = &report.native_work {
+            let confirmed = crate::processes::PodProcesses::confirmed_removal(
+                observation.pods[index]
+                    .as_ref()
+                    .context("missing retained Pod")?,
+                &cohort,
+                retired.context("missing retirement")?,
+                removed,
+            )?;
+            ensure!(
+                &confirmed == exit
+                    && work.replayed_removal() == Some(removed)
+                    && work.after().completed.as_ref() == Some(&replay.expected)
+                    && work.after().repair == work.before().repair
+                    && work.after().accepted.is_none()
+                    && ((status.phase == crate::ControllerPhase::Recovering
+                        && replay.pending_removal.as_deref() == Some(work.before()))
+                        || (status.phase == crate::ControllerPhase::Restoring
+                            && kuberic_api::validate_authority(set)? == *work.after())),
+                "removal result no longer matches recovery authority"
+            );
+        } else {
+            ensure!(
+                status.phase == crate::ControllerPhase::Recovering,
+                "unexpected recovery session during retirement"
+            );
+            return Ok(Some(Plan::Wait));
+        }
     }
     let predecessor = PairTermination {
         deployment: allocation.deployment.clone(),

@@ -29,6 +29,8 @@ enum Operation {
             conflicts_with = "healthy_fm_restart"
         )]
         after_secondary_removal: bool,
+        #[arg(long, requires = "after_secondary_removal")]
+        pending_removal: bool,
         #[arg(long, requires = "disposable_pairs", conflicts_with_all = ["healthy_fm_restart", "after_secondary_removal"])]
         after_primary_removal: bool,
         #[arg(long, requires = "disposable_pairs", conflicts_with_all = ["healthy_fm_restart", "after_secondary_removal", "after_primary_removal"])]
@@ -120,6 +122,7 @@ async fn main() -> Result<()> {
             healthy_fm_restart,
             after_repair,
             after_secondary_removal,
+            pending_removal,
             after_primary_removal,
             admission_restart,
             activation_restart,
@@ -147,6 +150,8 @@ async fn main() -> Result<()> {
                 Scenario::AdmissionFmRestart
             } else if after_primary_removal {
                 Scenario::RemovedPrimaryFmRestart
+            } else if pending_removal {
+                Scenario::PendingRemovalFmRestart
             } else if after_secondary_removal {
                 Scenario::RemovedSecondaryFmRestart
             } else if after_repair.as_deref() == Some("secondary") {

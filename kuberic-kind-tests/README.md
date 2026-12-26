@@ -102,6 +102,17 @@ two-member configuration, successor term and single admission epoch. The
 host compares survivor PIDs, runtime roots, roles and endpoints. A subsequent
 Primary host crash must promote the rebuilt member without losing writes.
 
+## Restart during the Secondary removal status commit
+
+`pending_removal_fm_restart` leaves Pod deletion enabled. A scoped admission
+policy rejects the original operator's two-voter status write. The host
+waits for that rejection and checks the native removal epoch on both
+survivors before killing the operator. The driver requires the original
+three-voter loss intent until the successor commits the two voters with
+the same retained predecessor and no replacement. Normal repair must then
+preserve the Primary endpoint and writes, and the rebuilt member must
+take over after a subsequent Primary crash.
+
 ## Restart during active copy
 
 `active_copy_fm_restart` uses the build-restart flag but expects a safe

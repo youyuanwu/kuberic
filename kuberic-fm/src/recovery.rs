@@ -39,6 +39,7 @@ pub struct Recovery {
     pub expected: CompletedConfiguration,
     pub names: Vec<String>,
     pub removed: Option<RemovedPair>,
+    pub pending_removal: Option<Box<AuthorityProjection>>,
     pub pending_build: Option<Box<PairReplacement>>,
     pub pending_admission: Option<Box<AuthorityProjection>>,
 }
@@ -73,6 +74,14 @@ impl Recovery {
 
     fn layout(&self, config: &Config) -> Result<(usize, Option<usize>)> {
         config.validate()?;
+        ensure!(
+            self.pending_removal.is_none()
+                || (self.removed.is_some()
+                    && !self.primary_removed()
+                    && self.pending_build.is_none()
+                    && self.pending_admission.is_none()),
+            "only an interrupted Secondary removal can replay a pending loss"
+        );
         ensure!(
             config.schema_version == Lifetime::DisposablePair as u32
                 && self.names.len() == 3
@@ -118,8 +127,32 @@ impl Recovery {
                         .expected
                         .members
                         .contains_key(&receipt.placement.identity.id),
-                "invalid completed pair removal"
+                "invalid pair removal"
             );
+            if let Some(before) = &self.pending_removal {
+                let repair = before.repair.as_ref().context("missing loss predecessor")?;
+                let mut baseline = self.expected.clone();
+                baseline.configuration_epoch = initial_epoch;
+                baseline
+                    .members
+                    .insert(repair.node_id.clone(), repair.predecessor.identity.clone());
+                ensure!(
+                    before.completed.as_ref() == Some(&baseline)
+                        && before.accepted
+                            == Some(AcceptedIntent::Loss {
+                                configuration_epoch: initial_epoch + 1,
+                                candidate_node_id: None,
+                            })
+                        && repair.node_id == receipt.placement.identity.id
+                        && repair.predecessor.configuration_epoch == initial_epoch
+                        && repair.predecessor.identity.replica_id == receipt.placement.replica_id
+                        && repair.predecessor.identity.replica_instance
+                            == receipt.placement.replica_instance
+                        && !repair.predecessor_deleted
+                        && repair.successor.is_none(),
+                    "replay changed the original membership or Secondary loss intent"
+                );
+            }
         }
         for (index, node) in config.nodes.iter().enumerate() {
             if node.identity.instance == 1 && node.replica_instance == 1 {

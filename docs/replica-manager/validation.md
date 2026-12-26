@@ -132,6 +132,11 @@ in the current fixed-Node profile or evidence that an RA store is required.
   It restarts the operator, checks the committed Primary and both surviving
   processes, and requires one admission followed by successful promotion of
   the rebuilt member and further writes.
+- [x] **Secondary removal before status commit:** [KinD](../../kuberic-kind-tests/README.md#restart-during-the-secondary-removal-status-commit)
+  rejects the first owner's two-voter write. Keep the original bindings
+  and accepted three-voter loss until both survivors prove removal. Require
+  the successor's exact two-voter commit before replacement, unchanged
+  Primary routing after repair and later promotion of the rebuilt member.
 - [x] **FM exit during active copy (refusal only):** [KinD](../../kuberic-kind-tests/README.md#restart-during-active-copy)
   holds the Primary's copy-state enumeration across restart. Completion
   leaves an unsent reply on the fenced session. No additional `AddReplica`
@@ -218,6 +223,7 @@ a successful availability test.
 | Bootstrap after allocation, before first C | Resume only the exact bootstrap or block. No second initial Primary. |
 | FM status write commits but response is lost | Reread and reuse the exact accepted epoch and identities. No duplicate allocation. |
 | Peer connection lost, old process alive | Keep unaffected links usable. No inference of death or permission to rebind. |
+| FM exits after native Secondary removal, before the two-voter write | Verify the retained loss, failed Pod, both inventories and original Primary's exact replay. Commit before releasing the Pod. |
 | Build completes but reply is lost | Require matching replay or observation before admitting that Idle; a new Idle cannot inherit completion. |
 | FM exits while copy is active | Preserve the original build and its reply ownership. Block if the Primary cannot drain the old session. |
 | FM exits during the first replacement's Secondary callback | Require the matching activation flag, both completed Secondary views and the committed Primary's exact pending activation. After promotion also require completed failover history. Otherwise block. |

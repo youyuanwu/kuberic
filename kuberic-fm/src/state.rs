@@ -861,7 +861,28 @@ impl State {
         event: crate::PairEvent,
         now: Duration,
     ) -> Result<NativeProposal> {
-        self.native_proposal(serial, NativeDecision::Pair(event), now)
+        // The dropped Secondary is absent from both survivors' stable LFUM.
+        // Freeze its endpoint with the loss intent, before sending the request.
+        let endpoint = match &event {
+            crate::PairEvent::Terminated(receipt) => self.configured.as_ref().and_then(|c| {
+                c.replicas
+                    .0
+                    .iter()
+                    .find(|r| {
+                        r.current_role == NativeReplicaRole::Secondary
+                            && receipt
+                                .placement
+                                .identity
+                                .native()
+                                .is_ok_and(|n| n == r.node)
+                            && r.id == receipt.placement.replica_id
+                            && r.instance == receipt.placement.replica_instance
+                    })
+                    .map(|r| r.replication_endpoint.clone())
+            }),
+            _ => None,
+        };
+        self.native_proposal(serial, NativeDecision::Pair(event, endpoint), now)
     }
 
     pub fn propose_native_observation(
@@ -908,10 +929,10 @@ impl State {
         now: Duration,
     ) -> Result<NativeOutcome> {
         match decision {
-            NativeDecision::ReplayedAdmission => {
-                bail!("admission replay belongs to the recovery barrier")
+            NativeDecision::ReplayedAdmission | NativeDecision::ReplayedRemoval(_) => {
+                bail!("configuration replay belongs to the recovery barrier")
             }
-            NativeDecision::Pair(event) => {
+            NativeDecision::Pair(event, _) => {
                 self.validate_time(now)?;
                 self.clock(now)?;
                 match event {

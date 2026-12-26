@@ -18,6 +18,7 @@ pub enum Scenario {
     RepairedFmRestart,
     SecondaryRepairedFmRestart,
     RemovedSecondaryFmRestart,
+    PendingRemovalFmRestart,
     RemovedPrimaryFmRestart,
     BuildFmRestart,
     ActiveCopyFmRestart,
@@ -40,7 +41,10 @@ impl Scenario {
     }
 
     fn interrupts_repair(self) -> bool {
-        matches!(self, Self::BuildFmRestart | Self::AdmissionFmRestart)
+        matches!(
+            self,
+            Self::BuildFmRestart | Self::AdmissionFmRestart | Self::PendingRemovalFmRestart
+        )
     }
 
     /// Replacement and committed Primary after the first loss.
@@ -54,7 +58,7 @@ impl Scenario {
 
     fn removed_slot(self) -> Option<usize> {
         match self {
-            Self::RemovedSecondaryFmRestart => Some(0),
+            Self::RemovedSecondaryFmRestart | Self::PendingRemovalFmRestart => Some(0),
             Self::RemovedPrimaryFmRestart => Some(1),
             _ => None,
         }
@@ -65,6 +69,7 @@ impl Scenario {
             self,
             Self::SecondaryRepairedFmRestart
                 | Self::RemovedSecondaryFmRestart
+                | Self::PendingRemovalFmRestart
                 | Self::ActiveCopyFmRestart
                 | Self::ActivationFmRestart
         )
@@ -93,6 +98,7 @@ impl Scenario {
             Self::RepairedFmRestart => "repaired-fm-restart",
             Self::SecondaryRepairedFmRestart => "secondary-repaired-fm-restart",
             Self::RemovedSecondaryFmRestart => "removed-secondary-fm-restart",
+            Self::PendingRemovalFmRestart => "pending-removal-fm-restart",
             Self::RemovedPrimaryFmRestart => "removed-primary-fm-restart",
             Self::BuildFmRestart => "build-fm-restart",
             Self::ActiveCopyFmRestart => "active-copy-fm-restart",

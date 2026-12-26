@@ -123,12 +123,20 @@ impl<'a> AuthorityView<'a> {
                             .removed_pair()
                             .filter(|_| retired.container_id.is_some())
                         {
-                            retired.removal_replay = Some(kuberic_api::RemovalReplay {
+                            let evidence = kuberic_api::RemovalReplay {
                                 replication_endpoint: removed.replication_endpoint,
                                 service_endpoint: removed.service_endpoint,
                                 host_pid: removed.termination.host_pid,
                                 application_pid: removed.termination.application_pid,
-                            });
+                            };
+                            ensure!(
+                                retired
+                                    .removal_replay
+                                    .as_ref()
+                                    .is_none_or(|old| old == &evidence),
+                                "removal changed the accepted loss evidence"
+                            );
+                            retired.removal_replay = Some(evidence);
                         }
                     } else if proposal.after().repair.is_none() {
                         next.pair_retirement = None;

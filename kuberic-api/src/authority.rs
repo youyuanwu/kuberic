@@ -26,17 +26,20 @@ pub fn restart_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
         .completed
         .clone()
         .context("missing completed configuration")?;
+    let original_phase = match projection.accepted {
+        Some(AcceptedIntent::Loss { .. }) => crate::ControllerPhase::Reconfiguring,
+        _ if projection.repair.is_some() => crate::ControllerPhase::Restoring,
+        _ => crate::ControllerPhase::Serving,
+    };
     ensure!(
         set.metadata.deletion_timestamp.is_none()
             && set.spec == cohort.allocation.spec
             && set.metadata.generation == Some(cohort.allocation.generation)
-            && matches!(
-                status.phase,
-                crate::ControllerPhase::Serving
-                    | crate::ControllerPhase::Restoring
-                    | crate::ControllerPhase::Configuring
-                    | crate::ControllerPhase::Recovering
-            )
+            && (status.phase == original_phase
+                || matches!(
+                    status.phase,
+                    crate::ControllerPhase::Configuring | crate::ControllerPhase::Recovering
+                ))
             && status.target_primary_node_id.as_ref() == Some(&expected.primary_node_id)
             && status.switchover.is_none()
             && status.teardown.is_none()
@@ -50,7 +53,7 @@ pub fn restart_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
         &projection.repair,
         &status.pair_retirement,
     ) {
-        (None, None, None) if status.phase != crate::ControllerPhase::Restoring => None,
+        (None, None, None) => None,
         (
             intent @ (None | Some(AcceptedIntent::AdmitRepair { .. })),
             Some(repair),
@@ -66,9 +69,8 @@ pub fn restart_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
                 .as_ref()
                 .context("missing repair successor")?;
             ensure!(
-                status.phase != crate::ControllerPhase::Serving
-                    && (status.phase == crate::ControllerPhase::Restoring
-                        || status.service_endpoint.is_none())
+                (status.phase == crate::ControllerPhase::Restoring
+                    || status.service_endpoint.is_none())
                     && retired.vacated
                     && retired
                         .container_id
@@ -120,16 +122,24 @@ pub fn restart_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
             }
             None
         }
-        (None, Some(repair), Some(retired)) => {
+        (
+            intent @ (None
+            | Some(AcceptedIntent::Loss {
+                candidate_node_id: None,
+                ..
+            })),
+            Some(repair),
+            Some(retired),
+        ) => {
             let replay = retired
                 .removal_replay
                 .as_ref()
                 .context("missing pair removal replay")?;
             ensure!(
-                status.phase != crate::ControllerPhase::Serving
-                    && status.service_endpoint.is_none()
+                status.service_endpoint.is_none()
                     && !retired.vacated
-                    && retired.removal_epoch == Some(expected.configuration_epoch)
+                    && retired.removal_epoch
+                        == intent.is_none().then_some(expected.configuration_epoch)
                     && retired
                         .container_id
                         .as_ref()
@@ -137,6 +147,17 @@ pub fn restart_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
                     && repair.successor.is_none(),
                 "restart requires a retained terminated pair before replacement"
             );
+            if let Some(AcceptedIntent::Loss {
+                configuration_epoch,
+                ..
+            }) = intent
+            {
+                expected.configuration_epoch = *configuration_epoch;
+                expected
+                    .members
+                    .remove(&repair.node_id)
+                    .context("missing lost Secondary")?;
+            }
             let placement = config
                 .nodes
                 .iter()
@@ -157,9 +178,15 @@ pub fn restart_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
         }
         _ => anyhow::bail!("incomplete recovery lineage"),
     };
+    let (pending_removal, pending_admission) = match projection.accepted {
+        Some(AcceptedIntent::Loss { .. }) => (Some(Box::new(projection)), None),
+        Some(AcceptedIntent::AdmitRepair { .. }) => (None, Some(Box::new(projection))),
+        _ => (None, None),
+    };
     let recovery = kuberic_fm::Recovery {
         pending_build,
-        pending_admission: projection.accepted.is_some().then(|| Box::new(projection)),
+        pending_removal,
+        pending_admission,
         removed,
         expected,
         names: cohort
@@ -595,7 +622,23 @@ fn validate_pairs(
             && old.replica.replica_instance == repair.predecessor.replica_instance
             && if loss {
                 retired.removal_epoch.is_none()
-                    && retired.removal_replay.is_none()
+                    && retired.removal_replay.as_ref().is_none_or(|evidence| {
+                        matches!(
+                            authority.accepted,
+                            Some(AcceptedNativeIntent::Loss {
+                                candidate_node_id: None,
+                                ..
+                            })
+                        ) && retired
+                            .container_id
+                            .as_ref()
+                            .is_some_and(|id| !id.is_empty())
+                            && evidence.service_endpoint.is_none()
+                            && !evidence.replication_endpoint.is_empty()
+                            && evidence.host_pid > 1
+                            && evidence.application_pid > 1
+                            && evidence.host_pid != evidence.application_pid
+                    })
                     && !retired.vacated
             } else {
                 retired.removal_epoch.is_some()

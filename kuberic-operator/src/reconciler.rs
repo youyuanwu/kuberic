@@ -194,7 +194,9 @@ impl Reconciler {
         if native.owner != successor {
             ensure!(
                 &native.owner == predecessor
-                    && if recovery.repairing() {
+                    && if recovery.pending_removal.is_some() {
+                        next.phase == ControllerPhase::Reconfiguring
+                    } else if recovery.repairing() {
                         next.phase == ControllerPhase::Restoring
                     } else {
                         next.phase == ControllerPhase::Serving
