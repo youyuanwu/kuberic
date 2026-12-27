@@ -273,9 +273,20 @@ local observations only. The pinned adapter lacks request-to-link
 provenance, send-attempt tracking and a check for receipts buffered
 behind the visible reply. Do not discard or retarget the queue.
 
-**Next: build-only adapter review gate.** Before changing fube or its pin,
-agree on the predecessor fence, atomic refusal cases and the exact
-[build replay contract](validation.md#unsent-build-reply-at-handover).
+**Proposed next step: review [external RA action dispatch](fube-replica-host.md)
+with fube.** Resolve the [open delivery and API questions](fube-replica-host.md#questions-for-fube)
+before freezing the [proposed API](fube-node-api.md). Start in `fube-node`,
+keeping local execution in `local::Node` and routing in `kuberic-node-host`.
+Qualify mixed batches, backpressure, cancelled sends and stale bindings
+without changing which handovers succeed. Do not add per-action CRD writes.
+
+**First recovery review: lost build replies.** Compare
+[native FM routing and retry](fube-replica-host.md#native-sf-semantics-come-first)
+with the [pinned adapter proposal](validation.md#unsent-build-reply-at-handover).
+Exact build replay already works on the pin. Require a demonstrated
+native mismatch before proposing a separate `fube-ra` change. If explicit
+reply retirement is retained, agree on the predecessor fence, atomic
+refusal cases and exact replay.
 Keep [configuration replies](validation.md#unsent-configuration-reply-at-handover)
 separate: an `End` handover has already been refused by the time the
 final callback returns.

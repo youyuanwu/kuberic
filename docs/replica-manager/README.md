@@ -26,9 +26,9 @@ old replica, even if Kubernetes gives it the same name and IP address.
                       ^                 |
           sole writer |                 | read-only observation
                       |                 v
-           Operator + FM <----------> RA host <--------> peer RAs
-                      native control    |
-                                        | Hosting / RAP IPC
+           Operator + FM <----------> Kuberic Node <----> peer RAs
+                      native control    | observer and dispatcher
+                                        | local RA + Hosting / RAP IPC
                                         v
                                     Application
                                     +-- RA proxy (RAP)
@@ -57,6 +57,8 @@ adds real-cluster qualification for behavior the local fixtures cannot prove.
 | Which tests run locally and what do they prove? | [Test infrastructure](validation.md#test-infrastructure) |
 | How do two processes fail together? | [Replica lifetime and containment](lifetime.md) |
 | Who writes the CRD, and what must survive? | [FM authority and commit points](authority.md) |
+| Which RA actions should Kuberic control? | [External action dispatch proposal](fube-replica-host.md) |
+| How should fube expose outbound work? | [Proposed Rust dispatch API](fube-node-api.md) |
 | Can a new RA reconstruct its state from the CRD? | [RA field inventory, cold start and replacement](reconstruction.md) |
 | What if the FM or coordinating RA dies during a transition? | [Reconfiguration and recovery](reconfiguration.md) |
 | What would demonstrate that this works? | [Failure scenarios and adoption gates](validation.md) |
@@ -66,6 +68,9 @@ adds real-cluster qualification for behavior the local fixtures cannot prove.
 - **Kuberic FM** chooses membership, epochs and a proposed Primary. The
   operator commits its decisions. A candidate recommendation from an RA
   is evidence for another FM decision, not permission to change membership.
+- **Kuberic Node** observes the parent and owns process supervision. The
+  proposed dispatcher controls FM and peer admission, routing and delivery,
+  not individual RA transitions or application callbacks.
 - **Fube RA** continues to run the [swap](../../fube/crates/libs/fube-ra/src/swap.rs)
   and [membership](../../fube/crates/libs/fube-ra/src/reconfiguration.rs)
   state machines. Keep peer progress queries, history comparison,

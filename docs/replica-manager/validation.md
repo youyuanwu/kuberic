@@ -283,9 +283,11 @@ completion checks. The pinned public API does not prove all of them.
 
 Do not intercept `take_effect_receipts()` in Kuberic. It drains the whole
 batch and cannot restore unrelated receipts on rejection. `retire_peer`
-only retires peer work. Replacing the adapter would lose other obligations
-and retired peer fences. No path should fabricate an ACK or route the old
-effect over the new link.
+only retires peer work. Replacing a live adapter would lose other obligations
+and retired peer fences. The [proposed dispatcher](fube-node-api.md)
+instead selects routes for typed actions offered by a single native owner.
+It does not authorize queue retirement, fabricated ACKs or moving an old
+attempt onto a new link.
 
 **Local qualification, not an authorization API.** The
 [Node](../../kuberic-node/src/handover.rs) records `offline_reply` only
@@ -302,8 +304,9 @@ do not add those counts. This does **not** prove the
 original request's transport provenance, an empty hidden backlog, or
 current parent authority. It is never read by the recovery decision.
 
-**Upstream test gate.** Start with a build-only operation inside the
-adapter. Test a second receipt buffered behind the head, a mixed batch,
+**If explicit retirement is still needed after the dispatch review,**
+start with a build-only operation inside the adapter. Test a second
+receipt buffered behind the head, a mixed batch,
 an identical result from another session, a cancelled send, a live link
 and a changed grant. On each refusal preserve the original work. On
 success consume just the verified delivery, recheck normal quiescence
