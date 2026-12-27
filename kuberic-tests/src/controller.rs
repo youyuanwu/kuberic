@@ -30,6 +30,7 @@ pub const NAME: &str = "sample";
 
 pub fn spec(package: String, client_port: u16) -> KubericSetSpec {
     KubericSetSpec {
+        disposable_pairs: false,
         replicas: 3,
         image: "sample:local".into(),
         package_path: package,
@@ -115,7 +116,10 @@ impl ScriptedFm {
         for node in 0..3 {
             let up = NodeUp::fresh_stateless(
                 cohort.allocation.nodes[node].pod_name.clone(),
-                "fube-node".into(),
+                kuberic_fm::Lifetime::from_schema(config.schema_version)
+                    .unwrap()
+                    .node_type()
+                    .into(),
                 config.nodes[node].address.into(),
                 FabricVersionInstance::native_default(),
             )
@@ -464,6 +468,8 @@ impl FmApi for ScriptedFm {
 pub struct ProcessEvidence {
     admission: BackendAdmission,
     observation: Mutex<Option<ProcessObservation>>,
+    pub exit: Mutex<Option<kuberic_operator::PairExit>>,
+    pub assignment: Mutex<Option<kuberic_fm::PairReplacement>>,
 }
 
 impl ProcessEvidence {
@@ -487,6 +493,48 @@ impl ProcessEvidence {
 
 #[async_trait]
 impl ProcessApi for ProcessEvidence {
+    fn supports_pairs(&self) -> bool {
+        true
+    }
+
+    async fn pair_exit(&self) -> Result<Option<kuberic_operator::PairExit>> {
+        Ok(self.exit.lock().await.clone())
+    }
+
+    async fn bind_pair(
+        &self,
+        cohort: &FrozenCohort,
+        assignment: &kuberic_fm::PairReplacement,
+    ) -> Result<()> {
+        let mut observation = self.observation.lock().await;
+        let observation = observation
+            .as_mut()
+            .context("missing local process cohort")?;
+        let mut exit = self.exit.lock().await;
+        let mut retained = self.assignment.lock().await;
+        if observation.cohort == *cohort && retained.as_ref() == Some(assignment) {
+            return Ok(());
+        }
+        let index = cohort
+            .fm_config()?
+            .nodes
+            .iter()
+            .position(|p| p == &assignment.replacement)
+            .context("unknown replacement")?;
+        ensure!(
+            exit.as_ref()
+                .is_some_and(|e| e.pod_uid == observation.nodes[index].pod_uid
+                    && e.placement == assignment.predecessor.placement
+                    && e.host_pid == assignment.predecessor.host_pid
+                    && e.application_pid == assignment.predecessor.application_pid),
+            "replacement changed the process owner's termination proof"
+        );
+        observation.nodes[index].pod_uid = cohort.bindings[index].pod_uid.clone();
+        observation.cohort = cohort.clone();
+        *exit = None;
+        *retained = Some(assignment.clone());
+        Ok(())
+    }
     async fn reserve(&self, allocation: &Allocation) -> Result<()> {
         self.admission.reserve(allocation).await
     }
@@ -520,7 +568,9 @@ impl ProcessApi for ProcessEvidence {
         ensure!(
             observation
                 .as_ref()
-                .is_some_and(|observation| observation.cohort == *cohort),
+                .is_some_and(|observation| observation.cohort == *cohort
+                    || (cohort.allocation.spec.disposable_pairs
+                        && observation.cohort.allocation == cohort.allocation)),
             "process owner cannot adopt another cohort"
         );
         Ok(observation.clone())

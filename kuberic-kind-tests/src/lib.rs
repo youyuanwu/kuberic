@@ -13,12 +13,139 @@ pub enum Scenario {
     DeleteDuringBootstrap,
     StaggeredShutdown,
     PrimaryAppFailover,
+    DisposablePairs,
+    HealthyFmRestart,
+    RepairedFmRestart,
+    SecondaryRepairedFmRestart,
+    RemovedSecondaryFmRestart,
+    PendingRemovalFmRestart,
+    LateRemovalFmRestart,
+    PendingPromotionFmRestart,
+    ActivePromotionFmRestart,
+    LatePromotionFmRestart,
+    RemovedPrimaryFmRestart,
+    BuildFmRestart,
+    ActiveCopyFmRestart,
+    ActivationFmRestart,
+    PromotedActivationFmRestart,
+    AdmissionFmRestart,
+    LateAdmissionFmRestart,
+    PromotedLateAdmissionFmRestart,
     SecondaryAppRepair,
     CopyHeldSecondaryRepair,
     Switchover,
 }
 
 impl Scenario {
+    fn restarts_fm(self) -> bool {
+        self == Self::HealthyFmRestart
+            || self.expects_refusal()
+            || self.activation_slots().is_some()
+            || self.interrupts_repair()
+            || self.removed_slot().is_some()
+            || self.restart_after_repair()
+    }
+
+    fn interrupts_repair(self) -> bool {
+        matches!(
+            self,
+            Self::PendingRemovalFmRestart
+                | Self::PendingPromotionFmRestart
+                | Self::BuildFmRestart
+                | Self::AdmissionFmRestart
+        )
+    }
+
+    fn expects_refusal(self) -> bool {
+        self == Self::ActiveCopyFmRestart
+            || self.promotion_barrier().is_some()
+            || self.final_update_primary().is_some()
+    }
+
+    fn final_update_primary(self) -> Option<usize> {
+        match self {
+            Self::LateRemovalFmRestart => Some(1),
+            _ => self.late_admission_slots().map(|(_, primary)| primary),
+        }
+    }
+
+    fn late_admission_slots(self) -> Option<(usize, usize)> {
+        match self {
+            Self::LateAdmissionFmRestart => Some((0, 1)),
+            Self::PromotedLateAdmissionFmRestart => Some((1, 0)),
+            _ => None,
+        }
+    }
+
+    fn held_copy_slots(self) -> Option<(usize, usize)> {
+        self.activation_slots()
+            .or_else(|| self.late_admission_slots())
+    }
+
+    fn promotion_barrier(self) -> Option<driver::Barrier> {
+        match self {
+            Self::ActivePromotionFmRestart => Some(driver::Barrier::Promotion),
+            Self::LatePromotionFmRestart => Some(driver::Barrier::CurrentConfiguration),
+            _ => None,
+        }
+    }
+
+    fn pending_removal(self) -> bool {
+        self.promotion_barrier().is_some()
+            || matches!(
+                self,
+                Self::PendingRemovalFmRestart
+                    | Self::LateRemovalFmRestart
+                    | Self::PendingPromotionFmRestart
+            )
+    }
+
+    /// Replacement and committed Primary after the first loss.
+    fn activation_slots(self) -> Option<(usize, usize)> {
+        match self {
+            Self::ActivationFmRestart => Some((0, 1)),
+            Self::PromotedActivationFmRestart => Some((1, 0)),
+            _ => None,
+        }
+    }
+
+    fn removed_slot(self) -> Option<usize> {
+        match self {
+            Self::RemovedSecondaryFmRestart
+            | Self::PendingRemovalFmRestart
+            | Self::LateRemovalFmRestart => Some(0),
+            Self::RemovedPrimaryFmRestart
+            | Self::PendingPromotionFmRestart
+            | Self::ActivePromotionFmRestart
+            | Self::LatePromotionFmRestart => Some(1),
+            _ => None,
+        }
+    }
+
+    fn secondary_first(self) -> bool {
+        matches!(
+            self,
+            Self::SecondaryRepairedFmRestart
+                | Self::RemovedSecondaryFmRestart
+                | Self::PendingRemovalFmRestart
+                | Self::LateRemovalFmRestart
+                | Self::ActiveCopyFmRestart
+                | Self::LateAdmissionFmRestart
+                | Self::ActivationFmRestart
+        )
+    }
+
+    fn restart_after_repair(self) -> bool {
+        matches!(
+            self,
+            Self::RepairedFmRestart | Self::SecondaryRepairedFmRestart
+        )
+    }
+
+    fn disposable_pairs(self) -> bool {
+        self == Self::DisposablePairs || self.restarts_fm()
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Bootstrap => "bootstrap",
@@ -26,6 +153,24 @@ impl Scenario {
             Self::DeleteDuringBootstrap => "delete-during-bootstrap",
             Self::StaggeredShutdown => "staggered-shutdown",
             Self::PrimaryAppFailover => "primary-app-failover",
+            Self::DisposablePairs => "disposable-pairs",
+            Self::HealthyFmRestart => "healthy-fm-restart",
+            Self::RepairedFmRestart => "repaired-fm-restart",
+            Self::SecondaryRepairedFmRestart => "secondary-repaired-fm-restart",
+            Self::RemovedSecondaryFmRestart => "removed-secondary-fm-restart",
+            Self::PendingRemovalFmRestart => "pending-removal-fm-restart",
+            Self::LateRemovalFmRestart => "late-removal-fm-restart",
+            Self::PendingPromotionFmRestart => "pending-promotion-fm-restart",
+            Self::ActivePromotionFmRestart => "active-promotion-fm-restart",
+            Self::LatePromotionFmRestart => "late-promotion-fm-restart",
+            Self::RemovedPrimaryFmRestart => "removed-primary-fm-restart",
+            Self::BuildFmRestart => "build-fm-restart",
+            Self::ActiveCopyFmRestart => "active-copy-fm-restart",
+            Self::ActivationFmRestart => "activation-fm-restart",
+            Self::PromotedActivationFmRestart => "promoted-activation-fm-restart",
+            Self::AdmissionFmRestart => "admission-fm-restart",
+            Self::LateAdmissionFmRestart => "late-admission-fm-restart",
+            Self::PromotedLateAdmissionFmRestart => "promoted-late-admission-fm-restart",
             Self::SecondaryAppRepair => "secondary-app-repair",
             Self::CopyHeldSecondaryRepair => "copy-held-secondary-repair",
             Self::Switchover => "switchover",

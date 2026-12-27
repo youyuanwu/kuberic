@@ -11,7 +11,7 @@ pub async fn forwarded_listener() -> (
     SocketAddrV4,
     tokio::task::JoinHandle<()>,
 ) {
-    forwarded_listener_at("127.0.0.10:0".parse().unwrap()).await
+    forwarded_listener_at("127.0.0.10:0".parse().unwrap(), 3).await
 }
 
 pub async fn discovery_listener() -> (
@@ -19,16 +19,30 @@ pub async fn discovery_listener() -> (
     SocketAddrV4,
     tokio::task::JoinHandle<()>,
 ) {
+    discovery_listener_for(3).await
+}
+
+pub async fn discovery_listener_for(
+    connections: usize,
+) -> (
+    kuberic_fm::ListenerBinding,
+    SocketAddrV4,
+    tokio::task::JoinHandle<()>,
+) {
     let bytes = *uuid::Uuid::new_v4().as_bytes();
-    forwarded_listener_at(SocketAddrV4::new(
-        std::net::Ipv4Addr::new(127, 99, bytes[0], bytes[1]),
-        kuberic_operator::discovery::PORT,
-    ))
+    forwarded_listener_at(
+        SocketAddrV4::new(
+            std::net::Ipv4Addr::new(127, 99, bytes[0], bytes[1]),
+            kuberic_operator::discovery::PORT,
+        ),
+        connections,
+    )
     .await
 }
 
 async fn forwarded_listener_at(
     address: SocketAddrV4,
+    count: usize,
 ) -> (
     kuberic_fm::ListenerBinding,
     SocketAddrV4,
@@ -44,7 +58,7 @@ async fn forwarded_listener_at(
     };
     let proxy = tokio::spawn(async move {
         let mut connections = tokio::task::JoinSet::new();
-        for _ in 0..3 {
+        for _ in 0..count {
             let (mut original, source) = discovery.accept().await.unwrap();
             connections.spawn(async move {
                 let socket = tokio::net::TcpSocket::new_v4().unwrap();
@@ -113,7 +127,10 @@ pub fn node_up(config: &Config, node: usize) -> Message {
     node_up_message(
         &NodeUp::fresh_stateless(
             format!("node{}", node + 1),
-            "fube-node".into(),
+            kuberic_fm::Lifetime::from_schema(config.schema_version)
+                .unwrap()
+                .node_type()
+                .into(),
             config.nodes[node].address.into(),
             FabricVersionInstance::native_default(),
         )
@@ -227,6 +244,21 @@ pub fn current_app_host_loss(
     report.dropped.0[0].replicas.0[0].description.id = replica.id;
     report.dropped.0[0].replicas.0[0].description.instance = replica.instance;
     report
+}
+
+pub fn pair_termination(
+    config: &Config,
+    completed: &ConfigurationReply,
+    node: usize,
+) -> kuberic_fm::PairTermination {
+    kuberic_fm::PairTermination {
+        deployment: config.deployment.clone(),
+        partition: config.partition.clone(),
+        placement: config.nodes[node].clone(),
+        configuration_epoch: completed.unit.current.configuration,
+        host_pid: 100,
+        application_pid: 101,
+    }
 }
 
 pub fn completion(message: &Message) -> Message {

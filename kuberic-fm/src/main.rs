@@ -13,6 +13,9 @@ use tokio::signal::unix::{signal, SignalKind};
 struct Arguments {
     #[arg(long)]
     config: PathBuf,
+    /// Read pair events from the trusted local supervisor's private pipe.
+    #[arg(long)]
+    pair_events_stdin: bool,
 }
 
 async fn shutdown() -> Result<()> {
@@ -38,11 +41,17 @@ fn report(status: &Status) -> Result<()> {
 }
 
 async fn execute() -> Result<()> {
-    let config = Config::read(&Arguments::parse().config)?;
+    let arguments = Arguments::parse();
+    let config = Config::read(&arguments.config)?;
     let listener = tokio::net::TcpListener::bind(config.fm.address)
         .await
         .context("binding FM listener")?;
-    kuberic_fm::run(config, listener, shutdown(), report).await
+    if arguments.pair_events_stdin {
+        let events = kuberic_fm::pair_events()?;
+        kuberic_fm::run_with_pair_events(config, listener, shutdown(), events, report).await
+    } else {
+        kuberic_fm::run(config, listener, shutdown(), report).await
+    }
 }
 
 #[tokio::main(flavor = "current_thread")]

@@ -7,12 +7,18 @@ use std::{
 
 use crate::{
     controller as support,
-    process::{binaries, stage_package, start, terminate},
+    process::{
+        binaries, fm::Pair, stage_package, start, start_with_args, terminate,
+        wait_application_stopped,
+    },
 };
 use anyhow::{Context, Result};
 use fube_local_host::process::OwnedApp;
 use k8s_openapi::api::core::v1::{ConfigMap, Pod};
-use kube::{api::ListParams, Api, Client, ResourceExt};
+use kube::{
+    api::{ListParams, PostParams},
+    Api, Client, ResourceExt,
+};
 use kuberic_operator::{resources, CleanupReceipt, CleanupState, KubericSet, TeardownStage};
 use serde_json::Value;
 use support::{NAME, NAMESPACE};
@@ -79,21 +85,31 @@ impl Supervisor {
             let uid = pod.uid().unwrap();
             if self.finished.contains(&uid) {
                 if pod.metadata.deletion_timestamp.is_some() && pod.finalizers().is_empty() {
-                    assert!(parent
-                        .status
-                        .as_ref()
-                        .unwrap()
-                        .teardown
-                        .as_ref()
-                        .unwrap()
-                        .cleanup_confirmed
-                        .contains(&uid));
+                    let status = parent.status.as_ref().unwrap();
+                    assert!(
+                        status
+                            .teardown
+                            .as_ref()
+                            .is_some_and(|t| t.cleanup_confirmed.contains(&uid))
+                            || status.pair_retirement.as_ref().is_some_and(|r| r
+                                .predecessor
+                                .pod_uid
+                                == uid
+                                && r.removal_epoch.is_some()
+                                && !r.vacated)
+                    );
                     self.api
                         .finalize(NAMESPACE, support::api::Kind::Pod, &pod.name_any(), &uid);
                 }
                 continue;
             }
             if pod.metadata.deletion_timestamp.is_some() {
+                if parent.spec.disposable_pairs && !self.nodes.contains_key(&uid) {
+                    assert!(pod.finalizers().is_empty());
+                    self.api
+                        .finalize(NAMESPACE, support::api::Kind::Pod, &pod.name_any(), &uid);
+                    continue;
+                }
                 let cohort = cohort.as_ref().expect("exact cohort before Pod deletion");
                 assert!(parent
                     .status
@@ -174,16 +190,89 @@ impl Supervisor {
             // Kubernetes stays in-process in this fixture; the child drives only
             // native execution. Watch and real-Pod tests cover API observation.
             config.authority = None;
+            if parent.spec.disposable_pairs {
+                if let Some(pair) = self
+                    .evidence
+                    .assignment
+                    .lock()
+                    .await
+                    .as_ref()
+                    .filter(|pair| pair.replacement == config.node)
+                {
+                    let mut frame = serde_json::to_vec(pair).unwrap();
+                    frame.push(b'\n');
+                    for survivor in &pair.survivors {
+                        let (survivor_uid, _) = self
+                            .configs
+                            .iter()
+                            .find(|(_, config)| config.node == *survivor)
+                            .unwrap();
+                        self.nodes
+                            .get_mut(survivor_uid)
+                            .unwrap()
+                            .command(&frame)
+                            .unwrap();
+                    }
+                    config.replacement = Some(Box::new(pair.clone()));
+                }
+            }
             config.validate().unwrap();
             fs::create_dir_all(config.run_directory.parent().unwrap()).unwrap();
             let path = self.root.path().join(format!("{uid}.json"));
             fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
-            self.nodes
-                .insert(uid.clone(), start(&self.executable, &path));
+            let child = if parent.spec.disposable_pairs {
+                start_with_args(&self.executable, &path, &["--pair-events-stdin"])
+            } else {
+                start(&self.executable, &path)
+            };
+            self.nodes.insert(uid.clone(), child);
             self.configs.insert(uid, config);
         }
         for (uid, node) in &mut self.nodes {
             if self.finished.contains(uid) || self.terminating.contains(uid) {
+                continue;
+            }
+            if parent.spec.disposable_pairs {
+                if node.observed_exit().unwrap().is_none() {
+                    continue;
+                }
+                let config = &self.configs[uid];
+                let status: Value = serde_json::from_slice(
+                    &fs::read(config.run_directory.join("status.json")).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(status["deployment"], config.deployment);
+                assert_eq!(
+                    status["node"],
+                    serde_json::to_value(&config.node.identity).unwrap()
+                );
+                let pair = Pair {
+                    placement: config.node.clone(),
+                    host: node.pid(),
+                    application: status["application_pid"].as_u64().unwrap(),
+                };
+                node.cleanup().unwrap();
+                assert!(node.status().reaped && node.status().group_drained);
+                wait_application_stopped(pair.application).await;
+                pair.assert_drained();
+                let mut failed = pods.get(&config.name).await.unwrap();
+                assert_eq!(failed.uid().as_ref(), Some(uid));
+                let status = failed.status.as_mut().unwrap();
+                status.phase = Some("Failed".into());
+                status.conditions = None;
+                pods.replace_status(&config.name, &PostParams::default(), &failed)
+                    .await
+                    .unwrap();
+                let mut exit = self.evidence.exit.lock().await;
+                assert!(exit.is_none(), "concurrent pair failure");
+                *exit = Some(kuberic_operator::PairExit {
+                    container_id: None,
+                    pod_uid: uid.clone(),
+                    placement: pair.placement,
+                    host_pid: pair.host,
+                    application_pid: pair.application.try_into().unwrap(),
+                });
+                self.finished.insert(uid.clone());
                 continue;
             }
             node.check_alive()

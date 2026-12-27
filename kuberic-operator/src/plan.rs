@@ -15,6 +15,8 @@ use crate::{
 
 #[derive(Clone, Debug)]
 pub struct Observation {
+    pub pair_exit: Option<crate::PairExit>,
+    pub supports_pairs: bool,
     pub set: KubericSet,
     pub pods: Vec<Option<Pod>>,
     pub config_maps: Vec<Option<ConfigMap>>,
@@ -35,6 +37,8 @@ pub struct Observation {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Plan {
+    PairEvent(Box<kuberic_fm::PairEvent>),
+    BindPair(Box<kuberic_fm::PairReplacement>),
     AddFinalizer,
     RemoveFinalizer,
     Allocate,
@@ -48,6 +52,7 @@ pub enum Plan {
     LabelPod(usize),
     Freeze(Vec<Binding>),
     StartFm(FrozenCohort),
+    RecoverFm(Box<kuberic_fm::Recovery>),
     ConfigureNode(usize),
     RetainCleanupReport(usize),
     ReleaseCleanupReport(usize),
@@ -216,9 +221,10 @@ pub(crate) fn validate_allocation(
         bindings: (0..3)
             .map(|index| Binding {
                 pod_uid: format!("validation-{index}"),
-                config_map_uid: format!("validation-{index}"),
+                config_map_uid: format!("validation-map-{index}"),
                 ip: format!("127.0.0.{}", index + 2),
                 control_port: settings.node_port,
+                pair: crate::pairs::initial(allocation, index),
             })
             .collect(),
     };
@@ -349,6 +355,22 @@ pub(crate) fn metadata(
     Ok(())
 }
 
+pub(crate) fn validate_service(
+    set: &KubericSet,
+    allocation: &Allocation,
+    service: &Service,
+) -> Result<()> {
+    metadata(&service.metadata, set, allocation, false)?;
+    let expected = resources::service(set, allocation)?;
+    let spec = service.spec.as_ref().context("owned Service has no spec")?;
+    ensure!(
+        spec.ports == expected.spec.context("missing desired Service spec")?.ports
+            && spec.type_.as_deref() == Some("ClusterIP"),
+        "client Service ports changed"
+    );
+    Ok(())
+}
+
 pub fn evaluate(observation: &Observation, settings: &Settings) -> Plan {
     match evaluate_inner(observation, settings) {
         Ok(plan) => plan,
@@ -358,6 +380,10 @@ pub fn evaluate(observation: &Observation, settings: &Settings) -> Plan {
 
 fn evaluate_inner(observation: &Observation, settings: &Settings) -> Result<Plan> {
     let set = &observation.set;
+    ensure!(
+        !set.spec.disposable_pairs || observation.supports_pairs,
+        "disposable pairs require a qualified process owner"
+    );
     ensure!(
         observation.pods.len() == 3 && observation.config_maps.len() == 3,
         "incomplete resource observation"
@@ -369,6 +395,9 @@ fn evaluate_inner(observation: &Observation, settings: &Settings) -> Result<Plan
     {
         AuthorityView::new(set)?;
         if let Some(plan) = crate::projection::plan(observation)? {
+            return Ok(plan);
+        }
+        if let Some(plan) = crate::pairs::plan(observation, settings)? {
             return Ok(plan);
         }
     }
@@ -456,6 +485,15 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
     );
     let status = set.status.as_ref().context("missing accepted status")?;
     let cohort = status.cohort();
+    let recovery = if observation.fm.is_none()
+        && authority.projection().completed.is_some()
+        && allocation.spec.disposable_pairs
+    {
+        Some(kuberic_api::restart_recovery(set)?)
+    } else {
+        None
+    };
+    let removed = recovery.as_ref().and_then(|r| r.removed.as_ref());
     if let Some(cohort) = &cohort {
         if let Some(nodes) = crate::teardown::process_nodes(observation, cohort)? {
             ensure!(
@@ -492,7 +530,9 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
                 pod_spec_matches(actual, expected)
                     && pod.labels().get(NODE_ID) == Some(&allocation.nodes[index].node_id)
                     && pod.status.as_ref().is_none_or(|status| {
-                        !matches!(status.phase.as_deref(), Some("Failed" | "Succeeded"))
+                        (removed.is_some_and(|r| {
+                            r.termination.placement.identity.id == allocation.nodes[index].node_id
+                        }) || !matches!(status.phase.as_deref(), Some("Failed" | "Succeeded")))
                             && status.container_statuses.as_ref().is_none_or(|containers| {
                                 containers
                                     .iter()
@@ -511,21 +551,7 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
         );
     }
     if let Some(service) = &observation.service {
-        metadata(&service.metadata, set, allocation, false)?;
-        let expected = resources::service(set, allocation)?;
-        ensure!(
-            service
-                .spec
-                .as_ref()
-                .context("owned Service has no spec")?
-                .ports
-                == expected.spec.context("missing desired Service spec")?.ports
-                && service
-                    .spec
-                    .as_ref()
-                    .is_some_and(|spec| spec.type_.as_deref() == Some("ClusterIP")),
-            "client Service ports changed"
-        );
+        validate_service(set, allocation, service)?;
     }
     if let Some(cohort) = &cohort {
         ensure!(cohort.bindings.len() == 3, "incomplete frozen Pod bindings");
@@ -606,6 +632,7 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
                     .context("ConfigMap has no UID")?,
                 ip: ip.clone(),
                 control_port: settings.node_port,
+                pair: crate::pairs::initial(allocation, bindings.len()),
             });
         }
         FrozenCohort {
@@ -635,6 +662,75 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
         }
     }
     let Some(report) = &observation.fm else {
+        if let Some(recovery) = recovery {
+            let owner = &status
+                .native_authority
+                .as_ref()
+                .context("missing owner")?
+                .owner;
+            ensure!(
+                kuberic_api::successor_of(owner, &allocation.fm)
+                    && status.service_endpoint.is_none()
+                    && matches!(
+                        status.phase,
+                        ControllerPhase::Configuring | ControllerPhase::Recovering
+                    ),
+                "recovery requires a committed fenced successor"
+            );
+            for (index, map) in observation.config_maps.iter().enumerate() {
+                ensure!(
+                    resources::matches_config(
+                        map.as_ref().context("missing survivor configuration")?,
+                        &cohort,
+                        index
+                    )?,
+                    "changed recovery configuration"
+                );
+                let pod = observation.pods[index]
+                    .as_ref()
+                    .context("missing survivor")?;
+                if let Some(removed) = recovery.removed.as_ref().filter(|r| {
+                    r.termination.placement.identity.id == allocation.nodes[index].node_id
+                }) {
+                    let exit = crate::processes::PodProcesses::confirmed_removal(
+                        pod,
+                        &cohort,
+                        status
+                            .pair_retirement
+                            .as_ref()
+                            .context("missing retirement")?,
+                        removed,
+                    )?;
+                    ensure!(
+                        observation.pair_exit.as_ref() == Some(&exit),
+                        "process owner lost removal evidence"
+                    );
+                    continue;
+                }
+                ensure!(
+                    pod.status
+                        .as_ref()
+                        .is_some_and(|s| s.phase.as_deref() == Some("Running")
+                            && s.container_statuses.as_ref().is_some_and(|cs| cs.len() == 1
+                                && cs[0].restart_count == 0
+                                && cs[0]
+                                    .state
+                                    .as_ref()
+                                    .is_some_and(|state| state.running.is_some()))),
+                    "recovery requires live containers for every survivor"
+                );
+            }
+            let disabled = resources::disabled_selector(set)?;
+            if !crate::projection::routing_matches(observation, &disabled)? {
+                return Ok(Plan::Route(disabled));
+            }
+            if status.phase == ControllerPhase::Configuring {
+                let mut next = status.clone();
+                next.phase = ControllerPhase::Recovering;
+                return Ok(Plan::Status(Box::new(next)));
+            }
+            return Ok(Plan::RecoverFm(Box::new(recovery)));
+        }
         ensure!(
             authority.projection().completed.is_none()
                 && matches!(
@@ -647,11 +743,7 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
     };
     for (index, map) in observation.config_maps.iter().enumerate() {
         let map = map.as_ref().context("missing ConfigMap")?;
-        let expected = BTreeMap::from([(
-            "node.json".into(),
-            serde_json::to_string(&resources::runner_config(&cohort, index)?)?,
-        )]);
-        if map.data.as_ref() == Some(&expected) && map.immutable == Some(true) {
+        if resources::matches_config(map, &cohort, index)? {
             continue;
         }
         ensure!(
@@ -659,6 +751,31 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
             "frozen node configuration changed"
         );
         return Ok(Plan::ConfigureNode(index));
+    }
+    if report.status.phase == Phase::Recovering {
+        ensure!(
+            status.phase == ControllerPhase::Recovering && !report.joined,
+            "lost recovery session"
+        );
+        if let Some(work) = &report.native_work {
+            ensure!(
+                work.is_replayed_admission() && !deleting && status.service_endpoint.is_none(),
+                "unexpected work during recovery"
+            );
+            let replay = kuberic_api::restart_recovery(set)?;
+            ensure!(
+                work.after().completed.as_ref() == Some(&replay.expected)
+                    && (replay.pending_admission.as_deref() == Some(work.before())
+                        || authority.projection() == work.after()),
+                "admission result no longer matches recovery authority"
+            );
+            let disabled = resources::disabled_selector(set)?;
+            if !crate::projection::routing_matches(observation, &disabled)? {
+                return Ok(Plan::Route(disabled));
+            }
+            return native_work_plan(observation)?.context("missing replayed admission");
+        }
+        return Ok(Plan::Wait);
     }
     if let Some(plan) = native_work_plan(observation)? {
         return Ok(plan);
@@ -850,7 +967,26 @@ pub(crate) fn native_work_plan(observation: &Observation) -> Result<Option<Plan>
         "original native work owner is unavailable"
     );
     let authority = AuthorityView::new(&observation.set)?;
-    if let Some(status) = authority.native_status(proposal)? {
+    if let Some(mut status) = authority.native_status(proposal)? {
+        if let Some(removed) = proposal.loss_replay() {
+            let exit = observation
+                .pair_exit
+                .as_ref()
+                .context("missing pair exit")?;
+            let retired = status
+                .pair_retirement
+                .as_mut()
+                .context("missing pair retirement")?;
+            retired.container_id.clone_from(&exit.container_id);
+            if exit.container_id.is_some() {
+                retired.removal_replay = Some(kuberic_api::RemovalReplay {
+                    replication_endpoint: removed.replication_endpoint.clone(),
+                    service_endpoint: removed.service_endpoint.clone(),
+                    host_pid: removed.termination.host_pid,
+                    application_pid: removed.termination.application_pid,
+                });
+            }
+        }
         return Ok(Some(Plan::Status(Box::new(status))));
     }
     let canonical = authority.projection();

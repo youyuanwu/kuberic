@@ -46,6 +46,8 @@ impl ServiceTemplate {
 )]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct KubericSetSpec {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disposable_pairs: bool,
     #[schemars(range(min = 3, max = 3))]
     pub replicas: u32,
     pub image: String,
@@ -152,6 +154,38 @@ pub struct Binding {
     pub config_map_uid: String,
     pub ip: String,
     pub control_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair: Option<PairIdentity>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PairIdentity {
+    pub node_instance: u64,
+    pub replica: NativeReplicaIdentity,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PairRetirement {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_id: Option<String>,
+    pub node_id: String,
+    pub predecessor: Binding,
+    pub removal_epoch: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removal_replay: Option<RemovalReplay>,
+    pub vacated: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RemovalReplay {
+    pub replication_endpoint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_endpoint: Option<String>,
+    pub host_pid: u32,
+    pub application_pid: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -183,7 +217,11 @@ impl FrozenCohort {
         );
         let allocation = &self.allocation;
         let config = kuberic_fm::Config {
-            schema_version: 1,
+            schema_version: if allocation.spec.disposable_pairs {
+                2
+            } else {
+                1
+            },
             deployment: allocation.deployment.clone(),
             fm: allocation.fm.native()?,
             nodes: allocation
@@ -191,14 +229,19 @@ impl FrozenCohort {
                 .iter()
                 .zip(&self.bindings)
                 .map(|(node, binding)| {
+                    let pair = binding.pair.as_ref();
+                    ensure!(
+                        pair.is_some() == allocation.spec.disposable_pairs,
+                        "binding lifetime changed"
+                    );
                     Ok(kuberic_fm::Placement {
                         identity: kuberic_fm::Identity {
                             id: node.node_id.clone(),
-                            instance: 1,
+                            instance: pair.map_or(1, |pair| pair.node_instance),
                         },
                         address: SocketAddrV4::new(binding.ip.parse()?, binding.control_port),
-                        replica_id: node.replica_id,
-                        replica_instance: 1,
+                        replica_id: pair.map_or(node.replica_id, |pair| pair.replica.replica_id),
+                        replica_instance: pair.map_or(1, |pair| pair.replica.replica_instance),
                     })
                 })
                 .collect::<Result<Vec<_>>>()?,
@@ -221,6 +264,7 @@ pub enum ControllerPhase {
     Provisioning,
     Configuring,
     Starting,
+    Recovering,
     Reconfiguring,
     Switching,
     Restoring,
@@ -383,7 +427,11 @@ pub struct NativeAuthorityV1 {
 impl NativeAuthorityV1 {
     pub fn initial(holder_id: String, allocation: &Allocation) -> Self {
         Self {
-            schema_version: 1,
+            schema_version: if allocation.spec.disposable_pairs {
+                2
+            } else {
+                1
+            },
             owner: NativeOwner {
                 holder_id,
                 instance: allocation.fm.instance,
@@ -451,6 +499,8 @@ impl From<&kuberic_fm::Switchover> for SwitchoverStatus {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct KubericSetStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair_retirement: Option<Box<PairRetirement>>,
     pub phase: ControllerPhase,
     pub allocation: Option<Allocation>,
     pub bindings: Option<Vec<Binding>>,

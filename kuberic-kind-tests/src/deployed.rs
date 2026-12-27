@@ -28,6 +28,8 @@ pub async fn run(scenario: Scenario) -> Result<()> {
     ))?;
     desired.metadata.namespace = Some(namespace.clone());
     desired.spec.image = image;
+    let pairs = scenario.disposable_pairs();
+    desired.spec.disposable_pairs = pairs;
     if scenario == Scenario::CopyHeldSecondaryRepair {
         desired.spec.package_path = "/opt/fube/gated-package".into();
         let arguments = desired
@@ -79,7 +81,7 @@ pub async fn run(scenario: Scenario) -> Result<()> {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
-    let cohort = started
+    let mut cohort = started
         .status
         .as_ref()
         .and_then(|status| status.cohort())
@@ -99,7 +101,7 @@ pub async fn run(scenario: Scenario) -> Result<()> {
         .and_then(|status| status.native_authority.as_ref())
         .context("missing discovery owner")?
         .owner;
-    if scenario == Scenario::NodeAuthority {
+    if scenario == Scenario::NodeAuthority || pairs {
         println!(
             "{}",
             serde_json::json!({
@@ -202,6 +204,81 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                 "event": "application_write_read", "write": written, "read": read
             })
         );
+        let restart =
+            async |stable: &KubericSet, before: &str, command: &str, after: &str| -> Result<()> {
+                let initial = stable.status.as_ref().context("missing stable baseline")?;
+                let cohort = initial.cohort().context("missing stable bindings")?;
+                let baseline = initial
+                    .native_authority
+                    .as_ref()
+                    .context("missing initial authority")?;
+                ensure!(&baseline.owner == owner, "owner changed before restart");
+                println!(
+                    "{}",
+                    serde_json::json!({"event":"restart_ready","cohort":cohort, "set_uid":uid})
+                );
+                let deadline = Instant::now() + Duration::from_secs(90);
+                loop {
+                    let current = sets.get(&name).await?;
+                    let status = current.status.as_ref().context("missing recovery status")?;
+                    let authority = status
+                        .native_authority
+                        .as_ref()
+                        .context("missing recovered authority")?;
+                    ensure!(
+                        current.uid().as_ref() == Some(&uid)
+                            && status.cohort().as_ref() == Some(&cohort)
+                            && status.configuration_epoch == initial.configuration_epoch
+                            && status.primary_node_id == initial.primary_node_id
+                            && authority.members == baseline.members
+                            && authority.repair.is_none()
+                            && authority.accepted.is_none()
+                            && status.phase != ControllerPhase::Blocked,
+                        "recovery changed stable membership or blocked: {status:?}"
+                    );
+                    if authority.owner.holder_id != owner.holder_id {
+                        ensure!(
+                            kuberic_api::successor_of(&authority.owner, &cohort.allocation.fm),
+                            "wrong takeover term"
+                        );
+                        if status.phase == ControllerPhase::Serving {
+                            ensure!(
+                                status.service_endpoint == initial.service_endpoint,
+                                "recovery changed native endpoint"
+                            );
+                            break;
+                        }
+                        ensure!(
+                            status.service_endpoint.is_none(),
+                            "published before recovery"
+                        );
+                    }
+                    ensure!(
+                        Instant::now() < deadline,
+                        "FM restart timed out: {status:?}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                wait_for_service(&endpoint).await?;
+                ensure!(
+                    application(&endpoint, "read")
+                        .await?
+                        .contains(&format!("value={before}"))
+                        && application(&endpoint, command).await?.starts_with("OK")
+                        && application(&endpoint, "read")
+                            .await?
+                            .contains(&format!("value={after}")),
+                    "lost data after restart"
+                );
+                println!(
+                    "{}",
+                    serde_json::json!({"event":"restart_complete","cohort":cohort, "set_uid":uid})
+                );
+                await_host_restoration(&client, &namespace, 2, &uid).await
+            };
+        if scenario == Scenario::HealthyFmRestart {
+            restart(&started, "acknowledged", "write-more", "continued").await?;
+        }
         if scenario == Scenario::Switchover {
             let mut current = started.clone();
             let mut next_write = 2;
@@ -230,30 +307,62 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                 next_write += 1;
             }
         }
-        if matches!(
-            scenario,
-            Scenario::PrimaryAppFailover
-                | Scenario::SecondaryAppRepair
-                | Scenario::CopyHeldSecondaryRepair
-        ) {
-            let secondary = scenario != Scenario::PrimaryAppFailover;
+        if pairs
+            || matches!(
+                scenario,
+                Scenario::PrimaryAppFailover
+                    | Scenario::SecondaryAppRepair
+                    | Scenario::CopyHeldSecondaryRepair
+            )
+        {
+            let fixed_secondary = scenario != Scenario::PrimaryAppFailover && !pairs;
             let mut previous_endpoint = started
                 .status
                 .as_ref()
                 .and_then(|status| status.service_endpoint.clone());
-            let cycles = if secondary {
+            let cycles = if fixed_secondary {
                 [(0, 1), (2, 1)]
+            } else if scenario.secondary_first() {
+                [(0, 1), (1, 0)]
             } else {
                 [(1, 0), (0, 1)]
             };
-            for (cycle, ((victim, primary), (before, command, after))) in cycles
-                .into_iter()
-                .zip([
+            let writes = if scenario == Scenario::HealthyFmRestart {
+                [
+                    ("continued", "write-final", "final"),
+                    ("final", "write 4", "write-4"),
+                ]
+            } else if scenario.restart_after_repair() {
+                [
+                    ("acknowledged", "write-more", "continued"),
+                    ("final", "write 4", "write-4"),
+                ]
+            } else {
+                [
                     ("acknowledged", "write-more", "continued"),
                     ("continued", "write-final", "final"),
-                ])
-                .enumerate()
+                ]
+            };
+            for (cycle, ((victim, primary), (before, command, after))) in
+                cycles.into_iter().zip(writes).enumerate()
             {
+                let secondary = fixed_secondary || (scenario.secondary_first() && cycle == 0);
+                let missing = scenario.removed_slot() == Some(victim) && cycle == 0;
+                let pending_removal = missing && scenario.pending_removal();
+                let activation =
+                    scenario.activation_slots() == Some((victim, primary)) && cycle == 0;
+                let interrupt_admission =
+                    (scenario.interrupts_repair() && !missing && cycle == 0) || activation;
+                let admission_epoch = if secondary {
+                    0x1_0000_0004
+                } else {
+                    0x2_0000_0004
+                };
+                let interrupt_build = scenario == Scenario::BuildFmRestart && cycle == 0;
+                let promoted_endpoint = format!(
+                    "{}:{}",
+                    cohort.bindings[primary].ip, started.spec.client_port
+                );
                 let deadline = Instant::now() + Duration::from_secs(30);
                 loop {
                     let state: serde_json::Value =
@@ -281,7 +390,10 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                         "cycle": cycle, "victim": victim, "primary_endpoint": previous_endpoint
                     })
                 );
-                if secondary {
+                if scenario.expects_refusal() {
+                    return interrupted_repair(&sets, &services, &started, &cohort, scenario).await;
+                }
+                if fixed_secondary {
                     println!(
                         "{}",
                         serde_json::json!({
@@ -292,18 +404,313 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                     await_host_restoration(&client, &namespace, cycle, &uid).await?;
                 }
                 let deadline = Instant::now() + Duration::from_secs(180);
+                let mut removal = None;
+                let mut loss: Option<kuberic_operator::KubericSetStatus> = None;
+                let mut removal_committed = false;
+                let mut admission: Option<kuberic_operator::KubericSetStatus> = None;
+                let mut arm_role = activation;
+                let mut release_role = activation;
                 let promoted = loop {
                     let current = sets.get(&name).await?;
                     let status = current.status.as_ref().context("failover status")?;
                     ensure!(
                         current.uid().as_deref() == Some(&uid)
-                            && status.cohort().as_ref() == Some(&cohort)
+                            && (pairs || status.cohort().as_ref() == Some(&cohort))
                             && status.phase != ControllerPhase::Blocked,
                         "failover changed original authority or blocked: {current:?}"
                     );
+                    if interrupt_admission {
+                        let native = status
+                            .native_authority
+                            .as_ref()
+                            .context("missing admission owner")?;
+                        if arm_role
+                            && status
+                                .cohort()
+                                .is_some_and(|c| c.bindings[victim] != cohort.bindings[victim])
+                        {
+                            ensure!(
+                                native.accepted.is_none()
+                                    && kuberic_api::restart_recovery(&current)?
+                                        .pending_build
+                                        .is_some(),
+                                "replacement missed the held copy"
+                            );
+                            println!(
+                                "{}",
+                                serde_json::json!({"event":"activation_bound","cohort":status.cohort(),"set_uid":uid})
+                            );
+                            arm_role = false;
+                        }
+                        if let Some(before) = &admission {
+                            let resumed_admission = interrupt_build
+                                && native.owner != *owner
+                                && matches!(
+                                    native.accepted,
+                                    Some(kuberic_api::AcceptedNativeIntent::AdmitRepair {
+                                        configuration_epoch: 0x2_0000_0004
+                                    })
+                                );
+                            let original = before
+                                .native_authority
+                                .as_ref()
+                                .context("missing original authority")?;
+                            ensure!(
+                                status.cohort() == before.cohort()
+                                    && status.primary_node_id == before.primary_node_id,
+                                "recovery reallocated the successor or changed Primary"
+                            );
+                            if native.owner != *owner {
+                                ensure!(
+                                    native.owner.holder_id != owner.holder_id
+                                        && kuberic_api::successor_of(
+                                            &native.owner,
+                                            &cohort.allocation.fm
+                                        )
+                                        && (status.service_endpoint.is_none()
+                                            || (status.service_endpoint.as_ref()
+                                                == Some(&promoted_endpoint)
+                                                && (status.phase == ControllerPhase::Serving
+                                                    || (interrupt_build
+                                                        && status.phase
+                                                            == ControllerPhase::Restoring
+                                                        && (resumed_admission
+                                                            || status.configuration_epoch
+                                                                == Some(0x2_0000_0004)))))),
+                                    "unfenced admission takeover: {status:?}"
+                                );
+                                if release_role && status.phase == ControllerPhase::Recovering {
+                                    let service =
+                                        services.get(&resources::write_service_name(&name)).await?;
+                                    ensure!(
+                                        service.spec.context("client Service")?.selector
+                                            == Some(resources::disabled_selector(&current)?)
+                                            && status.configuration_epoch
+                                                == before.configuration_epoch
+                                            && native.accepted == original.accepted,
+                                        "activation takeover lost routing fence or intent"
+                                    );
+                                    println!(
+                                        "{}",
+                                        serde_json::json!({"event":"activation_release_ready","cohort":status.cohort(),"set_uid":uid})
+                                    );
+                                    release_role = false;
+                                }
+                            }
+                            if status.configuration_epoch == before.configuration_epoch {
+                                ensure!(
+                                    native.members == original.members
+                                        && (native.accepted == original.accepted
+                                            || resumed_admission)
+                                        && native.repair == original.repair
+                                        && status.pair_retirement == before.pair_retirement,
+                                    "lost committed intent before replay"
+                                );
+                            } else {
+                                ensure!(
+                                    native.owner != *owner
+                                        && !release_role
+                                        && status.configuration_epoch == Some(admission_epoch)
+                                        && native.members.len() == 3
+                                        && native.repair.is_none()
+                                        && native.accepted.is_none()
+                                        && status.pair_retirement.is_none(),
+                                    "unexpected membership after admission replay"
+                                );
+                            }
+                        } else if (interrupt_build
+                            && native.accepted.is_none()
+                            && status
+                                .cohort()
+                                .is_some_and(|c| c.bindings[victim] != cohort.bindings[victim]))
+                            || matches!(
+                                native.accepted,
+                                Some(kuberic_api::AcceptedNativeIntent::AdmitRepair { .. })
+                            )
+                        {
+                            let replay = kuberic_api::restart_recovery(&current)?;
+                            ensure!(
+                                native.owner == *owner
+                                    && native.members.len() == 2
+                                    && replay.expected.primary_node_id
+                                        == cohort.allocation.nodes[primary].node_id
+                                    && if interrupt_build {
+                                        replay.pending_build.is_some()
+                                            && replay.expected.configuration_epoch == 0x2_0000_0003
+                                    } else {
+                                        replay.pending_admission.is_some()
+                                            && replay.expected.configuration_epoch
+                                                == admission_epoch
+                                    },
+                                "unexpected repair admission"
+                            );
+                            admission = Some(status.clone());
+                            println!(
+                                "{}",
+                                serde_json::json!({"event":"restart_ready","cohort":status.cohort(),"set_uid":uid})
+                            );
+                        }
+                    }
+                    if missing {
+                        let native = status
+                            .native_authority
+                            .as_ref()
+                            .context("missing native owner")?;
+                        if let Some((epoch, retired, repair, members)) = &removal {
+                            if native.owner != *owner {
+                                ensure!(
+                                    native.owner.holder_id != owner.holder_id
+                                        && kuberic_api::successor_of(
+                                            &native.owner,
+                                            &cohort.allocation.fm
+                                        ),
+                                    "wrong owner after pair removal"
+                                );
+                            }
+                            if let Some(before) = loss.as_ref().filter(|before| {
+                                status.configuration_epoch == before.configuration_epoch
+                            }) {
+                                let accepted =
+                                    before.native_authority.as_ref().context("loss intent")?;
+                                ensure!(
+                                    native.members == accepted.members
+                                        && native.repair == accepted.repair
+                                        && native.accepted == accepted.accepted
+                                        && status.pair_retirement == before.pair_retirement
+                                        && status.cohort().as_ref() == Some(&cohort)
+                                        && status.primary_node_id == before.primary_node_id
+                                        && status.target_primary_node_id
+                                            == before.target_primary_node_id
+                                        && status.service_endpoint.is_none()
+                                        && !removal_committed,
+                                    "uncommitted removal changed the retained loss or bindings"
+                                );
+                            } else if status.configuration_epoch == Some(*epoch) {
+                                if pending_removal && !removal_committed {
+                                    let before =
+                                        loss.as_ref().context("missing interrupted loss")?;
+                                    let mut expected = before
+                                        .pair_retirement
+                                        .clone()
+                                        .context("missing predecessor")?;
+                                    expected.removal_epoch = Some(*epoch);
+                                    ensure!(
+                                        native.owner != *owner
+                                            && native.accepted.is_none()
+                                            && status.phase == ControllerPhase::Restoring
+                                            && status.target_primary_node_id
+                                                == status.primary_node_id
+                                            && status.service_endpoint.is_none()
+                                            && status.pair_retirement.as_ref() == Some(&expected)
+                                            && status.cohort().as_ref() == Some(&cohort)
+                                            && native.repair
+                                                == before
+                                                    .native_authority
+                                                    .as_ref()
+                                                    .context("loss intent")?
+                                                    .repair,
+                                        "predecessor released before committing the exact removal"
+                                    );
+                                    removal_committed = true;
+                                }
+                                // Normal repair can route the two-member quorum
+                                // after replay and binding, before Idle admission.
+                                ensure!(
+                                    (status.service_endpoint.is_none()
+                                        || (native.owner != *owner
+                                            && status.phase == ControllerPhase::Restoring
+                                            && status.service_endpoint.as_ref()
+                                                == Some(&promoted_endpoint)
+                                            && status.cohort().is_some_and(|next| next.bindings
+                                                [victim]
+                                                != *retired)))
+                                        && status.primary_node_id.as_ref()
+                                            == Some(&cohort.allocation.nodes[primary].node_id)
+                                        && native.members == *members
+                                        && status
+                                            .pair_retirement
+                                            .as_ref()
+                                            .is_some_and(|r| r.predecessor == *retired)
+                                        && native
+                                            .repair
+                                            .as_ref()
+                                            .is_some_and(|r| r.predecessor == *repair),
+                                    "lost removal evidence during takeover"
+                                );
+                            } else {
+                                ensure!(native.owner != *owner && status.configuration_epoch == Some(*epoch + 1),
+                                    "restart advanced membership without a single successor admission");
+                            }
+                        } else if (pending_removal
+                            && status.phase == ControllerPhase::Reconfiguring)
+                            || (!pending_removal
+                                && status.phase == ControllerPhase::Restoring
+                                && native.members.len() == 2)
+                        {
+                            let replay = kuberic_api::restart_recovery(&current)?;
+                            let retired = status
+                                .pair_retirement
+                                .as_ref()
+                                .context("missing retirement")?;
+                            ensure!(
+                                native.owner == *owner
+                                    && replay.removed.is_some()
+                                    && replay.pending_removal.is_some() == pending_removal
+                                    && replay.primary_removed() != secondary
+                                    && replay.expected.primary_node_id
+                                        == cohort.allocation.nodes[primary].node_id
+                                    && status.cohort().as_ref() == Some(&cohort)
+                                    && retired.predecessor == cohort.bindings[victim],
+                                "missed original pair removal"
+                            );
+                            let mut survivors = native.members.clone();
+                            if pending_removal {
+                                ensure!(
+                                    survivors.len() == 3
+                                        && survivors.remove(&retired.node_id).is_some()
+                                        && retired.removal_epoch.is_none()
+                                        && status.configuration_epoch == Some(0x1_0000_0002)
+                                        && status.primary_node_id.as_ref()
+                                            == Some(&cohort.allocation.nodes[1].node_id)
+                                        && (secondary
+                                            || retired.removal_replay.as_ref().is_some_and(|r| r
+                                                .service_endpoint
+                                                == previous_endpoint))
+                                        && services
+                                            .get(&resources::write_service_name(&name))
+                                            .await?
+                                            .spec
+                                            .context("client Service")?
+                                            .selector
+                                            == Some(resources::disabled_selector(&current)?),
+                                    "loss did not retain the original fenced membership"
+                                );
+                                loss = Some(status.clone());
+                            }
+                            removal = Some((
+                                replay.expected.configuration_epoch,
+                                retired.predecessor.clone(),
+                                native
+                                    .repair
+                                    .as_ref()
+                                    .context("missing repair")?
+                                    .predecessor
+                                    .clone(),
+                                survivors,
+                            ));
+                            println!(
+                                "{}",
+                                serde_json::json!({"event":"restart_ready","cohort":cohort,"set_uid":uid})
+                            );
+                        }
+                    }
                     if status.phase == ControllerPhase::Serving
                         && status.primary_node_id.as_ref()
                             == Some(&cohort.allocation.nodes[primary].node_id)
+                        && (!pairs
+                            || status.cohort().is_some_and(|next| {
+                                next.bindings.get(victim) != cohort.bindings.get(victim)
+                            }))
                     {
                         break current;
                     }
@@ -313,6 +720,42 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                     );
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 };
+                if pairs {
+                    ensure!(
+                        !interrupt_admission || admission.is_some(),
+                        "skipped admission restart"
+                    );
+                    ensure!(
+                        !missing || (removal.is_some() && (!pending_removal || removal_committed)),
+                        "repair skipped the missing-pair restart"
+                    );
+                    let status = promoted
+                        .status
+                        .as_ref()
+                        .context("missing restored status")?;
+                    ensure!(
+                        !(missing || activation)
+                            || status.service_endpoint.as_ref() == Some(&promoted_endpoint),
+                        "replay did not retain the committed Primary's endpoint"
+                    );
+                    let next = status.cohort().context("missing new cohort")?;
+                    let old = &cohort.bindings[victim];
+                    let new = &next.bindings[victim];
+                    ensure!(
+                        next.allocation == cohort.allocation
+                            && status.pair_retirement.is_none()
+                            && old.pod_uid != new.pod_uid
+                            && old.config_map_uid != new.config_map_uid
+                            && old.ip != new.ip
+                            && (0..3)
+                                .filter(|i| *i != victim)
+                                .all(|i| next.bindings[i] == cohort.bindings[i])
+                            && next.fm_config()?.nodes[victim].identity.instance
+                                > cohort.fm_config()?.nodes[victim].identity.instance,
+                        "repair did not replace exactly one pair and its address: {next:?}"
+                    );
+                    cohort = next;
+                }
                 let service = services.get(&resources::write_service_name(&name)).await?;
                 ensure!(
                     service
@@ -369,13 +812,21 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                         "set_uid": uid, "cohort": cohort,
                         "primary_node_id": cohort.allocation.nodes[primary].node_id,
                         "cycle": cycle,
-                        "data_preserved": true, "writes_continued": true, "original_nodes_unchanged": true
+                        "data_preserved": true, "writes_continued": true, "original_nodes_unchanged": !pairs,
+                        "pair_replaced": pairs
                     })
                 );
                 previous_endpoint = promoted
                     .status
                     .as_ref()
                     .and_then(|status| status.service_endpoint.clone());
+                if missing || interrupt_admission {
+                    println!(
+                        "{}",
+                        serde_json::json!({"event":"restart_complete","cohort":cohort,"set_uid":uid})
+                    );
+                    await_host_restoration(&client, &namespace, 2, &uid).await?;
+                }
                 println!(
                     "{}",
                     serde_json::json!({
@@ -383,8 +834,11 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                         "cycle": cycle, "victim": victim
                     })
                 );
-                if !secondary {
+                if !fixed_secondary {
                     await_host_restoration(&client, &namespace, cycle, &uid).await?;
+                }
+                if scenario.restart_after_repair() && cycle == 0 {
+                    restart(&promoted, "continued", "write-final", "final").await?;
                 }
             }
         }
@@ -475,6 +929,385 @@ pub async fn run(scenario: Scenario) -> Result<()> {
         })
     );
     Ok(())
+}
+
+async fn candidate_access(cohort: &kuberic_operator::FrozenCohort, writable: bool) -> Result<()> {
+    // Bypass the disabled Service. Native access can change without an FM reply.
+    let candidate = format!(
+        "{}:{}",
+        cohort.bindings[0].ip, cohort.allocation.spec.client_port
+    );
+    let read = application(&candidate, "read").await?;
+    let write = application(&candidate, "write-more").await?;
+    let after = application(&candidate, "read").await?;
+    ensure!(
+        read.starts_with("OK role=Primary epoch=1:8589934595 read=Granted ")
+            && read.trim_end().ends_with("value=acknowledged")
+            && if writable {
+                read.contains("write=Granted ")
+                    && write.starts_with(
+                        "OK role=Primary epoch=1:8589934595 read=Granted write=Granted ",
+                    )
+                    && write.trim_end().ends_with("committed=2 value=continued")
+                    && after == write
+            } else {
+                read.contains("write=ReconfigurationPending ")
+                    && write.trim() == "ERR NotPrimary"
+                    && after == read
+            },
+        "unexpected candidate access: {read:?}; {write:?}; {after:?}"
+    );
+    if writable {
+        let state: serde_json::Value =
+            serde_json::from_str(&application(&candidate, "state").await?)?;
+        let peers = state["peers"]
+            .as_array()
+            .context("missing promoted peers")?;
+        ensure!(
+            state["provider"]["last"] == 2
+                && peers.len() == 1
+                && peers[0]["replica"] == cohort.fm_config()?.nodes[2].replica_id
+                && peers[0]["configured"] == true
+                && peers[0]["applied"] == 2,
+            "direct write not applied by the original surviving Secondary: {state}"
+        );
+    }
+    println!(
+        "{}",
+        serde_json::json!({
+            "event":"candidate_access", "set_uid":cohort.allocation.resource_uid,
+            "read":read, "write":write, "after":after,
+        })
+    );
+    Ok(())
+}
+
+async fn configuration_access(
+    cohort: &kuberic_operator::FrozenCohort,
+    primary: usize,
+    removed: Option<usize>,
+    held: bool,
+) -> Result<()> {
+    let endpoint = format!(
+        "{}:{}",
+        cohort.bindings[primary].ip, cohort.allocation.spec.client_port
+    );
+    let (before, command, value, lsn) = if held {
+        ("acknowledged", "write-more", "continued", 2)
+    } else {
+        ("continued", "write-final", "final", 3)
+    };
+    let epoch = if removed.is_some() {
+        0x1_0000_0003_i64
+    } else if primary == 1 {
+        0x1_0000_0004_i64
+    } else {
+        0x2_0000_0004_i64
+    };
+    let access = format!("OK role=Primary epoch=1:{epoch} read=Granted write=Granted ");
+    let read = application(&endpoint, "read").await?;
+    let write = application(&endpoint, command).await?;
+    let after = application(&endpoint, "read").await?;
+    ensure!(
+        read.starts_with(&access)
+            && read.trim_end().ends_with(&format!("value={before}"))
+            && write.starts_with(&access)
+            && write
+                .trim_end()
+                .ends_with(&format!("committed={lsn} value={value}"))
+            && after == write,
+        "unexpected direct configuration access: {read:?}; {write:?}; {after:?}"
+    );
+    // Check every remaining Secondary, not just the quorum acknowledgement.
+    let config = cohort.fm_config()?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let state: serde_json::Value =
+            serde_json::from_str(&application(&endpoint, "state").await?)?;
+        let peers = state["peers"]
+            .as_array()
+            .context("missing replication peers")?;
+        if state["provider"]["last"] == lsn
+            && peers.len() == 2 - usize::from(removed.is_some())
+            && config
+                .nodes
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != primary && Some(*i) != removed)
+                .all(|(_, node)| {
+                    peers.iter().any(|peer| {
+                        peer["replica"] == node.replica_id
+                            && peer["configured"] == true
+                            && peer["applied"] == lsn
+                    })
+                })
+        {
+            println!(
+                "{}",
+                serde_json::json!({"event": if removed.is_some() { "removal_access" } else { "admission_access" }, "held":held,
+                "set_uid":cohort.allocation.resource_uid, "write":write, "peers":peers})
+            );
+            return Ok(());
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "configuration write not applied by the expected Secondaries: {state}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn interrupted_repair(
+    sets: &Api<KubericSet>,
+    services: &Api<Service>,
+    started: &KubericSet,
+    original: &kuberic_operator::FrozenCohort,
+    scenario: Scenario,
+) -> Result<()> {
+    let promotion = scenario.promotion_barrier().is_some();
+    let removal = scenario == Scenario::LateRemovalFmRestart;
+    let loss = promotion || removal;
+    let late = scenario == Scenario::LatePromotionFmRestart;
+    let admission = scenario.late_admission_slots();
+    let mut bound = None;
+    let uid = &original.allocation.resource_uid;
+    let name = started.name_any();
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let mut before: Option<kuberic_operator::KubericSetStatus> = None;
+    let mut recovering = false;
+    loop {
+        let current = sets.get(&name).await?;
+        let status = current.status.as_ref().context("missing repair status")?;
+        let native = status
+            .native_authority
+            .as_ref()
+            .context("missing authority")?;
+        let cohort = status.cohort().context("missing repair cohort")?;
+        ensure!(
+            current.uid().as_ref() == Some(uid) && cohort.allocation == original.allocation,
+            "interruption changed the set"
+        );
+        if let Some(baseline) = &before {
+            let old = baseline
+                .native_authority
+                .as_ref()
+                .context("missing original owner")?;
+            ensure!(
+                status.cohort() == baseline.cohort()
+                    && status.configuration_epoch == baseline.configuration_epoch
+                    && status.primary_node_id == baseline.primary_node_id
+                    && status.target_primary_node_id == baseline.target_primary_node_id
+                    && native.members == old.members
+                    && native.accepted == old.accepted
+                    && native.repair == old.repair
+                    && status.pair_retirement == baseline.pair_retirement
+                    && (!loss || status.service_endpoint.is_none()),
+                "interruption changed membership or the original intent: {status:?}"
+            );
+            if native.owner != old.owner {
+                ensure!(
+                    native.owner.holder_id != old.owner.holder_id
+                        && kuberic_api::successor_of(&native.owner, &cohort.allocation.fm)
+                        && status.service_endpoint.is_none()
+                        && matches!(
+                            status.phase,
+                            ControllerPhase::Configuring
+                                | ControllerPhase::Recovering
+                                | ControllerPhase::Blocked
+                        ),
+                    "unexpected takeover during repair: {status:?}"
+                );
+                if status.phase != ControllerPhase::Configuring {
+                    let service = services.get(&resources::write_service_name(&name)).await?;
+                    ensure!(
+                        service.spec.context("client Service")?.selector
+                            == Some(resources::disabled_selector(&current)?),
+                        "client routing enabled during recovery"
+                    );
+                    if status.phase == ControllerPhase::Blocked {
+                        let expected = if promotion {
+                            format!(
+                                "candidate {} did not connect for promotion replay; native write access may still be granted",
+                                original.allocation.nodes[0].node_id
+                            )
+                        } else if let Some(primary) = scenario.final_update_primary() {
+                            let operation = if removal { "removal" } else { "admission" };
+                            format!(
+                                "Primary {} did not connect for {operation} replay; native write access may still be granted",
+                                original.allocation.nodes[primary].node_id
+                            )
+                        } else {
+                            format!(
+                                "Primary {} did not connect for build replay",
+                                original.allocation.nodes[1].node_id
+                            )
+                        };
+                        ensure!(
+                            recovering
+                                && status
+                                    .reason
+                                    .as_ref()
+                                    .is_some_and(|s| s.contains(&expected)),
+                            "unexpected recovery refusal: {status:?}"
+                        );
+                        if promotion {
+                            candidate_access(&cohort, late).await?;
+                        } else if let Some(primary) = scenario.final_update_primary() {
+                            configuration_access(&cohort, primary, scenario.removed_slot(), false)
+                                .await?;
+                        }
+                        let event = if promotion {
+                            "promotion_restart_blocked"
+                        } else if removal {
+                            "removal_restart_blocked"
+                        } else if admission.is_some() {
+                            "admission_restart_blocked"
+                        } else {
+                            "copy_restart_blocked"
+                        };
+                        println!(
+                            "{}",
+                            serde_json::json!({"event":event, "set_uid":uid, "cohort":cohort, "reason":status.reason})
+                        );
+                        return Ok(());
+                    }
+                    if !recovering {
+                        if late {
+                            candidate_access(&cohort, false).await?;
+                        }
+                        let event = if let Some(primary) = scenario.final_update_primary() {
+                            configuration_access(&cohort, primary, scenario.removed_slot(), true)
+                                .await?;
+                            "configuration_release_ready"
+                        } else if promotion {
+                            "promotion_release_ready"
+                        } else {
+                            "copy_release_ready"
+                        };
+                        println!(
+                            "{}",
+                            serde_json::json!({"event":event,"set_uid":uid,"cohort":cohort})
+                        );
+                        recovering = true;
+                    }
+                }
+            }
+        } else if let Some((fresh, primary)) = admission {
+            if cohort.bindings[fresh] != original.bindings[fresh] {
+                let replay = kuberic_api::restart_recovery(&current)?;
+                let epoch = if primary == 1 {
+                    0x1_0000_0004
+                } else {
+                    0x2_0000_0004
+                };
+                ensure!(
+                    status.phase == ControllerPhase::Restoring
+                        && status.configuration_epoch == Some(epoch - 1)
+                        && status.primary_node_id.as_ref()
+                            == Some(&original.allocation.nodes[primary].node_id)
+                        && native.members.len() == 2
+                        && !native
+                            .members
+                            .contains_key(&original.allocation.nodes[fresh].node_id)
+                        && started
+                            .status
+                            .as_ref()
+                            .and_then(|s| s.native_authority.as_ref())
+                            .is_some_and(|a| a.owner == native.owner)
+                        && (0..3)
+                            .filter(|i| *i != fresh)
+                            .all(|i| cohort.bindings[i] == original.bindings[i]),
+                    "late admission lost the original two-voter baseline: {status:?}"
+                );
+                if let Some(binding) = &bound {
+                    ensure!(
+                        &cohort == binding,
+                        "replacement reallocated before admission"
+                    );
+                    if replay.pending_admission.is_some() {
+                        ensure!(
+                            replay.expected.configuration_epoch == epoch,
+                            "unexpected admission epoch"
+                        );
+                        before = Some(status.clone());
+                        println!(
+                            "{}",
+                            serde_json::json!({"event":"restart_ready","set_uid":uid,"cohort":cohort})
+                        );
+                    }
+                } else {
+                    ensure!(replay.pending_build.is_some(), "missed held copy");
+                    println!(
+                        "{}",
+                        serde_json::json!({"event":"activation_bound","set_uid":uid,"cohort":cohort})
+                    );
+                    bound = Some(cohort);
+                }
+            }
+        } else if (loss && status.phase == ControllerPhase::Reconfiguring)
+            || (!loss && cohort.bindings[0] != original.bindings[0])
+        {
+            let recovery = kuberic_api::restart_recovery(&current)?;
+            if loss {
+                let victim = scenario.removed_slot().context("missing failed slot")?;
+                let config = original.fm_config()?;
+                let primary = if promotion {
+                    0
+                } else {
+                    config.primary_index()?
+                };
+                let initial = started.status.as_ref().context("initial status")?;
+                let voters = initial
+                    .native_authority
+                    .as_ref()
+                    .context("initial authority")?;
+                ensure!(
+                    &cohort == original
+                        && native.owner == voters.owner
+                        && native.members == voters.members
+                        && status.configuration_epoch == initial.configuration_epoch
+                        && status.primary_node_id == initial.primary_node_id
+                        && status.service_endpoint.is_none()
+                        && recovery.pending_removal.is_some()
+                        && recovery.primary_removed() == promotion
+                        && recovery.expected.primary_node_id == config.nodes[primary].identity.id
+                        && recovery
+                            .removed
+                            .as_ref()
+                            .is_some_and(|r| r.termination.placement == config.nodes[victim])
+                        && services
+                            .get(&resources::write_service_name(&name))
+                            .await?
+                            .spec
+                            .context("client Service")?
+                            .selector
+                            == Some(resources::disabled_selector(&current)?),
+                    "interruption did not preserve the original fenced loss: {status:?}"
+                );
+            } else {
+                ensure!(
+                    status.phase == ControllerPhase::Restoring
+                        && status.configuration_epoch == Some(0x1_0000_0003)
+                        && native.members.len() == 2
+                        && native.accepted.is_none()
+                        && status.primary_node_id.as_deref()
+                            == Some(&original.allocation.nodes[1].node_id)
+                        && recovery.pending_build.is_some(),
+                    "unexpected initial copy authority: {status:?}"
+                );
+            }
+            before = Some(status.clone());
+            println!(
+                "{}",
+                serde_json::json!({"event":"restart_ready","set_uid":uid,"cohort":cohort})
+            );
+        }
+        ensure!(
+            Instant::now() < deadline && status.phase != ControllerPhase::Blocked,
+            "restart did not reach the expected refusal: {status:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 async fn await_host_restoration(

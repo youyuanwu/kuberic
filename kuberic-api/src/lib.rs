@@ -4,7 +4,7 @@ mod authority;
 mod crd;
 pub mod tls;
 
-pub use authority::validate_authority;
+pub use authority::{healthy_recovery, restart_recovery, successor_of, validate_authority};
 pub use crd::*;
 
 pub fn component(value: &str) -> bool {

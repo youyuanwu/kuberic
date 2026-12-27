@@ -12,7 +12,7 @@ use std::{
 };
 
 use kuberic_api::FrozenCohort;
-pub use kuberic_fm::{Fm, Identity, Placement};
+pub use kuberic_fm::{Fm, Identity, Lifetime, Placement};
 
 pub const RUN_ROOT: &str = "/run/fube";
 
@@ -33,7 +33,8 @@ impl AuthorityBinding {
             .position(|binding| binding.pod_uid == self.pod_uid)
             .ok_or("Node authority Pod is not in the original cohort")?;
         let allocation = &self.cohort.allocation;
-        if config.deployment != allocation.deployment
+        if config.schema_version != native.schema_version
+            || config.deployment != allocation.deployment
             || config.name != allocation.nodes[index].pod_name
             || config.node != native.nodes[index]
             || config.fm != native.fm
@@ -66,6 +67,8 @@ impl AuthorityBinding {
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub schema_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement: Option<Box<kuberic_fm::PairReplacement>>,
     pub deployment: String,
     pub name: String,
     pub node: Placement,
@@ -132,7 +135,8 @@ impl Config {
             .get(index)
             .context("missing original Pod binding")?;
         let config = Self {
-            schema_version: 1,
+            schema_version: fm.schema_version,
+            replacement: None,
             deployment: allocation.deployment.clone(),
             name: allocation.nodes[index].pod_name.clone(),
             node: node.clone(),
@@ -223,8 +227,19 @@ impl Config {
     pub fn validate(&self) -> Result<()> {
         let deployment = uuid::Uuid::parse_str(&self.deployment).map_err(err)?;
         let partition = uuid::Uuid::parse_str(&self.partition).map_err(err)?;
-        if self.schema_version != 1
-            || deployment.is_nil()
+        let lifetime = Lifetime::from_schema(self.schema_version)?;
+        if let Some(pair) = &self.replacement {
+            pair.validate(&self.deployment, &self.partition)
+                .map_err(err)?;
+            if lifetime != Lifetime::DisposablePair
+                || self.authority.is_some()
+                || self.node != pair.replacement
+                || self.peers != pair.survivors
+            {
+                return Err("replacement Node does not match the FM assignment".into());
+            }
+        }
+        if deployment.is_nil()
             || partition.is_nil()
             || self.name.is_empty()
             || self.name.len() > 128

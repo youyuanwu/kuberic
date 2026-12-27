@@ -1,6 +1,17 @@
 # Minimal persisted FM state contract
 
-**Status: fresh-lifetime authority implemented; recovery remains proposed.**
+**Status: fresh-lifetime authority implemented; general recovery remains proposed.**
+The [schema 2 healthy restart cut](replica-manager/reconfiguration.md#healthy-admitted-membership)
+uses a checked native replay for initial admission or the first completed pair repair.
+The [two-survivor exception](replica-manager/reconfiguration.md#completed-pair-removal)
+requires the failed pair's Pod and its committed removal record.
+The [completed build exception](replica-manager/reconfiguration.md#completed-build-before-admission)
+requires exact retained success on the Primary before proposing `admitRepair`.
+The [admission exception](replica-manager/reconfiguration.md#completed-admission-with-pending-status)
+uses the existing repair intent and bound successor, not a persisted RA snapshot.
+The [activation extension](replica-manager/reconfiguration.md#interrupted-secondary-activation)
+uses the same records when the original or promoted Primary lacks one
+activation reply. The latter must also retain its completed native failover.
 The CRD now carries versioned C/T/repair and owner authority, initialized by
 allocation CAS and checked before reconciler-controlled native acceptance.
 This specifies the storage contract for the

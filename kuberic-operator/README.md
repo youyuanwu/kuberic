@@ -8,6 +8,184 @@ experimental `unstable-runtime-reconcile-on` feature. Each KubericSet UID has it
 FM/process admission and a reserved concrete Pod-IP listener. Name reuse cannot
 reuse another UID's authority.
 
+## Experimental disposable pairs
+
+The default is still fixed Nodes (schema 1). For a **fresh** volatile 3/2
+set, both `kuberic-operator run --experimental-disposable-pairs` and
+`spec.disposablePairs: true` are required. The generated Deployment does
+not set the flag. The [KinD journey](../kuberic-kind-tests/README.md#disposable-pair-qualification)
+enables it only in its own namespace.
+
+The operator must have seen the exact Pod UID and container ID running
+before it can accept an abnormal termination. It requires a private PID
+namespace, a single non-restarting Node container, matching kubelet exit
+evidence and an incarnation-bound supervisor crash report. A missing Pod,
+EOF, signal request or timeout does not suffice. The normal teardown report
+is not used as a crash receipt.
+
+After survivor removal, the operator replaces the Pod and ConfigMap at
+the same names with new UIDs. The new Pod may have a different IP. Nodes
+watch and directly read their named parent to validate assignment changes;
+the replacement registers empty and joins through native copy and admission.
+See the [authority protocol](../docs/replica-manager/authority.md). This
+does not cover machine loss, partitions or simultaneous crashes.
+
+## Healthy FM restart
+
+`--experimental-healthy-fm-restart` additionally requires
+`--experimental-disposable-pairs` and `spec.disposablePairs: true`. It is
+off by default. Use one operator replica. The qualified case is **one abrupt
+operator process exit** after initial admission or the first completed
+pair repair, with all three current Pods running, no requested role change,
+no outstanding repair and no deletion.
+
+The successor claims the next FM instance and generation by parent status
+CAS. It disables routing, fences the existing children, redirects the owned
+FM EndpointSlice and negotiates with the live RAs. No Pod is reopened.
+Only matching inventories from all three and the Primary's exact admission
+replay permit publication. This preserves the replication epoch; later
+ordinary pair failures still use native failover and cold rebuild.
+
+This is not HA leader election, a rolling upgrade, repeated restart, or
+recovery during a configuration change. See the [recovery cut](../docs/replica-manager/reconfiguration.md#healthy-admitted-membership)
+and [KinD journey](../kuberic-kind-tests/README.md#healthy-fm-restart).
+
+## Restart after pair removal
+
+Two independent flags extend healthy restart. Each requires both flags
+above, a fresh disposable-pair set and the current generated CRD:
+
+- `--experimental-removed-secondary-restart` covers the first completed
+  Secondary removal with the original Primary still serving the quorum.
+- `--experimental-removed-primary-restart` covers the first completed
+  Primary failover to the original candidate. It does not resume an
+  interrupted election or a redirected promotion.
+
+In either case, the two-member configuration must already be committed,
+the failed Pod and ConfigMap retained and no replacement allocated.
+Neither flag covers an absent Pod or worker loss.
+
+The new owner rechecks kubelet and supervisor evidence before claiming the
+next term. Both surviving Nodes must report the same completed two-member
+configuration. The current Primary must replay its exact native result before
+the controller can release the failed Pod and resume cold replacement.
+See the [replay contract](../docs/replica-manager/reconfiguration.md#completed-pair-removal).
+
+## Restart before the Secondary removal status commit
+
+`--experimental-pending-removal-restart` requires healthy FM restart and
+disposable pairs, not the committed-removal flags. Use it when the original
+Primary completed the first Secondary removal but the parent still records
+three voters and the accepted loss. The loss must contain the original
+container ID, supervisor PIDs and dropped replication endpoint. Older loss
+records without these inputs cannot recover.
+
+The successor keeps routing disabled and the failed Pod retained until
+both survivors agree and the Primary replays the exact completed request.
+Only the [two-voter status commit](../docs/replica-manager/reconfiguration.md#pending-secondary-removal)
+permits retirement. This flag does not resume an in-progress removal or election.
+
+If the [last removal callback](../docs/replica-manager/reconfiguration.md#late-secondary-removal-with-an-unsent-reply)
+finishes after disconnect, the original Primary can retain a successful
+reply and remain writable. The successor reports `Blocked` without
+releasing the failed Pod or allocating a replacement. A disabled Service
+does not revoke direct access to that Primary.
+
+## Restart before the promotion status commit
+
+`--experimental-pending-promotion-restart` requires healthy FM restart and
+disposable pairs. It is independent of the Secondary and committed-removal
+flags. The parent must still name the failed Primary, all three original
+voters and the first nominated candidate in the accepted loss. The retained
+loss must include both old Primary endpoints and the original crash evidence.
+
+The successor requires a [completed native promotion](../docs/replica-manager/reconfiguration.md#pending-primary-promotion)
+with matching inventories, election progress and an exact replay from that
+candidate. It does not rerun the election or accept a redirected winner.
+The failed Pod stays retained and routing stays disabled until the two-voter
+configuration and new Primary commit together.
+
+**`Blocked` does not mean the writer stopped.** An
+[unfinished role change](../docs/replica-manager/reconfiguration.md#unfinished-primary-role-change)
+can expose a direct Pod listener with reads granted and writes pending.
+If the [final callback completes after disconnect](../docs/replica-manager/reconfiguration.md#late-promotion-with-an-unsent-reply),
+the candidate can commit direct writes even though the Service is disabled
+and the successor FM never received the result. Neither state authorizes
+another election or replacement.
+
+## Restart after copy, before admission
+
+`--experimental-build-restart` requires `--experimental-healthy-fm-restart`,
+`--experimental-disposable-pairs` and `spec.disposablePairs: true`. Use it
+when the first replacement has completed native copy but the operator
+exited before committing `admitRepair`. The two voters and the bound Idle
+must still be running. Neither removal nor admission restart flags are needed.
+
+The successor disables routing and checks all three inventories. The Primary
+must retain the exact successful build and return the same `AddReplicaReply`.
+Only then can normal repair commit the admission intent and serve through
+the two-member quorum. An opened Idle or active copy is insufficient; see
+the [replay contract](../docs/replica-manager/reconfiguration.md#completed-build-before-admission).
+
+If the operator exits **during** copy, the original build can finish with
+its reply still queued on the disconnected Primary. The successor cannot
+adopt that reply. A missing Primary connection at the recovery deadline
+leaves the set `Blocked` and routing disabled. In the Primary's local
+`status.json`, check `fm_instance`, `fm_quiescent` and `remote_builds`:
+`result: 0` with `queued_replies: 1` means successful copy, not admission.
+These diagnostics are not a recovery store.
+
+`offline_reply` is a [read-only delivery observation](../docs/replica-manager/validation.md#reply-retirement-review)
+for disposable pairs. It identifies a single matching success first seen
+without an FM link to send on, with its operation, observed FM instance,
+generation and replica epoch. A matching queue count alone is weaker: a
+failed send can leave the reply queued. Neither signal proves which link
+originally accepted the request or permits removing or resending the reply.
+
+## Restart before the admission status commit
+
+`--experimental-admission-restart` requires `--experimental-healthy-fm-restart`,
+`--experimental-disposable-pairs` and `spec.disposablePairs: true`. It does
+not require either removed-role flag. Use it for one specific crash window:
+the first replacement is bound, `admitRepair` is committed and native
+admission finished, but the parent still lists two members.
+
+The successor keeps the allocated replica and all three running Pods. It
+requires three matching inventories at the target epoch and exact replay
+by the Primary. Routing stays disabled during recovery until the reconciler
+commits the three-member result. A running copy, an Idle replica or an
+incomplete activation cannot satisfy [this contract](../docs/replica-manager/reconfiguration.md#completed-admission-with-pending-status).
+
+If the operator exits during the [final admission callback](../docs/replica-manager/reconfiguration.md#late-admission-with-an-unsent-reply),
+both Secondaries can reconnect while the Primary retains an unsent result.
+`queued_configuration_replies` counts successful replies matching the
+current native unit and replicas. Even with `Blocked` and a disabled
+Service, the Primary may commit direct writes to the rebuilt replica.
+Keep the binding and admission intent; do not retry with a fresh replica.
+
+## Restart during Secondary activation
+
+Two independent flags extend `--experimental-admission-restart` and
+require that flag and its prerequisites. In both cases the first replacement
+has finished copy, `admitRepair` is committed and the current Primary is
+waiting only for the replacement's activation acknowledgement.
+
+- `--experimental-activation-restart` covers Secondary loss with the
+  original Primary still in charge.
+- `--experimental-promoted-activation-restart` covers Primary loss **after**
+  the first candidate's promotion is complete and committed. The promoted
+  RA must retain the exact failover and the newer repair. It cannot
+  restart or redirect an election.
+
+The replacement must finish its existing application role callback before
+uploading its configuration. The successor checks both completed Secondary
+views and the Primary's intermediate view, then replays the same admission.
+Routing stays disabled until the final native reply and parent status commit.
+Missing, failed or conflicting evidence blocks recovery. See the
+[activation protocol](../docs/replica-manager/reconfiguration.md#interrupted-secondary-activation).
+
+## Fixed-Node lifecycle
+
 Before new client publication, the reconciler commits the native-completed
 Primary and configuration epoch by KubericSet status CAS. This gate covers
 bootstrap, handoff, application-loss reconfiguration and final repair
@@ -176,7 +354,7 @@ Versioned C/T/repair authority and compact teardown receipts are persisted.
 Exact native descriptions, transport/process ownership and full cleanup reports
 remain in memory; persisted authority alone cannot reconstruct native progress
 or closure. A new
-operator process **never adopts an existing allocation**, even if its status
+operator process **by default never adopts an existing allocation**, even if its status
 and termination messages look complete. Within its pinned initial owner scope,
 it attempts to mark that KubericSet blocked and withdraw client publication,
 while retaining cleanup finalizers. Missing/incompatible child fences or a

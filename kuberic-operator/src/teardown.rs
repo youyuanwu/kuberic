@@ -9,6 +9,16 @@ use crate::{
     Settings, TeardownStage,
 };
 
+fn retired(observation: &Observation) -> Option<&crate::PairRetirement> {
+    observation
+        .set
+        .status
+        .as_ref()?
+        .pair_retirement
+        .as_deref()
+        .filter(|r| r.vacated && r.removal_epoch.is_some())
+}
+
 pub(crate) fn process_nodes<'a>(
     observation: &'a Observation,
     cohort: &FrozenCohort,
@@ -80,6 +90,13 @@ fn resources(
     cohort.fm_config()?;
     let allocation = &cohort.allocation;
     for (index, binding) in cohort.bindings.iter().enumerate() {
+        if retired(observation).is_some_and(|r| r.predecessor == *binding) {
+            ensure!(
+                observation.pods[index].is_none() && observation.config_maps[index].is_none(),
+                "retired resources reappeared during teardown"
+            );
+            continue;
+        }
         ensure!(
             component(&binding.pod_uid) && component(&binding.config_map_uid),
             "invalid original resource UID"
@@ -136,12 +153,8 @@ fn resources(
                 map.uid().as_deref() == Some(&binding.config_map_uid),
                 "teardown cannot delete a replacement ConfigMap"
             );
-            let expected = serde_json::to_string(&resources::runner_config(cohort, index)?)?;
             ensure!(
-                map.immutable == Some(true)
-                    && map.data.as_ref().is_some_and(
-                        |data| data.len() == 1 && data.get("node.json") == Some(&expected)
-                    )
+                resources::matches_config(map, cohort, index)?
                     && map
                         .binary_data
                         .as_ref()
@@ -256,6 +269,11 @@ pub(crate) fn evaluate(observation: &Observation, settings: &Settings) -> Result
         });
     }
     let status = status.context("missing accepted status")?;
+    let retired = retired(observation);
+    let ready = |report: &FmObservation| {
+        report.status.phase == Phase::Serving
+            || (retired.is_some() && report.status.phase == Phase::Degraded)
+    };
     if status.phase == ControllerPhase::Blocked {
         return Ok(Plan::Blocked(
             status
@@ -270,10 +288,7 @@ pub(crate) fn evaluate(observation: &Observation, settings: &Settings) -> Result
                 .switchover
                 .as_ref()
                 .is_some_and(|intent| !intent.completed)
-            || !observation
-                .fm
-                .as_ref()
-                .is_some_and(|report| report.status.phase == Phase::Serving))
+            || !observation.fm.as_ref().is_some_and(ready))
     {
         ensure!(finalizer, "owned teardown finalizer disappeared");
         let bootstrap = crate::plan::bootstrap(observation, settings)?;
@@ -302,11 +317,7 @@ pub(crate) fn evaluate(observation: &Observation, settings: &Settings) -> Result
         if bootstrap != Plan::Wait {
             return Ok(bootstrap);
         }
-        if !observation
-            .fm
-            .as_ref()
-            .is_some_and(|report| report.status.phase == Phase::Serving)
-        {
+        if !observation.fm.as_ref().is_some_and(ready) {
             return Ok(Plan::Wait);
         }
     }
@@ -341,7 +352,7 @@ pub(crate) fn evaluate(observation: &Observation, settings: &Settings) -> Result
     let Some(teardown) = &status.teardown else {
         ensure!(finalizer, "owned teardown finalizer disappeared");
         ensure!(
-            report.status.phase == Phase::Serving,
+            ready(report),
             "only completed healthy native create admits controller teardown"
         );
         ensure!(
@@ -376,11 +387,13 @@ pub(crate) fn evaluate(observation: &Observation, settings: &Settings) -> Result
         .allocation
         .nodes
         .iter()
+        .filter(|node| retired.is_none_or(|r| r.node_id != node.node_id))
         .map(|node| node.node_id.clone())
         .collect::<std::collections::BTreeSet<_>>();
     let original_pods = cohort
         .bindings
         .iter()
+        .filter(|binding| retired.is_none_or(|r| r.predecessor.pod_uid != binding.pod_uid))
         .map(|binding| binding.pod_uid.clone())
         .collect::<std::collections::BTreeSet<_>>();
     ensure!(
@@ -430,11 +443,13 @@ pub(crate) fn evaluate(observation: &Observation, settings: &Settings) -> Result
     }
     match teardown.stage {
         TeardownStage::NativeDeletion => match report.status.phase {
-            Phase::Serving => Ok(Plan::ShutdownFm(cohort)),
+            Phase::Serving | Phase::Degraded if ready(report) => Ok(Plan::ShutdownFm(cohort)),
             Phase::Deleting => Ok(Plan::Wait),
             Phase::AwaitingNodeShutdown | Phase::Stopped => {
                 ensure!(
-                    report.status.deleted_nodes == 3,
+                    report.status.deleted_nodes == original_nodes.len()
+                        && (!cohort.allocation.spec.disposable_pairs
+                            || teardown.native_deleted == original_nodes),
                     "native deletion completion omitted original replicas"
                 );
                 Ok(Plan::AdvanceTeardown(TeardownStage::Pods))
@@ -446,7 +461,7 @@ pub(crate) fn evaluate(observation: &Observation, settings: &Settings) -> Result
                 matches!(
                     report.status.phase,
                     Phase::AwaitingNodeShutdown | Phase::Stopped
-                ) && report.status.deleted_nodes == 3,
+                ) && report.status.deleted_nodes == original_nodes.len(),
                 "retained native deletion receipt lost original authority"
             );
             for (index, pod) in observation.pods.iter().enumerate() {
@@ -487,9 +502,10 @@ pub(crate) fn evaluate(observation: &Observation, settings: &Settings) -> Result
             }
             if observation.pods.iter().any(Option::is_some)
                 || nodes.is_none_or(|nodes| {
-                    nodes
-                        .iter()
-                        .any(|node| matches!(node.outcome, CleanupState::Pending))
+                    nodes.iter().any(|node| {
+                        original_pods.contains(&node.pod_uid)
+                            && matches!(node.outcome, CleanupState::Pending)
+                    })
                 })
             {
                 return Ok(Plan::Wait);
@@ -506,13 +522,14 @@ pub(crate) fn evaluate(observation: &Observation, settings: &Settings) -> Result
             ensure!(
                 report.status.phase == Phase::Stopped
                     && report.joined
-                    && report.status.deleted_nodes == 3,
+                    && report.status.deleted_nodes == original_nodes.len(),
                 "native FM shutdown/join is not complete"
             );
             ensure!(
                 nodes.is_some_and(|nodes| nodes
                     .iter()
-                    .all(|node| matches!(node.outcome, CleanupState::Complete(_)))),
+                    .all(|node| !original_pods.contains(&node.pod_uid)
+                        || matches!(node.outcome, CleanupState::Complete(_)))),
                 "original backend process cleanup evidence is unavailable or incomplete"
             );
             for kind in [

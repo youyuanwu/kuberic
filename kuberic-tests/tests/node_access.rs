@@ -62,6 +62,12 @@ async fn every_lifetime_gets_exact_read_access_before_pods_and_pins_native_confi
         config.authority.as_ref().unwrap().pod_uid,
         cohort.bindings[0].pod_uid
     );
+    let mut pair = config.clone();
+    pair.schema_version = kuberic_node::Lifetime::DisposablePair as u32;
+    assert!(pair
+        .validate()
+        .unwrap_err()
+        .contains("authority configuration changed"));
     config.fm.identity.instance += 1;
     assert!(config
         .validate()

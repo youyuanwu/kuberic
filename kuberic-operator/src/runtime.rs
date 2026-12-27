@@ -37,6 +37,7 @@ pub struct Config {
 }
 
 struct Owner {
+    predecessor: Option<crate::NativeOwner>,
     name: String,
     uid: String,
     reconciler: Reconciler,
@@ -46,12 +47,44 @@ struct Owner {
 }
 
 pub struct Operator {
+    healthy_restart: bool,
+    repair_restart: RepairRecoveryPolicy,
+    disposable_pairs: bool,
     client: Client,
     config: Config,
     owners: Mutex<BTreeMap<String, Arc<Owner>>>,
     holder_id: uuid::Uuid,
     native_events: mpsc::UnboundedSender<ObjectRef<KubericSet>>,
     native_receiver: Mutex<Option<mpsc::UnboundedReceiver<ObjectRef<KubericSet>>>>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RepairRecoveryPolicy {
+    primary: bool,
+    secondary: bool,
+    pending_removal: bool,
+    pending_promotion: bool,
+    build: bool,
+    admission: bool,
+    activation: kuberic_fm::ActivationRecovery,
+}
+
+impl RepairRecoveryPolicy {
+    pub(crate) fn allows(self, recovery: &kuberic_fm::Recovery) -> bool {
+        if recovery.pending_removal.is_some() && recovery.primary_removed() {
+            self.pending_promotion
+        } else if recovery.pending_removal.is_some() {
+            self.pending_removal
+        } else if recovery.pending_build.is_some() {
+            self.build
+        } else if recovery.pending_admission.is_some() {
+            self.admission
+        } else if recovery.primary_removed() {
+            self.primary
+        } else {
+            self.secondary && recovery.removed.is_some()
+        }
+    }
 }
 
 impl Operator {
@@ -77,6 +110,9 @@ impl Operator {
         );
         let (native_events, native_receiver) = mpsc::unbounded_channel();
         Ok(Self {
+            disposable_pairs: false,
+            healthy_restart: false,
+            repair_restart: RepairRecoveryPolicy::default(),
             client,
             config,
             owners: Mutex::new(BTreeMap::new()),
@@ -84,6 +120,56 @@ impl Operator {
             native_events,
             native_receiver: Mutex::new(Some(native_receiver)),
         })
+    }
+
+    pub fn with_disposable_pairs(mut self) -> Self {
+        self.disposable_pairs = true;
+        self
+    }
+
+    pub fn with_healthy_restart(mut self) -> Self {
+        self.healthy_restart = true;
+        self
+    }
+
+    pub fn with_removed_secondary_restart(mut self) -> Self {
+        self.repair_restart.secondary = true;
+        self
+    }
+
+    pub fn with_removed_primary_restart(mut self) -> Self {
+        self.repair_restart.primary = true;
+        self
+    }
+
+    pub fn with_pending_removal_restart(mut self) -> Self {
+        self.repair_restart.pending_removal = true;
+        self
+    }
+
+    pub fn with_pending_promotion_restart(mut self) -> Self {
+        self.repair_restart.pending_promotion = true;
+        self
+    }
+
+    pub fn with_admission_restart(mut self) -> Self {
+        self.repair_restart.admission = true;
+        self
+    }
+
+    pub fn with_activation_restart(mut self) -> Self {
+        self.repair_restart.activation.original = true;
+        self.with_admission_restart()
+    }
+
+    pub fn with_promoted_activation_restart(mut self) -> Self {
+        self.repair_restart.activation.promoted = true;
+        self.with_admission_restart()
+    }
+
+    pub fn with_build_restart(mut self) -> Self {
+        self.repair_restart.build = true;
+        self
     }
 
     async fn owner(&self, set: &KubericSet) -> Result<Arc<Owner>> {
@@ -105,29 +191,64 @@ impl Operator {
         let listener = TcpListener::bind(SocketAddrV4::new(self.config.advertise_ip, 0)).await?;
         let events = self.native_events.clone();
         let object = ObjectRef::<KubericSet>::new(&set.name_any()).within(&self.config.namespace);
-        let fm = Arc::new(ProcessFm::with_discovery_listener_owner(
-            listener,
-            self.holder_id,
-            move || {
+        let fm = Arc::new(
+            ProcessFm::with_discovery_listener_owner(listener, self.holder_id, move || {
                 events
                     .send(object.clone())
                     .context("operator native event queue closed")
-            },
-        ));
-        let processes = Arc::new(PodProcesses::new(
-            self.client.clone(),
-            &self.config.namespace,
-        ));
+            })
+            .with_activation_restart(self.repair_restart.activation),
+        );
+        let processes = PodProcesses::new(self.client.clone(), &self.config.namespace);
+        let mut processes = if self.disposable_pairs && set.spec.disposable_pairs {
+            processes.with_disposable_pairs()
+        } else {
+            processes
+        };
+        let recovery = set.status.as_ref().filter(|s| {
+            self.healthy_restart
+                && self.disposable_pairs
+                && set.spec.disposable_pairs
+                && s.native_authority
+                    .as_ref()
+                    .zip(s.allocation.as_ref())
+                    .is_some_and(|(native, allocation)| {
+                        native.owner.instance == allocation.fm.instance
+                            && native.owner.generation == allocation.fm.generation
+                    })
+                && kuberic_api::restart_recovery(set).is_ok_and(|recovery| {
+                    s.phase == crate::ControllerPhase::Serving
+                        || (matches!(
+                            s.phase,
+                            crate::ControllerPhase::Restoring
+                                | crate::ControllerPhase::Reconfiguring
+                        ) && self.repair_restart.allows(&recovery))
+                })
+        });
+        if let Some(retired) = recovery
+            .and_then(|s| s.pair_retirement.as_ref())
+            .filter(|r| !r.vacated)
+        {
+            processes.retain_container(retired)?;
+        }
+        let processes = Arc::new(processes);
+        let predecessor = recovery
+            .and_then(|s| s.native_authority.as_ref())
+            .map(|a| a.owner.clone());
+        let seed = recovery.and_then(|s| s.allocation.as_ref()).map(|a| &a.fm);
         let reconciler = Reconciler::new(
             self.client.clone(),
             Settings {
                 namespace: self.config.namespace.clone(),
                 fm: FmAuthority {
-                    id: uuid::Uuid::new_v4().simple().to_string(),
-                    instance: 1,
+                    id: seed.map_or_else(
+                        || uuid::Uuid::new_v4().simple().to_string(),
+                        |fm| fm.id.clone(),
+                    ),
+                    instance: seed.map_or(1, |fm| fm.instance),
                     address: None,
                     service_uid: None,
-                    generation: 1,
+                    generation: seed.map_or(1, |fm| fm.generation),
                 },
                 node_port: self.config.node_port,
                 teardown_timeout_ms: self.config.teardown_timeout_ms,
@@ -136,6 +257,7 @@ impl Operator {
             processes.clone(),
         )?;
         let owner = Arc::new(Owner {
+            predecessor,
             name: set.name_any(),
             uid: uid.clone(),
             reconciler,
@@ -156,6 +278,15 @@ impl Operator {
             return Ok(Action::await_change());
         }
         let owner = self.owner(&current).await?;
+        if let Some(predecessor) = &owner.predecessor {
+            if owner.fm.allocation().await?.is_none() {
+                owner
+                    .reconciler
+                    .claim_recovery(&current, predecessor, self.repair_restart)
+                    .await?;
+                return Ok(Action::requeue(Duration::from_millis(10)));
+            }
+        }
         let outcome = if current
             .status
             .as_ref()
@@ -224,9 +355,11 @@ impl Operator {
         if !native.joined || native.status.phase != kuberic_fm::Phase::Stopped {
             return Ok(());
         }
+        let exit = owner.processes.pair_exit().await?;
         ensure!(
             native.status.error.is_none()
-                && native.status.deleted_nodes == native.cohort.bindings.len(),
+                && native.status.deleted_nodes + usize::from(exit.is_some())
+                    == native.cohort.bindings.len(),
             "native FM joined without original deletion acknowledgements"
         );
         let reports = owner.processes.reports(&native.cohort).await?;
@@ -314,7 +447,7 @@ impl Operator {
             "{}",
             serde_json::json!({
                 "event": "operator_started", "namespace": self.config.namespace,
-                "restart_recovery": false
+                "restart_recovery": self.healthy_restart
             })
         );
         let receiver = self

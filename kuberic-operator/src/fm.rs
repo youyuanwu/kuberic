@@ -63,6 +63,20 @@ impl FmObservation {
 
 #[async_trait]
 pub trait FmApi: Send + Sync {
+    async fn pair_event(
+        &self,
+        _cohort: &FrozenCohort,
+        _event: kuberic_fm::PairEvent,
+    ) -> Result<()> {
+        bail!("FM does not support pair events")
+    }
+    async fn bind_pair(
+        &self,
+        _cohort: &FrozenCohort,
+        _assignment: &kuberic_fm::PairReplacement,
+    ) -> Result<()> {
+        bail!("FM does not support replacement bindings")
+    }
     fn holder_id(&self) -> String;
     /// Pin the first observed owner per UID; re-reading cannot adopt a newer term.
     async fn owner_scope(
@@ -76,6 +90,14 @@ pub trait FmApi: Send + Sync {
     async fn allocation(&self) -> Result<Option<Allocation>>;
     async fn observe(&self) -> Result<Option<FmObservation>>;
     async fn start(&self, cohort: &FrozenCohort) -> Result<()>;
+    async fn recover(
+        &self,
+        _cohort: &FrozenCohort,
+        _owner: &crate::NativeOwner,
+        _recovery: kuberic_fm::Recovery,
+    ) -> Result<()> {
+        bail!("native recovery is not enabled for this backend")
+    }
     async fn propose_switchover(
         &self,
         cohort: &FrozenCohort,
@@ -90,6 +112,8 @@ pub trait FmApi: Send + Sync {
 }
 
 struct Session {
+    events: mpsc::Sender<Result<kuberic_fm::PairEvent>>,
+    queued: Option<kuberic_fm::PairEvent>,
     listener_address: SocketAddrV4,
     cohort: FrozenCohort,
     status: watch::Receiver<Status>,
@@ -125,6 +149,7 @@ impl ReservedListener {
 /// join this owner; dropping an observer is not a physical cleanup receipt.
 #[must_use]
 pub struct ProcessFm {
+    resume_activation: kuberic_fm::ActivationRecovery,
     admission: BackendAdmission,
     session: Mutex<Option<Session>>,
     listener: Mutex<Option<ReservedListener>>,
@@ -141,12 +166,21 @@ impl Default for ProcessFm {
 impl ProcessFm {
     pub fn new() -> Self {
         Self {
+            resume_activation: Default::default(),
             admission: BackendAdmission::default(),
             session: Mutex::new(None),
             listener: Mutex::new(None),
             holder_id: uuid::Uuid::new_v4(),
             notify: std::sync::Arc::new(|| Ok(())),
         }
+    }
+
+    pub(crate) fn with_activation_restart(
+        mut self,
+        policy: kuberic_fm::ActivationRecovery,
+    ) -> Self {
+        self.resume_activation = policy;
+        self
     }
 
     pub fn with_listener(listener: impl Into<ListenerBinding>) -> Self {
@@ -237,6 +271,47 @@ impl ProcessFm {
 
 #[async_trait]
 impl FmApi for ProcessFm {
+    async fn pair_event(&self, cohort: &FrozenCohort, event: kuberic_fm::PairEvent) -> Result<()> {
+        let mut guard = self.session.lock().await;
+        let session = guard.as_mut().context("missing pair session")?;
+        ensure!(
+            cohort.allocation.spec.disposable_pairs
+                && &session.cohort == cohort
+                && session.failure.is_none(),
+            "foreign pair session"
+        );
+        if session.queued.as_ref() == Some(&event) {
+            return Ok(());
+        }
+        ensure!(
+            session.pending_native.is_none(),
+            crate::StaleObservation::Premise
+        );
+        session
+            .events
+            .try_send(Ok(event.clone()))
+            .map_err(|_| crate::StaleObservation::Premise)?;
+        session.queued = Some(event);
+        Ok(())
+    }
+
+    async fn bind_pair(
+        &self,
+        cohort: &FrozenCohort,
+        assignment: &kuberic_fm::PairReplacement,
+    ) -> Result<()> {
+        let mut guard = self.session.lock().await;
+        let session = guard.as_mut().context("missing pair session")?;
+        ensure!(
+            session.status.borrow().pair_replacement.as_ref() == Some(assignment)
+                && session.failure.is_none(),
+            "FM assignment is no longer current"
+        );
+        crate::pairs::validate_rebind(&session.cohort, cohort, assignment)?;
+        session.cohort = cohort.clone();
+        Ok(())
+    }
+
     async fn owner_scope(
         &self,
         uid: &str,
@@ -320,6 +395,10 @@ impl FmApi for ProcessFm {
         let mut status = session
             .pending_native
             .as_ref()
+            // Do not expose a replayed result until its parent CAS is accepted.
+            .filter(|work| {
+                !work.proposal.is_replayed_admission() && work.proposal.replayed_removal().is_none()
+            })
             .map(|work| work.proposal.status().clone())
             .unwrap_or_else(|| session.status.borrow().clone());
         if let Some(error) = &session.failure {
@@ -492,6 +571,34 @@ impl FmApi for ProcessFm {
     }
 
     async fn start(&self, cohort: &FrozenCohort) -> Result<()> {
+        self.launch(cohort, None).await
+    }
+
+    async fn recover(
+        &self,
+        cohort: &FrozenCohort,
+        owner: &crate::NativeOwner,
+        recovery: kuberic_fm::Recovery,
+    ) -> Result<()> {
+        ensure!(
+            owner.holder_id == self.holder_id()
+                && kuberic_api::successor_of(owner, &cohort.allocation.fm),
+            "recovery requires this holder's exact successor term"
+        );
+        self.launch(cohort, Some((owner, recovery))).await
+    }
+
+    async fn invalidate(&self, cohort: &FrozenCohort, reason: &str) -> Result<()> {
+        self.invalidate_session(cohort, reason).await
+    }
+}
+
+impl ProcessFm {
+    async fn launch(
+        &self,
+        cohort: &FrozenCohort,
+        takeover: Option<(&crate::NativeOwner, kuberic_fm::Recovery)>,
+    ) -> Result<()> {
         self.admission.require(&cohort.allocation).await?;
         let mut session = self.session.lock().await;
         if let Some(existing) = session.as_ref() {
@@ -513,7 +620,15 @@ impl FmApi for ProcessFm {
             );
             return Ok(());
         }
-        let config = cohort.fm_config()?;
+        let mut config = cohort.fm_config()?;
+        let recovery = if let Some((owner, recovery)) = takeover {
+            config.fm.identity.instance = owner.instance;
+            config.fm.generation = owner.generation;
+            recovery.validate(&config)?;
+            Some(recovery)
+        } else {
+            None
+        };
         let mut reserved = self.listener.lock().await;
         let listener = match reserved.as_ref() {
             Some(ReservedListener::Native(listener)) => {
@@ -539,11 +654,16 @@ impl FmApi for ProcessFm {
         };
         drop(reserved);
         let listener_address = listener.local_addr()?;
-        let (status, observed) = watch::channel(State::new(config.clone())?.status());
+        let mut initial = State::new(config.clone())?.status();
+        if recovery.is_some() {
+            initial.phase = Phase::Recovering;
+        }
+        let (status, observed) = watch::channel(initial);
         let (shutdown, stopped) = oneshot::channel();
         let (invalidation, invalidated) = oneshot::channel();
         let (switchover, requests) = mpsc::channel(1);
         let (work, native_work) = mpsc::channel(1);
+        let (events, pair_events) = mpsc::channel(1);
         let notify = self.notify.clone();
         let task = tokio::spawn(kuberic_fm::run_controlled(
             config,
@@ -560,6 +680,13 @@ impl FmApi for ProcessFm {
             },
             requests,
             kuberic_fm::NativeControl {
+                resume_activation: self.resume_activation,
+                recovery,
+                pair_events: cohort
+                    .allocation
+                    .spec
+                    .disposable_pairs
+                    .then_some(pair_events),
                 work,
                 notify: notify.clone(),
             },
@@ -569,6 +696,8 @@ impl FmApi for ProcessFm {
             },
         ));
         *session = Some(Session {
+            events,
+            queued: None,
             listener_address,
             cohort: cohort.clone(),
             status: observed,
@@ -585,7 +714,7 @@ impl FmApi for ProcessFm {
         Ok(())
     }
 
-    async fn invalidate(&self, cohort: &FrozenCohort, reason: &str) -> Result<()> {
+    async fn invalidate_session(&self, cohort: &FrozenCohort, reason: &str) -> Result<()> {
         let mut session = self.session.lock().await;
         let Some(session) = session.as_mut() else {
             return Ok(());

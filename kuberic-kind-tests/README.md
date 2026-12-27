@@ -26,7 +26,13 @@ Nested Cargo builds use `target/kind-fixtures`, or `$CARGO_TARGET_DIR/kind-fixtu
 when an explicit target directory is set, separate from the outer test
 runner's lock. Image staging uses that same target root. Only staged executables and sample manifests enter Docker's
 build context. Each scenario gets its own namespace, service account, Role,
-RoleBinding and non-restarting driver Job. Successful namespaces are deleted.
+RoleBinding and non-restarting driver Job. Successful lifecycle namespaces
+are deleted. The [late removal](#restart-during-the-final-secondary-removal-callback),
+[active-copy](#restart-during-active-copy),
+[role change](#restart-during-primary-role-change),
+[late promotion](#restart-during-the-final-promotion-callback) and
+[late admission](#restart-during-the-final-admission-callback) refusal tests
+retain their blocked sets until the owned cluster is deleted.
 The default kubeconfig, existing clusters and mismatched ownership receipts
 are rejected; Kubernetes commands always specify kubeconfig and context.
 
@@ -49,6 +55,214 @@ just kind-diagnostics
 `just kind-images` and `just kind-install` expose image preparation and CRD
 installation separately for debugging. CI runs the real-cluster journeys and
 always attempts owned-cluster deletion.
+
+## Disposable pair qualification
+
+With the owned cluster and environment above, run just this journey with:
+
+```sh
+cargo test --locked -p kuberic-kind-tests --test kind disposable_pairs -- --ignored --nocapture
+```
+
+The test explicitly enables the experimental operator flag and the set's
+`disposablePairs` field. It checks scoped Node credentials, kills the Primary
+application, waits for replacement and full native membership, then kills
+the next Primary's RA host. Each cycle requires a different Pod UID,
+ConfigMap UID and IP, unchanged survivors and operator, and preserved reads
+and continuing writes through the client ClusterIP. The rebuilt replica
+becomes Primary on the second cycle. Final cleanup is matched to the last
+cohort, not the original Pod names. Only the host injects faults; the driver
+has no workload mutation privileges.
+
+## Healthy FM restart
+
+```sh
+cargo test --locked -p kuberic-kind-tests --test kind fm_restart -- --ignored --nocapture --test-threads=1
+```
+
+Only these journeys enable the additional experimental healthy restart flag.
+After an acknowledged write the host verifies the sole operator's executable
+and kills its process. The Deployment container restarts in the same Pod.
+The driver requires a new holder, FM instance and control generation, with
+the pre-restart membership, Primary, replica epoch and endpoint unchanged.
+The host checks all three Node sessions, application PIDs and runtime roots,
+including completion of the new generation uploads. The driver reads and
+writes through the Service and verifies final cleanup. The host requires
+exactly one operator restart. `healthy_fm_restart` restarts before both
+fault cycles. The two repaired cases first crash a Primary or Secondary
+application and wait for a replacement at a new IP. They restart the
+operator, then crash the current Primary's RA host and require a second
+repair. In the Secondary case the rebuilt member must become Primary.
+
+## Restart with two survivors
+
+`removed_secondary_fm_restart` and `removed_primary_fm_restart` enable
+only the corresponding removal flag in addition to healthy restart. The
+host temporarily withholds deletion permission for the operator's Pod rule
+in the test namespace. Once the removal commits, it checks both surviving
+processes and, for Primary loss, native failover completion. It kills the
+operator and restores the normal Role. The driver checks the retirement,
+two-member configuration, successor term and single admission epoch. The
+host compares survivor PIDs, runtime roots, roles and endpoints. A subsequent
+Primary host crash must promote the rebuilt member without losing writes.
+
+## Restart during the Secondary removal status commit
+
+`pending_removal_fm_restart` leaves Pod deletion enabled. A scoped admission
+policy rejects the original operator's two-voter status write. The host
+waits for that rejection and checks the native removal epoch on both
+survivors before killing the operator. The driver requires the original
+three-voter loss intent until the successor commits the two voters with
+the same retained predecessor and no replacement. Normal repair must then
+preserve the Primary endpoint and writes, and the rebuilt member must
+take over after a subsequent Primary crash.
+
+## Offline reply checks
+
+The active-copy, late-removal, late-promotion and both late-admission
+journeys require a single [offline reply observation](../docs/replica-manager/validation.md#reply-retirement-review)
+on the original Primary session after the callback returns. Check the
+kind, old FM instance and generation, current replica epoch and operation.
+No other Node may report one. The unfinished Primary role change is the
+negative control: no successful result exists even after callback release.
+All of these journeys still require refusal, not a new delivery.
+
+## Restart during the final Secondary removal callback
+
+`late_removal_fm_restart` holds the original Primary's current-configuration
+update at `End` after the surviving Secondary has acknowledged activation.
+Unlike the status-commit case, neither status writes nor Pod deletion are
+restricted. Kill the operator before the native reply. Verify direct writes
+at the two-voter epoch while the callback is held and after recovery blocks.
+Only the surviving Secondary must apply both writes and join generation two.
+
+The Primary completes with one matching successful reply still queued on
+generation one. Require disabled routing, the original three-voter parent
+and accepted loss, the failed Pod and ConfigMap with their original UIDs,
+and no replacement, new election or repeated activation.
+
+## Restart during the promotion status commit
+
+`pending_promotion_fm_restart` rejects the original operator's first
+two-voter status write after Primary loss. Both survivors must have
+completed the native swap while the parent still names the failed Primary.
+The driver checks the original loss, old endpoint and disabled Service,
+then requires the successor to commit the nominated Primary and removal
+epoch before replacement. The host compares the promoted endpoint, both
+progress samples and `GetLSN` counts across restart and repair. A second
+Primary crash must promote the rebuilt member and preserve writes.
+
+## Restart during Primary role change
+
+`active_promotion_fm_restart` enables pending-promotion recovery without
+rejecting any status writes. Before crashing the Primary, the host arms
+the original candidate's application role barrier. The RA already reports
+Primary at `Catchup`. The host restarts the operator there and releases
+the callback only after the original FM disconnects and the successor
+enters `Recovering` with client routing disabled.
+
+Both survivors must remain at generation one. Check the retained election
+progress, process identities and counts of `GetLSN`, `Activate` and
+`AddReplica` submissions. Require `Blocked` with the missing candidate
+identified, the three original voters, pending loss and failed Pod still
+retained. Once the candidate reaches `Deactivate`, a direct Pod read must
+return the acknowledged value with `write=ReconfigurationPending`. A
+direct write must return `ERR NotPrimary` and leave the next read unchanged.
+Do not remove finalizers to simulate successful teardown.
+
+## Restart during the final promotion callback
+
+`late_promotion_fm_restart` holds the candidate's actual current-configuration
+update at `End`. The other survivor must have completed activation, and the
+candidate must have received its acknowledgement. After takeover starts,
+the candidate still permits direct reads but must reject a write while the
+callback is held.
+
+After release, require both native swaps to be `Complete`, one matching
+successful `DoReconfigurationReply` queued at the generation-one candidate,
+and generation two only on the Secondary. Check that `Blocked` retains the
+original loss and failed Pod with routing disabled. A direct write to the
+new Primary must now commit, read back and reach the surviving Secondary.
+This qualifies a **control-plane refusal with a live writer**, not recovery.
+
+## Restart during active copy
+
+`active_copy_fm_restart` uses the build-restart flag but expects a safe
+refusal. The host holds the sample Primary's copy-state stream, crashes a
+Secondary and waits for the new Idle's actual build. It kills the operator
+and releases the stream only after the original FM disconnects and the
+successor withdraws routing. The original copy must finish with exactly one
+unsent reply. The host compares process identities, roles, epochs and
+`AddReplica` submission counts, and checks that only the Idle and surviving
+Secondary completed the new generation handshake.
+
+This journey waits for the recovery deadline. The driver requires `Blocked`
+with the missing Primary identified and the original two-member authority
+intact. It does not remove finalizers or claim normal teardown. Run
+`just delete-kind-cluster` after qualification to dispose of the namespace
+and its processes.
+
+## Restart after build completion
+
+`build_fm_restart` rejects only the original operator's `admitRepair`
+status write with a temporary policy scoped to the sample set. The host
+waits for that rejection, proving the old FM received the native build
+reply, then kills the operator. The new FM has no copy of that reply.
+The host checks the same processes, endpoints and replica identities
+before and after restart, with just one epoch increment and the bound
+Idle becoming Secondary. The driver verifies promotion and further writes
+after another Primary crash. This does not simulate loss during active copy
+or a reply still queued at the Node.
+
+## Restart during Secondary activation
+
+`activation_fm_restart` holds the Primary's copy-state stream just long
+enough to arm the new Idle's `local-secondary-role` barrier. After copy
+finishes, the host requires `admitRepair`, a held application callback,
+one acknowledgement at the Primary and a completed surviving Secondary.
+It kills the operator, waits for generation two on the Primary and disabled
+client routing, then releases the callback.
+
+`promoted_activation_fm_restart` arms the first candidate's copy-state
+barrier before crashing the original Primary. After promotion it holds
+the replacement's role callback as above. The host requires the same
+promoted endpoint, completed swap and election progress across restart.
+
+Both journeys require the same three processes, one accepted FM activation
+replay on the Primary and no new `GetLSN` or `AddReplica` submissions.
+Only the replacement may receive another `Activate`, and it must receive
+one in the successor generation. The native retry timer can produce more
+than one peer delivery. The Primary must finish with both acknowledgements
+at the original admission epoch. The driver verifies promotion of the
+replacement after the next Primary crash, data continuity, writes and teardown.
+
+## Restart during the final admission callback
+
+`late_admission_fm_restart` and `promoted_late_admission_fm_restart`
+interrupt the original and promoted Primary respectively. Hold copy until
+the replacement is bound, then arm the Primary's current-configuration
+barrier and release copy. Kill the operator only at `End` with both
+activation acknowledgements and two completed Secondaries.
+
+Require direct writes to commit both while the callback is held and
+after recovery blocks. Check the applied LSN for **both** the original
+Secondary and bound replacement. Only those two Nodes join generation
+two. One matching `DoReconfigurationReply` remains queued on the original
+Primary session. The disabled Service, two-voter parent, `admitRepair`
+and bindings must survive without another build, activation or election.
+
+## Restart during the admission status commit
+
+`admission_fm_restart` uses a temporary `ValidatingAdmissionPolicy` and
+binding restricted to the test namespace and sample set. They reject the
+first operator's final repair status update, not its `admitRepair` intent
+or the next owner's writes. The host waits for the rejection before killing
+the operator. The driver requires unchanged bindings and two-member
+authority with the original intent until the successor commits the exact
+target. The host compares all three processes, roles, endpoints and epochs
+across restart. The rebuilt member must then survive another Primary crash,
+become Primary and serve further writes. The host removes the policy and
+binding after the scenario.
 
 ## What is exercised
 

@@ -5,31 +5,69 @@ use fube_node::control::wire;
 use fube_ra::protocol::*;
 use fubst::serde::ObjectArray;
 use furpc::{Body, Message};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::native::{NativeDecision, NativeOutcome, NativeProposal};
 use crate::{
-    AcceptedIntent, AuthorityProjection, CompletedConfiguration, Config, PredecessorReplica,
-    RepairIntent, ReplicaIdentity,
+    AcceptedIntent, AuthorityProjection, CompletedConfiguration, Config, PairReplacement,
+    PredecessorReplica, RepairIntent, ReplicaIdentity,
 };
 
 const REPLAY_HISTORY: usize = 32;
+
+pub(crate) fn repair_target(placement: &crate::Placement, service: &Service) -> Result<Replica> {
+    Ok(Replica {
+        node: placement.identity.native().map_err(anyhow::Error::msg)?,
+        id: placement.replica_id,
+        instance: placement.replica_instance,
+        current_role: NativeReplicaRole::Idle,
+        state: NativeReplicaState::InBuild,
+        up: true,
+        first_lsn: -1,
+        last_lsn: -1,
+        version: service.version.clone(),
+        ..Replica::default()
+    })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
     Bootstrap,
+    Recovering,
     Creating,
     Building,
     Configuring,
+    AwaitingTermination,
     Reconfiguring,
     Switching,
     Restoring,
     Serving,
+    Degraded,
     Deleting,
     AwaitingNodeShutdown,
     Stopped,
     ControlUnknown,
+}
+
+/// A trusted process owner's attestation, never inferred from a native report or EOF.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PairTermination {
+    pub deployment: String,
+    pub partition: String,
+    pub placement: crate::Placement,
+    pub configuration_epoch: i64,
+    pub host_pid: u32,
+    pub application_pid: u32,
+}
+
+#[derive(Clone)]
+struct PairLoss {
+    node: usize,
+    unit: FailoverUnit,
+    report: Option<ReplicaUp>,
+    termination: Option<PairTermination>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -44,6 +82,8 @@ pub struct Status {
     pub replication_endpoint: Option<String>,
     pub error: Option<String>,
     pub restoring_node_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pair_replacement: Option<PairReplacement>,
     pub switchover: Option<Switchover>,
     pub completed_configuration: Option<CompletedConfiguration>,
 }
@@ -104,7 +144,16 @@ pub struct AppHostLossProposal {
     reconfiguration: Reconfiguration,
 }
 
-/// Final loss-reconfiguration evidence and an unaccepted fresh repair allocation.
+#[derive(Clone, Debug, PartialEq)]
+enum LossCompletion {
+    Application {
+        report: ReplicaUp,
+        repair: Box<Repair>,
+    },
+    Pair(PairTermination),
+}
+
+/// Final loss evidence. Only a surviving fixed Node can repair an application in place.
 #[derive(Clone, Debug, PartialEq)]
 #[must_use]
 pub struct AppHostLossCompletionProposal {
@@ -112,8 +161,7 @@ pub struct AppHostLossCompletionProposal {
     baseline: ConfigurationReply,
     configuration: DoReconfiguration,
     reconfiguration: Reconfiguration,
-    report: ReplicaUp,
-    repair: Repair,
+    loss: LossCompletion,
     completion: Outbound,
     reply: ConfigurationReply,
 }
@@ -185,6 +233,7 @@ enum LifecycleCompletion {
 #[derive(Clone, Debug, PartialEq)]
 #[must_use]
 pub struct ObservationProposal {
+    source: NodeInstance,
     authority: ProposalAuthority,
     observation: Outbound,
     decision: ObservationDecision,
@@ -197,11 +246,47 @@ enum ObservationDecision {
     NodeUp(Box<NodeUp>),
     Bootstrap,
     AppHostLoss(Box<AppHostLossProposal>),
+    PairReport(Box<ReplicaUp>),
     CandidateChange(Box<CandidateChangeProposal>),
     SwitchoverCompletion(Box<SwitchoverCompletionProposal>),
     AdmissionCompletion(Box<AdmissionCompletionProposal>),
     AppHostLossCompletion(Box<AppHostLossCompletionProposal>),
     LifecycleCompletion(Box<LifecycleCompletionProposal>),
+}
+
+impl NativeProposal {
+    pub fn removed_pair(&self) -> Option<crate::RemovedPair> {
+        let NativeDecision::Observation(observation) = &self.decision else {
+            return None;
+        };
+        let ObservationDecision::AppHostLossCompletion(completion) = &observation.decision else {
+            return None;
+        };
+        let LossCompletion::Pair(termination) = &completion.loss else {
+            return None;
+        };
+        crate::RemovedPair::from_request(termination, &completion.configuration)
+    }
+}
+
+impl crate::RemovedPair {
+    fn from_request(termination: &PairTermination, request: &DoReconfiguration) -> Option<Self> {
+        let placement = &termination.placement;
+        let node = placement.identity.native().ok()?;
+        let replica = request.configuration.replicas.0.iter().find(|r| {
+            r.previous_role.is_active()
+                && r.current_role == NativeReplicaRole::None
+                && r.node == node
+                && r.id == placement.replica_id
+                && r.instance == placement.replica_instance
+        })?;
+        Some(Self {
+            termination: termination.clone(),
+            replication_endpoint: replica.replication_endpoint.clone(),
+            service_endpoint: (replica.previous_role == NativeReplicaRole::Primary)
+                .then(|| replica.service_endpoint.clone()),
+        })
+    }
 }
 
 /// A shutdown decision frozen against completed Serving membership.
@@ -286,16 +371,27 @@ struct CandidateChange {
 struct Repair {
     node: usize,
     target: Replica,
-    deleted: bool,
+    predecessor: RepairPredecessor,
     built: Option<AddReplicaReply>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum RepairPredecessor {
+    PendingDelete,
+    Deleted,
+    Terminated {
+        assignment: Box<PairReplacement>,
+        started: Duration,
+    },
 }
 
 #[derive(Clone)]
 pub struct State {
     config: Config,
+    lifetime: crate::Lifetime,
     primary: usize,
     initial: AddPrimary,
-    node_up: Vec<Option<NodeUp>>,
+    node_up: Vec<Option<NodeDescription>>,
     bootstrapped: [bool; 3],
     primary_reply: Option<AddPrimaryReply>,
     builds: Vec<AddReplicaReply>,
@@ -303,6 +399,7 @@ pub struct State {
     configured: Option<ConfigurationReply>,
     reconfiguration: Option<Reconfiguration>,
     losses: Vec<Option<ReplicaUp>>,
+    pair_loss: Option<PairLoss>,
     retired_losses: VecDeque<(usize, ReplicaUp)>,
     identities: Vec<(i64, i64)>,
     repair: Option<Repair>,
@@ -357,6 +454,8 @@ impl State {
             .map(|node| (node.replica_id, node.replica_instance))
             .collect();
         Ok(Self {
+            lifetime: crate::Lifetime::from_schema(config.schema_version)
+                .map_err(anyhow::Error::msg)?,
             config,
             primary,
             initial,
@@ -368,6 +467,7 @@ impl State {
             configured: None,
             reconfiguration: None,
             losses: vec![None; 3],
+            pair_loss: None,
             retired_losses: VecDeque::new(),
             identities,
             repair: None,
@@ -384,16 +484,150 @@ impl State {
         })
     }
 
+    fn restore_nodes(
+        &self,
+        recovery: &crate::Recovery,
+        descriptions: Vec<Option<NodeDescription>>,
+    ) -> Result<Self> {
+        let completed = &recovery.expected;
+        ensure!(
+            self.phase() == Phase::Bootstrap
+                && descriptions.len() == 3
+                && descriptions
+                    .iter()
+                    .zip(&self.config.nodes)
+                    .all(|(d, n)| d.is_some()
+                        == (recovery.pending_build.is_some()
+                            || completed.members.contains_key(&n.identity.id))),
+            "not a fresh recovery session"
+        );
+        let mut recovered = self.clone();
+        recovered.primary = self
+            .config
+            .nodes
+            .iter()
+            .position(|node| node.identity.id == completed.primary_node_id)
+            .context("missing committed Primary")?;
+        recovered.bootstrapped = std::array::from_fn(|index| descriptions[index].is_some());
+        recovered.node_up = descriptions;
+        Ok(recovered)
+    }
+
+    pub(crate) fn restored_build(
+        &self,
+        recovery: &crate::Recovery,
+        descriptions: Vec<Option<NodeDescription>>,
+        replay: crate::recovery::BuildReplay,
+        message: &Message,
+    ) -> Result<Self> {
+        let mut recovered = self.restore_nodes(recovery, descriptions)?;
+        ensure!(
+            recovered.native_action(recovered.primary, message)? == "AddReplicaReply",
+            "missing build replay"
+        );
+        let (reply, owner) = decode_add_replica_reply(message)?;
+        ensure!(
+            owner == Owner::Fm && reply == replay.expected,
+            "build reply differs from Idle inventory"
+        );
+        recovered.configured = Some(replay.baseline);
+        recovered.repair = Some(Repair {
+            node: replay.node,
+            target: replay.request.replica,
+            predecessor: RepairPredecessor::Terminated {
+                assignment: recovery
+                    .pending_build
+                    .clone()
+                    .context("missing build assignment")?,
+                started: self.now,
+            },
+            built: Some(reply),
+        });
+        ensure!(
+            recovered.completed_configuration().as_ref() == Some(&recovery.expected),
+            "build replay changed the committed voters"
+        );
+        recovered.record_completion(recovered.primary, "AddReplicaReply", message);
+        Ok(recovered)
+    }
+
+    pub(crate) fn restored_configuration(
+        &self,
+        recovery: &crate::Recovery,
+        descriptions: Vec<Option<NodeDescription>>,
+        replay: crate::recovery::Replay,
+        message: &Message,
+    ) -> Result<Self> {
+        let mut recovered = self.restore_nodes(recovery, descriptions)?;
+        ensure!(
+            recovered.native_action(recovered.primary, message)? == "DoReconfigurationReply",
+            "missing configuration replay"
+        );
+        let (reply, owner) = decode_do_reconfiguration_reply(message)?;
+        let crate::recovery::Replay {
+            request,
+            mut expected,
+        } = replay;
+        if let Some(removed) = &recovery.removed {
+            let node = recovered
+                .node_up
+                .iter()
+                .position(Option::is_none)
+                .context("missing removed slot")?;
+            let mut unit = expected.unit.clone();
+            unit.current = request.configuration.unit.previous;
+            recovered.pair_loss = Some(PairLoss {
+                node,
+                unit,
+                report: None,
+                termination: Some(removed.termination.clone()),
+            });
+            recovered.disconnected[node] = true;
+        }
+        if recovery.primary_removed() {
+            // LFUM omits progress. Only the retained final failover reply
+            // supplies it; never use these samples to select a Primary.
+            for (stable, actual) in expected.replicas.0.iter_mut().zip(&reply.replicas.0) {
+                ensure!(
+                    actual.first_lsn >= 0 && actual.last_lsn >= 0,
+                    "failover replay omitted native progress"
+                );
+                stable.first_lsn = actual.first_lsn;
+                stable.last_lsn = actual.last_lsn;
+            }
+        }
+        ensure!(
+            owner == Owner::Fm && reply == expected,
+            "replayed configuration differs from stable inventory"
+        );
+        recovered.configuration = Some(request);
+        recovered.configured = Some(reply);
+        ensure!(
+            recovered.completed_configuration().as_ref() == Some(&recovery.expected),
+            "replayed configuration differs from committed membership"
+        );
+        recovered.record_completion(recovered.primary, "DoReconfigurationReply", message);
+        Ok(recovered)
+    }
+
     pub fn phase(&self) -> Phase {
         if self.error.is_some() {
             Phase::ControlUnknown
         } else if self.stopping_at.is_some() {
             if self.disconnected.iter().all(|closed| *closed) {
                 Phase::Stopped
-            } else if self.deleted.iter().all(|deleted| *deleted) {
+            } else if (0..3).all(|node| self.deleted[node] || self.terminated(node)) {
                 Phase::AwaitingNodeShutdown
             } else {
                 Phase::Deleting
+            }
+        } else if let Some(loss) = &self.pair_loss {
+            if loss.termination.is_none() {
+                Phase::AwaitingTermination
+            } else if self.reconfiguration.is_some() {
+                Phase::Reconfiguring
+            } else {
+                Phase::Degraded
             }
         } else if self.switchover.as_ref().is_some_and(|swap| !swap.completed) {
             Phase::Switching
@@ -403,14 +637,14 @@ impl State {
             Phase::Restoring
         } else if !self.bootstrapped.iter().all(|ready| *ready) {
             Phase::Bootstrap
+        } else if self.configured.is_some() {
+            Phase::Serving
         } else if self.primary_reply.is_none() {
             Phase::Creating
         } else if self.builds.len() != 2 {
             Phase::Building
-        } else if self.configured.is_none() {
-            Phase::Configuring
         } else {
-            Phase::Serving
+            Phase::Configuring
         }
     }
 
@@ -424,7 +658,10 @@ impl State {
                         .expect("validated node identity")
             })
         });
-        let serving = matches!(self.phase(), Phase::Serving | Phase::Restoring);
+        let serving = matches!(
+            self.phase(),
+            Phase::Serving | Phase::Restoring | Phase::Degraded
+        );
         let completed_configuration = self.completed_configuration();
         Status {
             deployment: self.config.deployment.clone(),
@@ -442,10 +679,12 @@ impl State {
                 .filter(|_| serving)
                 .map(|replica| replica.replication_endpoint.clone()),
             error: self.error.clone(),
+            pair_replacement: self.replacement().cloned(),
             restoring_node_id: self
                 .repair
                 .as_ref()
                 .map(|repair| repair.node)
+                .or_else(|| self.pair_loss.as_ref().map(|loss| loss.node))
                 .or(match self.reconfiguration {
                     Some(Reconfiguration::RemoveSecondary(node)) => Some(node),
                     _ => None,
@@ -550,7 +789,29 @@ impl State {
                     replica_id: repair.target.id,
                     replica_instance: repair.target.instance,
                 }),
-                predecessor_deleted: allocated.is_some_and(|repair| repair.deleted),
+                predecessor_deleted: allocated
+                    .is_some_and(|repair| repair.predecessor == RepairPredecessor::Deleted),
+            })
+        });
+        let repair = repair.or_else(|| {
+            let replacement = self.replacement();
+            let termination = replacement
+                .map(|pair| &pair.predecessor)
+                .or_else(|| self.pair_loss.as_ref()?.termination.as_ref())?;
+            Some(RepairIntent {
+                node_id: termination.placement.identity.id.clone(),
+                predecessor: PredecessorReplica {
+                    identity: ReplicaIdentity {
+                        replica_id: termination.placement.replica_id,
+                        replica_instance: termination.placement.replica_instance,
+                    },
+                    configuration_epoch: termination.configuration_epoch,
+                },
+                successor: replacement.map(|pair| ReplicaIdentity {
+                    replica_id: pair.replacement.replica_id,
+                    replica_instance: pair.replacement.replica_instance,
+                }),
+                predecessor_deleted: false,
             })
         });
         AuthorityProjection {
@@ -563,12 +824,24 @@ impl State {
     fn native_proposal(
         &self,
         serial: u64,
-        decision: NativeDecision,
+        mut decision: NativeDecision,
         now: Duration,
     ) -> Result<NativeProposal> {
         let mut prospective = self.clone();
         let outcome = prospective.accept_native_decision(decision.clone(), now)?;
         drop(outcome);
+        // Stable survivor inventories omit the dropped replica. Freeze its
+        // original endpoints from the validated request, never from the winner.
+        if let NativeDecision::Pair(crate::PairEvent::Terminated(receipt), replay) = &mut decision {
+            let request = prospective
+                .configuration
+                .as_ref()
+                .context("missing loss request")?;
+            *replay = Some(Box::new(
+                crate::RemovedPair::from_request(receipt, request)
+                    .context("loss request omitted the predecessor")?,
+            ));
+        }
         let deletion_receipt = self
             .deleted
             .iter()
@@ -596,6 +869,15 @@ impl State {
                 self.native_proposal(serial, NativeDecision::Operation(Box::new(proposal)), now)
             })
             .transpose()
+    }
+
+    pub fn propose_native_pair(
+        &self,
+        serial: u64,
+        event: crate::PairEvent,
+        now: Duration,
+    ) -> Result<NativeProposal> {
+        self.native_proposal(serial, NativeDecision::Pair(event, None), now)
     }
 
     pub fn propose_native_observation(
@@ -642,6 +924,29 @@ impl State {
         now: Duration,
     ) -> Result<NativeOutcome> {
         match decision {
+            NativeDecision::ReplayedAdmission | NativeDecision::ReplayedRemoval(_) => {
+                bail!("configuration replay belongs to the recovery barrier")
+            }
+            NativeDecision::Pair(event, _) => {
+                self.validate_time(now)?;
+                self.clock(now)?;
+                match event {
+                    crate::PairEvent::Terminated(receipt) => {
+                        self.confirm_pair_termination(receipt)?;
+                    }
+                    crate::PairEvent::Replace {
+                        predecessor,
+                        removal_epoch,
+                        ip,
+                    } => {
+                        self.begin_pair_repair_at(predecessor, removal_epoch, ip)?;
+                    }
+                }
+                Ok(NativeOutcome {
+                    outbound: Vec::new(),
+                    response: None,
+                })
+            }
             NativeDecision::Operation(proposal) => {
                 self.accept_operation(*proposal, now)?;
                 Ok(NativeOutcome {
@@ -738,6 +1043,18 @@ impl State {
                 "fresh node bootstrap timed out"
             );
         }
+        if let Some(Repair {
+            node,
+            predecessor: RepairPredecessor::Terminated { started, .. },
+            ..
+        }) = &self.repair
+        {
+            ensure!(
+                self.bootstrapped[*node]
+                    || now - *started < Duration::from_millis(self.config.operation_timeout_ms),
+                "fresh replacement bootstrap timed out"
+            );
+        }
         Ok(())
     }
 
@@ -783,7 +1100,7 @@ impl State {
             let Some(node) = (0..3)
                 .filter(|node| *node != self.primary)
                 .chain(std::iter::once(self.primary))
-                .find(|node| !self.deleted[*node])
+                .find(|node| !self.deleted[*node] && !self.terminated(*node))
             else {
                 return Ok(None);
             };
@@ -834,7 +1151,10 @@ impl State {
                 )?,
             )
         } else if let Some(repair) = &self.repair {
-            if !repair.deleted {
+            if !self.bootstrapped[repair.node] {
+                return Ok(None);
+            }
+            if repair.predecessor == RepairPredecessor::PendingDelete {
                 let (unit, replica) = self.deletion_target(repair.node)?;
                 (
                     Operation::RepairDelete(repair.node),
@@ -874,6 +1194,8 @@ impl State {
                 admission = proposal;
                 (Operation::RepairConfigure, self.primary, message)
             }
+        } else if self.configured.is_some() {
+            return Ok(None);
         } else if self.primary_reply.is_none() {
             (
                 Operation::Primary,
@@ -903,12 +1225,10 @@ impl State {
                 self.primary,
                 add_replica_message(&request, &generation)?,
             )
-        } else if self.configured.is_none() {
+        } else {
             let (proposal, message) = self.admission_message(&generation)?;
             admission = proposal;
             (Operation::Configure, self.primary, message)
-        } else {
-            return Ok(None);
         };
         Ok(Some(OperationProposal {
             authority: self.proposal_authority()?,
@@ -996,7 +1316,7 @@ impl State {
             }
             Phase::Restoring if self.reconfiguration.is_none() => {
                 let repair = self.repair.as_ref().context("missing retained repair")?;
-                if !repair.deleted {
+                if repair.predecessor == RepairPredecessor::PendingDelete {
                     return Ok(None);
                 }
                 let Some(built) = &repair.built else {
@@ -1013,6 +1333,19 @@ impl State {
                 built.previous_role = NativeReplicaRole::Idle;
                 built.current_role = NativeReplicaRole::Secondary;
                 replicas.0.push(built);
+                if self.lifetime == crate::Lifetime::DisposablePair {
+                    // Canonical P/P, S/S, I/S admission. GetLSN samples from the
+                    // preceding election are not part of this operation or LFUM.
+                    replicas.0.sort_by_key(|r| match r.previous_role {
+                        NativeReplicaRole::Primary => 0,
+                        NativeReplicaRole::Secondary => 1,
+                        _ => 2,
+                    });
+                    for replica in &mut replicas.0 {
+                        replica.first_lsn = -1;
+                        replica.last_lsn = -1;
+                    }
+                }
                 Configuration {
                     unit,
                     replicas,
@@ -1087,7 +1420,7 @@ impl State {
     fn native_action(&self, node: usize, message: &Message) -> Result<String> {
         self.healthy()?;
         ensure!(
-            node < 3 && !self.disconnected[node],
+            node < 3 && (!self.disconnected[node] || self.is_lost_pair(node)),
             "foreign or disconnected source node"
         );
         wire::predecode(message).map_err(anyhow::Error::msg)?;
@@ -1110,6 +1443,10 @@ impl State {
             "foreign native FM message actor"
         );
         let action = wire::action(message).map_err(anyhow::Error::msg)?;
+        ensure!(
+            !self.disconnected[node] || action == "ReplicaUp",
+            "only a delayed loss report may follow pair disconnect"
+        );
         ensure!(
             self.bootstrapped[node] || matches!(action.as_str(), "NodeUp" | "ReplicaUp"),
             "node report arrived before fresh bootstrap completed"
@@ -1137,10 +1474,10 @@ impl State {
                         && body.node.cluster_connection_port == u32::from(placement.address.port())
                         && body.node.version == FabricVersionInstance::native_default()
                         && !body.node.name.is_empty()
-                        && body.node.node_type == "fube-node"
+                        && body.node.node_type == self.lifetime.node_type()
                         && self.node_up[node]
                             .as_ref()
-                            .is_none_or(|original| original == &body),
+                            .is_none_or(|original| original == &body.node),
                     "NodeUp changed the original node address, version or description"
                 );
                 let ack = NodeUpAck::fresh_activated(body.node.version.clone(), 0)?;
@@ -1161,6 +1498,10 @@ impl State {
                     .retired_losses
                     .iter()
                     .any(|(source, original)| *source == node && original == &body);
+                ensure!(
+                    !self.disconnected[node] || !body.dropped.0.is_empty(),
+                    "stale disconnected inventory"
+                );
                 if !retired && body.replicas.0.is_empty() && body.dropped.0.is_empty() && body.last
                 {
                     decision = ObservationDecision::Bootstrap;
@@ -1177,6 +1518,20 @@ impl State {
                             report.unit == self.deletion_target(node)?.0,
                             "dropped inventory changed the retained deletion epoch"
                         );
+                    } else if self.lifetime == crate::Lifetime::DisposablePair {
+                        let unit = self.pair_loss_unit(node)?;
+                        ensure!(
+                            report.unit == *unit,
+                            "pair report changed the predecessor epoch"
+                        );
+                        ensure!(
+                            self.pair_loss
+                                .as_ref()
+                                .and_then(|loss| loss.report.as_ref())
+                                .is_none_or(|original| original == &body),
+                            "changed pair loss report"
+                        );
+                        decision = ObservationDecision::PairReport(Box::new(body.clone()));
                     } else if let Some(proposal) = self.propose_app_host_loss(node, &body)? {
                         decision = ObservationDecision::AppHostLoss(Box::new(proposal));
                     }
@@ -1327,6 +1682,10 @@ impl State {
             _ => bail!("unsupported external-FM action: {action}"),
         };
         Ok(ObservationProposal {
+            source: self.config.nodes[node]
+                .identity
+                .native()
+                .map_err(anyhow::Error::msg)?,
             authority: self.proposal_authority()?,
             observation: Outbound {
                 node,
@@ -1344,6 +1703,14 @@ impl State {
             proposal.authority == self.proposal_authority()?,
             "observation proposal targets a different deployment or FM authority"
         );
+        ensure!(
+            proposal.source
+                == self.config.nodes[proposal.observation.node]
+                    .identity
+                    .native()
+                    .map_err(anyhow::Error::msg)?,
+            "observation belongs to a different Node incarnation"
+        );
         let expected =
             self.propose_observation(proposal.observation.node, &proposal.observation.message)?;
         ensure!(
@@ -1358,13 +1725,16 @@ impl State {
             match proposal.decision {
                 ObservationDecision::NoChange => {}
                 ObservationDecision::NodeUp(body) => {
-                    self.node_up[proposal.observation.node] = Some(*body)
+                    self.node_up[proposal.observation.node] = Some(body.node)
                 }
                 ObservationDecision::Bootstrap => {
                     self.bootstrapped[proposal.observation.node] = true
                 }
                 ObservationDecision::AppHostLoss(proposal) => {
                     self.accept_app_host_loss(*proposal)?
+                }
+                ObservationDecision::PairReport(report) => {
+                    self.suspect_pair(proposal.observation.node)?.report = Some(*report);
                 }
                 ObservationDecision::CandidateChange(proposal) => {
                     self.accept_candidate_change(*proposal)?
@@ -1703,12 +2073,24 @@ impl State {
                 "secondary removal changed the admitted primary or survivor endpoints"
             );
         }
-        let (lost, report) = self
-            .losses
-            .iter()
-            .enumerate()
-            .find_map(|(node, report)| report.as_ref().map(|report| (node, report)))
-            .context("missing failed replica")?;
+        let loss = if let Some(pair) = &self.pair_loss {
+            LossCompletion::Pair(
+                pair.termination
+                    .clone()
+                    .context("missing pair termination")?,
+            )
+        } else {
+            let (lost, report) = self
+                .losses
+                .iter()
+                .enumerate()
+                .find_map(|(node, report)| report.as_ref().map(|report| (node, report)))
+                .context("missing failed replica")?;
+            LossCompletion::Application {
+                report: report.clone(),
+                repair: Box::new(self.fresh_repair(lost)?),
+            }
+        };
         Ok(Some(AppHostLossCompletionProposal {
             authority: self.proposal_authority()?,
             baseline: self
@@ -1718,8 +2100,7 @@ impl State {
                 .clone(),
             configuration: configuration.clone(),
             reconfiguration,
-            report: report.clone(),
-            repair: self.fresh_repair(lost)?,
+            loss,
             completion: Outbound {
                 node,
                 message: message.clone(),
@@ -1751,7 +2132,9 @@ impl State {
             }
             self.configured = Some(proposal.reply);
             self.reconfiguration = None;
-            self.repair = Some(proposal.repair);
+            if let LossCompletion::Application { repair, .. } = proposal.loss {
+                self.repair = Some(*repair);
+            }
             self.record_completion(
                 proposal.completion.node,
                 "DoReconfigurationReply",
@@ -1799,8 +2182,8 @@ impl State {
             Operation::RepairConfigure => {
                 let repair = self.repair.as_ref().context("missing retained repair")?;
                 ensure!(
-                    repair.deleted && repair.built.is_some() && self.configured.is_some(),
-                    "repair admission requires predecessor deletion and actual Ready Idle completion"
+                    repair.predecessor != RepairPredecessor::PendingDelete && repair.built.is_some() && self.configured.is_some(),
+                    "repair admission requires predecessor retirement and actual Ready Idle completion"
                 );
                 Some(repair.clone())
             }
@@ -1808,6 +2191,7 @@ impl State {
         };
         let predecessor_loss = repair
             .as_ref()
+            .filter(|repair| repair.predecessor == RepairPredecessor::Deleted)
             .map(|repair| {
                 self.losses[repair.node]
                     .clone()
@@ -1871,16 +2255,15 @@ impl State {
                 "admission completion proposal differs from current membership or native evidence"
             );
             if let Some(repair) = proposal.repair {
-                let loss = proposal
-                    .predecessor_loss
-                    .context("missing predecessor loss")?;
                 self.identities[repair.node] = (repair.target.id, repair.target.instance);
                 self.repair = None;
-                self.losses[repair.node] = None;
-                if self.retired_losses.len() == REPLAY_HISTORY {
-                    self.retired_losses.pop_front();
+                if let Some(loss) = proposal.predecessor_loss {
+                    self.losses[repair.node] = None;
+                    if self.retired_losses.len() == REPLAY_HISTORY {
+                        self.retired_losses.pop_front();
+                    }
+                    self.retired_losses.push_back((repair.node, loss));
                 }
-                self.retired_losses.push_back((repair.node, loss));
                 self.deleting[repair.node] = false;
             }
             self.configured = Some(proposal.reply);
@@ -2162,7 +2545,7 @@ impl State {
                         repair.node == node,
                         "repair deletion changed its retained target"
                     );
-                    repair.deleted = true;
+                    repair.predecessor = RepairPredecessor::Deleted;
                 }
             }
             self.record_completion(
@@ -2194,7 +2577,7 @@ impl State {
     fn validate_app_host_loss_report(&self, node: usize, report: &ReplicaUp) -> Result<()> {
         ensure!(
             node < self.config.nodes.len()
-                && !self.disconnected[node]
+                && (!self.disconnected[node] || self.is_lost_pair(node))
                 && self.node_up[node].is_some(),
             "foreign, disconnected or unregistered loss source"
         );
@@ -2227,6 +2610,10 @@ impl State {
     ) -> Result<Option<AppHostLossProposal>> {
         self.healthy()?;
         self.validate_app_host_loss_report(node, report)?;
+        ensure!(
+            self.lifetime == crate::Lifetime::FixedNode,
+            "disposable pair loss requires verified termination, not application-only repair"
+        );
         if let Some(original) = &self.losses[node] {
             ensure!(
                 original == report,
@@ -2258,6 +2645,22 @@ impl State {
                 && self.losses.iter().all(Option::is_none),
             "application loss has stale history or insufficient original quorum"
         );
+        let (configuration, reconfiguration) = self.loss_configuration(node, completed)?;
+        Ok(Some(AppHostLossProposal {
+            authority: self.proposal_authority()?,
+            node,
+            report: report.clone(),
+            baseline: completed.clone(),
+            configuration,
+            reconfiguration,
+        }))
+    }
+
+    fn loss_configuration(
+        &self,
+        node: usize,
+        completed: &ConfigurationReply,
+    ) -> Result<(DoReconfiguration, Reconfiguration)> {
         let reconfiguration = if node == self.primary {
             Reconfiguration::Failover(
                 (0..3)
@@ -2313,17 +2716,13 @@ impl State {
                 replica.last_lsn = -1;
             }
         }
-        Ok(Some(AppHostLossProposal {
-            authority: self.proposal_authority()?,
-            node,
-            report: report.clone(),
-            baseline: completed.clone(),
-            configuration: DoReconfiguration {
+        Ok((
+            DoReconfiguration {
                 configuration,
                 phase0_duration: i64::MAX,
             },
             reconfiguration,
-        }))
+        ))
     }
 
     /// Revalidates the decision; an already retained report cannot replace current intent.
@@ -2361,25 +2760,13 @@ impl State {
 
     fn fresh_repair(&self, node: usize) -> Result<Repair> {
         let next = crate::next_replica_identity(self.identities.iter().copied())?;
+        let mut placement = self.config.nodes[node].clone();
+        placement.replica_id = next.replica_id;
+        placement.replica_instance = next.replica_instance;
         Ok(Repair {
             node,
-            target: Replica {
-                node: self.config.nodes[node]
-                    .identity
-                    .native()
-                    .map_err(anyhow::Error::msg)?,
-                id: next.replica_id,
-                instance: next.replica_instance,
-                previous_role: NativeReplicaRole::None,
-                current_role: NativeReplicaRole::Idle,
-                state: NativeReplicaState::InBuild,
-                up: true,
-                first_lsn: -1,
-                last_lsn: -1,
-                version: self.initial.service.version.clone(),
-                ..Replica::default()
-            },
-            deleted: false,
+            target: repair_target(&placement, &self.initial.service)?,
+            predecessor: RepairPredecessor::PendingDelete,
             built: None,
         })
     }
@@ -2574,7 +2961,7 @@ impl State {
     pub fn propose_shutdown(&self) -> Result<ShutdownProposal> {
         self.healthy()?;
         ensure!(
-            self.phase() == Phase::Serving,
+            matches!(self.phase(), Phase::Serving | Phase::Degraded),
             "shutdown before initial create completes requires external node teardown"
         );
         Ok(ShutdownProposal {
@@ -2605,14 +2992,217 @@ impl State {
         Ok(())
     }
 
+    pub(crate) fn is_lost_pair(&self, node: usize) -> bool {
+        self.pair_loss
+            .as_ref()
+            .is_some_and(|loss| loss.node == node)
+    }
+
+    pub(crate) fn placement(&self, node: usize) -> &crate::Placement {
+        &self.config.nodes[node]
+    }
+
+    fn replacement(&self) -> Option<&PairReplacement> {
+        match &self.repair.as_ref()?.predecessor {
+            RepairPredecessor::Terminated { assignment, .. } => Some(assignment),
+            _ => None,
+        }
+    }
+
+    /// Rebind one slot only after the exact two-survivor completion. The
+    /// successor must still complete fresh NodeUp and empty inventory.
+    pub fn begin_pair_repair(
+        &mut self,
+        predecessor: PairTermination,
+        removal_epoch: i64,
+    ) -> Result<Option<usize>> {
+        self.begin_pair_repair_at(predecessor, removal_epoch, None)
+    }
+
+    fn begin_pair_repair_at(
+        &mut self,
+        predecessor: PairTermination,
+        removal_epoch: i64,
+        ip: Option<std::net::Ipv4Addr>,
+    ) -> Result<Option<usize>> {
+        self.healthy()?;
+        let ip = ip.unwrap_or(*predecessor.placement.address.ip());
+        if let Some(pair) = self.replacement() {
+            ensure!(
+                pair.predecessor == predecessor
+                    && pair.removal_epoch == removal_epoch
+                    && *pair.replacement.address.ip() == ip,
+                "conflicting pair replacement request"
+            );
+            return Ok(None);
+        }
+        ensure!(
+            self.phase() == Phase::Degraded && self.pending.is_none(),
+            "pair replacement requires completed survivor removal"
+        );
+        let loss = self.pair_loss.as_ref().context("missing pair loss")?;
+        let node = loss.node;
+        let completed = self
+            .configured
+            .as_ref()
+            .context("missing survivor membership")?;
+        ensure!(
+            loss.termination.as_ref() == Some(&predecessor)
+                && self.disconnected[node]
+                && completed.unit.current.configuration == removal_epoch
+                && completed.replicas.0.len() == 2,
+            "pair replacement changed the predecessor or survivor epoch"
+        );
+        let survivors =
+            std::array::from_fn(|i| self.config.nodes[if i < node { i } else { i + 1 }].clone());
+        let assignment = PairReplacement::allocate(predecessor, removal_epoch, survivors, ip)?;
+        ensure!(
+            assignment.replacement.address != self.config.fm.address,
+            "replacement collides with FM"
+        );
+        let mut repair = self.fresh_repair(node)?;
+        repair.target.node = assignment
+            .replacement
+            .identity
+            .native()
+            .map_err(anyhow::Error::msg)?;
+        ensure!(
+            repair.target.id == assignment.replacement.replica_id
+                && repair.target.instance == assignment.replacement.replica_instance,
+            "repair identity mismatch"
+        );
+        self.config.nodes[node] = assignment.replacement.clone();
+        repair.predecessor = RepairPredecessor::Terminated {
+            assignment: Box::new(assignment),
+            started: self.now,
+        };
+        self.repair = Some(repair);
+        self.pair_loss = None;
+        self.disconnected[node] = false;
+        self.node_up[node] = None;
+        self.bootstrapped[node] = false;
+        Ok(Some(node))
+    }
+
+    pub(crate) fn superseded(&self, receipt: &PairTermination) -> bool {
+        receipt.deployment == self.config.deployment
+            && receipt.partition == self.config.partition
+            && self.config.nodes.iter().any(|current| {
+                current.identity.id == receipt.placement.identity.id
+                    && current.identity.instance > receipt.placement.identity.instance
+            })
+    }
+
+    fn terminated(&self, node: usize) -> bool {
+        self.pair_loss
+            .as_ref()
+            .is_some_and(|loss| loss.node == node && loss.termination.is_some())
+    }
+
+    fn pair_loss_unit(&self, node: usize) -> Result<&FailoverUnit> {
+        ensure!(
+            self.lifetime == crate::Lifetime::DisposablePair,
+            "not a disposable pair"
+        );
+        if let Some(loss) = &self.pair_loss {
+            ensure!(loss.node == node, "another pair failed before repair");
+            return Ok(&loss.unit);
+        }
+        ensure!(
+            self.phase() == Phase::Serving && self.pending.is_none(),
+            "pair loss requires stable Serving membership"
+        );
+        let completed = self
+            .configured
+            .as_ref()
+            .context("missing completed membership")?;
+        let placement = &self.config.nodes[node];
+        let instance = placement.identity.native().map_err(anyhow::Error::msg)?;
+        ensure!(
+            completed.unit.previous == Epoch::default()
+                && completed.replicas.0.len() == 3
+                && completed.replicas.0.iter().all(|replica| replica.up
+                    && replica.current_role.is_active()
+                    && replica.state == NativeReplicaState::Ready)
+                && completed
+                    .replicas
+                    .0
+                    .iter()
+                    .any(|replica| replica.node == instance
+                        && replica.id == placement.replica_id
+                        && replica.instance == placement.replica_instance),
+            "pair loss does not match stable three-member configuration"
+        );
+        Ok(&completed.unit)
+    }
+
+    fn suspect_pair(&mut self, node: usize) -> Result<&mut PairLoss> {
+        let unit = self.pair_loss_unit(node)?.clone();
+        Ok(self.pair_loss.get_or_insert(PairLoss {
+            node,
+            unit,
+            report: None,
+            termination: None,
+        }))
+    }
+
+    /// Accept only the process owner's evidence for the exact current assignment.
+    /// Replays return the same slot without starting a second transition.
+    pub fn confirm_pair_termination(&mut self, receipt: PairTermination) -> Result<usize> {
+        self.healthy()?;
+        ensure!(
+            receipt.deployment == self.config.deployment
+                && receipt.partition == self.config.partition
+                && receipt.host_pid != 0
+                && receipt.application_pid != 0
+                && receipt.host_pid != receipt.application_pid,
+            "foreign or invalid pair termination"
+        );
+        let node = self
+            .config
+            .nodes
+            .iter()
+            .position(|placement| *placement == receipt.placement)
+            .context("stale or foreign pair incarnation")?;
+        let unit = self.pair_loss_unit(node)?;
+        ensure!(
+            receipt.configuration_epoch == unit.current.configuration,
+            "stale pair termination epoch"
+        );
+        if let Some(original) = self
+            .pair_loss
+            .as_ref()
+            .and_then(|loss| loss.termination.as_ref())
+        {
+            ensure!(*original == receipt, "changed pair termination receipt");
+            return Ok(node);
+        }
+        let (configuration, reconfiguration) = self.loss_configuration(
+            node,
+            self.configured.as_ref().context("missing membership")?,
+        )?;
+        self.suspect_pair(node)?.termination = Some(receipt);
+        self.disconnected[node] = true;
+        self.configuration = Some(configuration);
+        self.reconfiguration = Some(reconfiguration);
+        Ok(node)
+    }
+
     pub fn disconnected(&mut self, node: usize) -> Result<()> {
         self.healthy()?;
         ensure!(node < 3, "foreign disconnected node");
         if !self.deleted[node] {
-            self.fail(format!(
-                "original node {node} channel lost; reconnect and promotion are unsupported"
-            ));
-            self.healthy()?;
+            if self.lifetime == crate::Lifetime::DisposablePair {
+                if let Err(error) = self.suspect_pair(node) {
+                    self.fail(format!("pair {node} channel lost: {error:#}"));
+                    return Err(error);
+                }
+            } else {
+                self.fail(format!(
+                    "original node {node} channel lost; reconnect and promotion are unsupported"
+                ));
+                self.healthy()?;
+            }
         }
         self.disconnected[node] = true;
         Ok(())

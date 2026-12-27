@@ -61,10 +61,17 @@ impl<'a> AuthorityView<'a> {
             .status
             .cohort()
             .context("native work requires complete original bindings")?;
+        let mut config = cohort.fm_config()?;
+        if cohort.allocation.spec.disposable_pairs
+            && kuberic_api::successor_of(&self.authority.owner, &cohort.allocation.fm)
+        {
+            config.fm.identity.instance = self.authority.owner.instance;
+            config.fm.generation = self.authority.owner.generation;
+        }
         ensure!(
-            proposal.matches_config(&cohort.fm_config()?)
-                && self.authority.owner.instance == cohort.allocation.fm.instance
-                && self.authority.owner.generation == cohort.allocation.fm.generation,
+            proposal.matches_config(&config)
+                && self.authority.owner.instance == config.fm.identity.instance
+                && self.authority.owner.generation == config.fm.generation,
             "native work requires the original admitted owner and exact session scope"
         );
         let unchanged_observation = proposal.is_observation()
@@ -88,6 +95,54 @@ impl<'a> AuthorityView<'a> {
                 .as_mut()
                 .context("missing versioned native authority")?
                 .update(proposal.after());
+            if cohort.allocation.spec.disposable_pairs {
+                if let Some(kuberic_fm::PairEvent::Terminated(receipt)) = proposal.pair_event() {
+                    let index = cohort
+                        .fm_config()?
+                        .nodes
+                        .iter()
+                        .position(|node| *node == receipt.placement)
+                        .context("foreign terminated placement")?;
+                    next.pair_retirement = Some(Box::new(crate::PairRetirement {
+                        container_id: None,
+                        node_id: receipt.placement.identity.id.clone(),
+                        predecessor: cohort.bindings[index].clone(),
+                        removal_epoch: None,
+                        removal_replay: None,
+                        vacated: false,
+                    }));
+                }
+                if let Some(completed) = &proposal.after().completed {
+                    if completed.members.len() == 2 {
+                        let retired = next
+                            .pair_retirement
+                            .as_mut()
+                            .context("missing confirmed predecessor")?;
+                        retired.removal_epoch = Some(completed.configuration_epoch);
+                        if let Some(removed) = proposal
+                            .removed_pair()
+                            .filter(|_| retired.container_id.is_some())
+                        {
+                            let evidence = kuberic_api::RemovalReplay {
+                                replication_endpoint: removed.replication_endpoint,
+                                service_endpoint: removed.service_endpoint,
+                                host_pid: removed.termination.host_pid,
+                                application_pid: removed.termination.application_pid,
+                            };
+                            ensure!(
+                                retired
+                                    .removal_replay
+                                    .as_ref()
+                                    .is_none_or(|old| old == &evidence),
+                                "removal changed the accepted loss evidence"
+                            );
+                            retired.removal_replay = Some(evidence);
+                        }
+                    } else if proposal.after().repair.is_none() {
+                        next.pair_retirement = None;
+                    }
+                }
+            }
             next.configuration_epoch = proposal
                 .after()
                 .completed
@@ -115,7 +170,9 @@ impl<'a> AuthorityView<'a> {
                 match proposal.status().phase {
                     kuberic_fm::Phase::Reconfiguring => ControllerPhase::Reconfiguring,
                     kuberic_fm::Phase::Switching => ControllerPhase::Switching,
-                    kuberic_fm::Phase::Restoring => ControllerPhase::Restoring,
+                    kuberic_fm::Phase::Restoring | kuberic_fm::Phase::Degraded => {
+                        ControllerPhase::Restoring
+                    }
                     _ => self.status.phase,
                 }
             };

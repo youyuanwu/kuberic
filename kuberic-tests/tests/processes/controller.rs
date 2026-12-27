@@ -30,6 +30,18 @@ async fn deleting_during_node_startup_finishes_real_bootstrap_without_publishing
 }
 
 #[tokio::test]
+async fn disposable_pair_controller_replaces_a_failed_primary_and_secondary_after_status_retries() {
+    for victim in [1, 0] {
+        lifecycle(false, Fault::Pair(victim)).await;
+    }
+}
+
+#[tokio::test]
+async fn disposable_pair_parent_deletion_after_removal_suppresses_replacement() {
+    lifecycle(false, Fault::PairDelete).await;
+}
+
+#[tokio::test]
 async fn real_primary_app_crash_updates_controller_routing_without_replacing_original_cohort() {
     lifecycle(false, Fault::Primary).await;
 }
@@ -57,6 +69,8 @@ async fn real_completed_handoffs_recover_every_lost_role_and_repeat_with_current
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Fault {
+    Pair(usize),
+    PairDelete,
     None,
     Primary,
     Secondary,
@@ -65,26 +79,33 @@ enum Fault {
 }
 
 async fn lifecycle(delete_during_bootstrap: bool, fault: Fault) {
+    Box::pin(run_lifecycle(delete_during_bootstrap, fault)).await;
+}
+
+async fn run_lifecycle(delete_during_bootstrap: bool, fault: Fault) {
     let api = support::api::MockApi::default();
     let client = api.client(NAMESPACE);
     let evidence = Arc::new(support::ProcessEvidence::new());
     let mut supervisor = Supervisor::new(client.clone(), api.clone(), evidence.clone());
     let mut settings = support::settings();
-    let (listener, advertised, proxy) = kuberic_tests::fm::discovery_listener().await;
+    let replacement = matches!(fault, Fault::Pair(_));
+    let pairs = replacement || fault == Fault::PairDelete;
+    let (listener, advertised, proxy) =
+        kuberic_tests::fm::discovery_listener_for(3 + usize::from(replacement)).await;
     api.set_fm_service_ip(advertised.ip().to_string());
     let fm = Arc::new(ProcessFm::with_listener(listener));
     settings.node_port = reserve(Ipv4Addr::new(127, 0, 0, 12)).port();
     let operation_budget = Duration::from_millis(settings.teardown_timeout_ms);
     let client_port = reserve(Ipv4Addr::new(127, 0, 0, 12)).port();
     let sets: Api<KubericSet> = Api::namespaced(client.clone(), NAMESPACE);
+    let mut spec = support::spec("/opt/fube/package".into(), client_port);
+    spec.disposable_pairs = pairs;
     let set = sets
-        .create(
-            &PostParams::default(),
-            &KubericSet::new(NAME, support::spec("/opt/fube/package".into(), client_port)),
-        )
+        .create(&PostParams::default(), &KubericSet::new(NAME, spec))
         .await
         .unwrap();
-    let controller = Reconciler::new(client.clone(), settings, fm.clone(), evidence).unwrap();
+    let controller =
+        Reconciler::new(client.clone(), settings.clone(), fm.clone(), evidence).unwrap();
     let deadline = Instant::now() + operation_budget;
     let mut started = loop {
         let result = reconcile(&controller, NAME).await.unwrap();
@@ -143,7 +164,115 @@ async fn lifecycle(delete_during_bootstrap: bool, fault: Fault) {
             selector.get(resources::POD_UID),
             Some(&cohort.bindings[1].pod_uid)
         );
-        if let Fault::Switchover(candidate) | Fault::Composition(candidate, _) = fault {
+        if pairs {
+            let victim = if let Fault::Pair(victim) = fault {
+                victim
+            } else {
+                1
+            };
+            wait_replicated(endpoint).await;
+            let old = &cohort.bindings[victim];
+            crash_application(&supervisor.configs[&old.pod_uid]);
+            let deadline = Instant::now() + operation_budget;
+            let mut retried = false;
+            let mut removed = false;
+            let mut old_release = None;
+            started = Box::pin(async { loop {
+                Box::pin(supervisor.tick(&set.uid().unwrap())).await;
+                let observation = Box::new(Box::pin(controller.observe(NAME)).await.unwrap());
+                let plan = kuberic_operator::evaluate(&observation, &settings);
+                if matches!(plan, kuberic_operator::Plan::PairEvent(_)) {
+                    let mut foreign = observation.clone();
+                    foreign.service.as_mut().unwrap().metadata.owner_references = None;
+                    assert!(matches!(kuberic_operator::evaluate(&foreign, &settings), kuberic_operator::Plan::Blocked(_)));
+                }
+                if matches!(&plan, kuberic_operator::Plan::ReleaseCleanupReport(index) if *index == victim)
+                {
+                    assert!(removed);
+                    old_release = Some(observation.clone());
+                }
+                if !retried
+                    && matches!(&plan, kuberic_operator::Plan::Status(next) if next.pair_retirement.is_some())
+                {
+                    api.conflict_next(support::api::Kind::Set, true);
+                    assert!(controller.apply(&observation, plan).await.is_err());
+                    assert!(sets
+                        .get(NAME)
+                        .await
+                        .unwrap()
+                        .status
+                        .unwrap()
+                        .pair_retirement
+                        .is_none());
+                    api.lose_next_response(support::api::Kind::Set, true);
+                    retried = true;
+                    continue;
+                }
+                let result = Box::pin(reconcile(&controller, NAME)).await.unwrap();
+                assert!(
+                    result.blocked.is_none(),
+                    "{result:?}; {plan:?}; {:?}",
+                    fm.observe().await.unwrap()
+                );
+                let current = sets.get(NAME).await.unwrap();
+                let status = current.status.as_ref().unwrap();
+                let authority = status.native_authority.as_ref().unwrap();
+                assert_eq!(authority.schema_version, 2);
+                if let Some(retirement) = &status.pair_retirement {
+                    assert_eq!(retirement.predecessor, *old);
+                    assert!(!authority.repair.as_ref().unwrap().predecessor_deleted);
+                    if retirement.removal_epoch.is_some() {
+                        assert_eq!(authority.members.len(), 2);
+                        removed = true;
+                        if !replacement {
+                            break current;
+                        }
+                    } else {
+                        assert!(!api
+                            .deletes()
+                            .iter()
+                            .any(|(_, _, uid, _)| uid == &old.pod_uid));
+                    }
+                } else if removed && status.phase == ControllerPhase::Serving {
+                    let previous = old_release
+                        .take()
+                        .expect("missing abnormal finalizer release");
+                    let error = controller.apply(&previous, kuberic_operator::Plan::ReleaseCleanupReport(victim)).await.unwrap_err();
+                    assert!(error.is::<kuberic_operator::StaleObservation>());
+                    let new = status.cohort().unwrap();
+                    assert_ne!(old.pod_uid, new.bindings[victim].pod_uid);
+                    assert_ne!(old.config_map_uid, new.bindings[victim].config_map_uid);
+                    assert_eq!(new.bindings[victim].pair.as_ref().unwrap().node_instance, 2);
+                    for index in (0..3).filter(|i| *i != victim) {
+                        assert_eq!(cohort.bindings[index], new.bindings[index]);
+                    }
+                    let primary = if victim == 1 { 0 } else { 1 };
+                    let routed = services
+                        .get(&resources::write_service_name(NAME))
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        routed.spec.unwrap().selector.unwrap()[resources::POD_UID],
+                        new.bindings[primary].pod_uid
+                    );
+                    let endpoint = status.service_endpoint.as_ref().unwrap();
+                    assert!(application(endpoint, "read")
+                        .await
+                        .contains("value=acknowledged"));
+                    assert!(application(endpoint, "write-more").await.starts_with("OK"));
+                    wait_replicated(endpoint).await;
+                    break current;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "pair deadline: {plan:?}; {status:?}; {:?}; {}",
+                    fm.observe().await.unwrap(),
+                    supervisor.diagnostics()
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }}).await;
+            assert!(retried && removed);
+        } else if let Fault::Switchover(candidate) | Fault::Composition(candidate, _) = fault {
             let mut journey = Composition {
                 controller: &controller,
                 fm: &fm,
@@ -313,13 +442,19 @@ async fn lifecycle(delete_during_bootstrap: bool, fault: Fault) {
         .unwrap()
         .is_none());
     assert!(sets.get_opt(NAME).await.unwrap().is_none());
-    assert_eq!(supervisor.finished.len(), cohort.bindings.len());
+    assert_eq!(
+        supervisor.finished.len(),
+        cohort.bindings.len() + usize::from(replacement)
+    );
     assert_eq!(
         fm.observe().await.unwrap().unwrap().status.phase,
         kuberic_fm::Phase::Stopped
     );
     assert!(fm.observe().await.unwrap().unwrap().joined);
-    assert_eq!(fm.observe().await.unwrap().unwrap().status.deleted_nodes, 3);
+    assert_eq!(
+        fm.observe().await.unwrap().unwrap().status.deleted_nodes,
+        if fault == Fault::PairDelete { 2 } else { 3 }
+    );
     for config in supervisor.configs.values() {
         assert_eq!(
             Some(config.fm.address.to_string()),
@@ -328,7 +463,15 @@ async fn lifecycle(delete_during_bootstrap: bool, fault: Fault) {
         let status: Value =
             serde_json::from_slice(&fs::read(config.run_directory.join("status.json")).unwrap())
                 .unwrap();
-        assert_eq!(status["cleanup"]["clean"], true, "{status}");
+        let crashed = pairs
+            && cohort.bindings[if let Fault::Pair(index) = fault {
+                index
+            } else {
+                1
+            }]
+            .pod_uid
+                == config.run_directory.file_name().unwrap().to_str().unwrap();
+        assert_eq!(status["cleanup"]["clean"], !crashed, "{status}");
         let pid = status["application_pid"].as_u64().unwrap();
         assert!(!Path::new("/proc").join(pid.to_string()).exists());
     }

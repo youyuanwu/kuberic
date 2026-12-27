@@ -8,6 +8,7 @@ use kube_runtime::watcher;
 use std::{future::Future, time::Duration};
 
 use kuberic_api::{validate_authority, FrozenCohort, KubericSet, NativeOwner};
+mod pairs;
 
 #[derive(Clone, Debug)]
 pub struct Observation {
@@ -309,6 +310,9 @@ pub async fn run_host(
     stop: impl Future<Output = crate::Result<()>>,
 ) -> crate::Result<crate::Outcome> {
     config.validate()?;
+    if config.schema_version == crate::Lifetime::DisposablePair as u32 {
+        return pairs::run(config, client, stop).await.map_err(crate::err);
+    }
     let binding = config
         .authority
         .as_ref()

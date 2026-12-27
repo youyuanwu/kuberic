@@ -36,14 +36,14 @@ pub fn inspect_node(cohort: &FrozenCohort, node_index: usize) -> Result<serde_js
     let projected: serde_json::Value =
         serde_json::from_slice(&std::fs::read("/etc/fube/node.json")?)?;
     ensure!(
-        projected == serde_json::to_value(&config)?,
+        resources::launch_matches(&serde_json::from_value(projected)?, cohort, node_index)?,
         "fault injection configuration differs from the accepted original cohort"
     );
     let status: serde_json::Value =
         serde_json::from_slice(&std::fs::read(config.run_directory.join("status.json"))?)?;
     ensure!(
         status["deployment"] == config.deployment
-            && status["node"]["id"] == config.node.identity.id
+            && status["node"] == serde_json::to_value(&config.node.identity)?
             && status["stage"] == "running",
         "original node is not running: {status}"
     );
@@ -119,11 +119,22 @@ pub async fn probe_node_authority(
     }))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Barrier {
+    Copy,
+    Activation,
+    Promotion,
+    CurrentConfiguration,
+    Admission,
+    Removal,
+}
+
 pub fn copy_barrier(
     cohort: &FrozenCohort,
     node_index: usize,
     hold: bool,
     release: bool,
+    barrier: Barrier,
 ) -> Result<serde_json::Value> {
     ensure!(!(hold && release), "conflicting copy barrier actions");
     let status = inspect_node(cohort, node_index)?;
@@ -142,6 +153,133 @@ pub fn copy_barrier(
         cohort.allocation.spec.service.application_type,
         cohort.allocation.spec.service.application_number,
     ));
+    let activation = barrier == Barrier::Activation;
+    let admission = barrier == Barrier::Admission;
+    let removal = barrier == Barrier::Removal;
+    let promotion = matches!(barrier, Barrier::Promotion | Barrier::CurrentConfiguration);
+    if removal || admission || promotion || (activation && config.node.identity.instance == 2) {
+        let (name, stage) = match barrier {
+            Barrier::Promotion => ("local-primary-role", "Catchup"),
+            Barrier::CurrentConfiguration | Barrier::Admission | Barrier::Removal => {
+                ("local-current-configuration", "End")
+            }
+            Barrier::Activation => ("local-secondary-role", "Secondary"),
+            Barrier::Copy => unreachable!(),
+        };
+        let gate = work.join(format!("{name}.block"));
+        let held = work.join(format!("{name}.held"));
+        let released = work.join(format!("{name}.release"));
+        ensure!(
+            cohort.allocation.spec.disposable_pairs
+                && if removal {
+                    node_index == cohort.fm_config()?.primary_index()?
+                        && cohort
+                            .fm_config()?
+                            .nodes
+                            .iter()
+                            .all(|p| p.identity.instance == 1)
+                        && status["replica_role"] == 4
+                } else if admission {
+                    node_index < 2
+                        && config.node.identity.instance == 1
+                        && cohort.fm_config()?.nodes[1 - node_index].identity.instance == 2
+                        && status["replica_role"] == 4
+                } else if promotion {
+                    node_index == 0
+                        && cohort.fm_config()?.primary_index()? == 1
+                        && config.node.identity.instance == 1
+                } else {
+                    node_index < 2
+                },
+            "unexpected role barrier target"
+        );
+        if hold {
+            ensure!(
+                (if removal {
+                    status["local_configuration_complete"] == true
+                        && status["configuration_members"] == 3
+                        && status["primary_swap_stage"].is_null()
+                } else if admission {
+                    work.join("local-copy-state.held").exists()
+                        && !work.join("local-copy-state.retired").exists()
+                } else {
+                    status["replica_role"] == if promotion { 3 } else { 2 }
+                        && status["primary_swap_stage"].is_null()
+                }) && !gate.exists()
+                    && !held.exists()
+                    && !released.exists(),
+                "not the original role before transition: {status}"
+            );
+            std::fs::write(&gate, b"hold configuration callback")?;
+        } else if release {
+            ensure!(
+                held.exists()
+                    && !released.exists()
+                    && status["fm_connected"] == false
+                    && status["fm_instance"] == 1
+                    && if promotion {
+                        status["primary_swap_stage"] == stage && status["replica_role"] == 4
+                    } else {
+                        status["local_configuration_stage"] == stage
+                    },
+                "configuration callback did not span the original FM disconnect: {status}"
+            );
+            std::fs::write(&released, b"finish original configuration callback")?;
+            std::fs::remove_file(gate)?;
+        }
+        return Ok(serde_json::json!({
+            "event": "copy_barrier", "set_uid": cohort.allocation.resource_uid,
+            "pod_uid": cohort.bindings[node_index].pod_uid, "node_index": node_index,
+            "held": held.exists() && !released.exists(), "status": status,
+        }));
+    }
+    if cohort.allocation.spec.disposable_pairs {
+        let original = cohort.fm_config()?.primary_index()?;
+        // Arm the future winner before the original Primary exits. On every
+        // subsequent observation it must have completed that failover.
+        let promoted = activation && node_index == 0 && original == 1;
+        ensure!(
+            if promoted && hold {
+                status["replica_role"] == 3 && status["primary_swap_stage"].is_null()
+            } else {
+                status["replica_role"] == 4
+                    && (node_index == original
+                        || (promoted
+                            && status["primary_swap_stage"] == "Complete"
+                            && status["failover_progress"].is_object()))
+            },
+            "copy-state barrier changed the expected Primary: {status}"
+        );
+        let held = work.join("local-copy-state.held");
+        let retired = work.join("local-copy-state.retired");
+        let gate = work.join("local-copy-state.block");
+        if hold {
+            ensure!(
+                !held.exists() && !retired.exists() && !gate.exists(),
+                "stale copy-state barrier"
+            );
+            std::fs::write(&gate, b"hold original provider stream")?;
+        } else if release {
+            ensure!(
+                held.exists()
+                    && !retired.exists()
+                    && status["fm_connected"] == activation
+                    && status["fm_instance"] == 1,
+                "unexpected FM session at copy release"
+            );
+            std::fs::write(
+                work.join("local-copy-state.release"),
+                b"finish original provider stream",
+            )?;
+            std::fs::remove_file(gate)?;
+        }
+        return Ok(serde_json::json!({
+            "event": "copy_barrier", "set_uid": cohort.allocation.resource_uid,
+            "pod_uid": cohort.bindings[node_index].pod_uid, "node_index": node_index,
+            "held": held.exists() && !retired.exists(), "status": status,
+            "retired": std::fs::read_to_string(retired).ok(),
+        }));
+    }
     let controls = std::path::Path::new(COPY_CONTROL_ROOT);
     let flag = controls.join(format!("copy-{}", config.node.address.ip()));
     if hold {
@@ -166,12 +304,12 @@ pub fn copy_barrier(
     }))
 }
 
-pub fn crash_primary_app(cohort: &FrozenCohort, node_index: usize) -> Result<()> {
-    crash_application(cohort, node_index, 4, "primary_app_crashed")
+pub fn crash_primary_app(cohort: &FrozenCohort, node_index: usize, host: bool) -> Result<()> {
+    crash_application(cohort, node_index, 4, "primary_app_crashed", host)
 }
 
 pub fn crash_secondary_app(cohort: &FrozenCohort, node_index: usize) -> Result<()> {
-    crash_application(cohort, node_index, 3, "secondary_app_crashed")
+    crash_application(cohort, node_index, 3, "secondary_app_crashed", false)
 }
 
 fn crash_application(
@@ -179,6 +317,7 @@ fn crash_application(
     node_index: usize,
     role: i32,
     event: &str,
+    host: bool,
 ) -> Result<()> {
     let status = inspect_node(cohort, node_index)?;
     ensure!(
@@ -198,9 +337,27 @@ fn crash_application(
                 .is_some_and(|name| name == "hosting-local-app"),
         "fault target is not the original sample application"
     );
+    let target = if host {
+        let parent = std::fs::read_to_string(format!("/proc/{pid}/status"))?
+            .lines()
+            .find_map(|line| line.strip_prefix("PPid:"))
+            .context("missing application parent")?
+            .trim()
+            .parse::<u64>()?;
+        ensure!(
+            cohort.allocation.spec.disposable_pairs
+                && parent > 1
+                && std::fs::read_link(format!("/proc/{parent}/exe"))?
+                    == std::path::Path::new("/opt/kuberic/kuberic-node-host"),
+            "unexpected paired application parent"
+        );
+        parent
+    } else {
+        pid
+    };
     ensure!(
         std::process::Command::new("/bin/kill")
-            .args(["-KILL", &pid.to_string()])
+            .args(["-KILL", &target.to_string()])
             .status()?
             .success(),
         "crashing the exact original application failed"
@@ -208,7 +365,7 @@ fn crash_application(
     println!(
         "{}",
         serde_json::json!({
-            "event": event, "set_uid": cohort.allocation.resource_uid,
+            "event": event, "set_uid": cohort.allocation.resource_uid, "host_fault": host,
             "pod_uid": cohort.bindings[node_index].pod_uid, "application_pid": pid,
             "node_index": node_index, "replica_id": status["replica_id"],
             "replica_instance": status["replica_instance"]

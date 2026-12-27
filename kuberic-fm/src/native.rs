@@ -7,6 +7,9 @@ use crate::{
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum NativeDecision {
+    ReplayedAdmission,
+    ReplayedRemoval(Box<crate::RemovedPair>),
+    Pair(crate::PairEvent, Option<Box<crate::RemovedPair>>),
     Operation(Box<OperationProposal>),
     Observation(ObservationProposal),
     Retry(Outbound),
@@ -39,6 +42,31 @@ impl PartialEq for NativeProposal {
 impl Eq for NativeProposal {}
 
 impl NativeProposal {
+    pub fn is_replayed_admission(&self) -> bool {
+        matches!(self.decision, NativeDecision::ReplayedAdmission)
+    }
+
+    pub fn replayed_removal(&self) -> Option<&crate::RemovedPair> {
+        match &self.decision {
+            NativeDecision::ReplayedRemoval(removed) => Some(removed),
+            _ => None,
+        }
+    }
+
+    pub fn loss_replay(&self) -> Option<&crate::RemovedPair> {
+        match &self.decision {
+            NativeDecision::Pair(_, removed) => removed.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub fn pair_event(&self) -> Option<&crate::PairEvent> {
+        match &self.decision {
+            NativeDecision::Pair(event, _) => Some(event),
+            _ => None,
+        }
+    }
+
     pub(crate) fn new(
         serial: u64,
         config: &Config,

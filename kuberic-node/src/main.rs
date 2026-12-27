@@ -8,6 +8,9 @@ use kuberic_node::{Config, Result};
 struct Arguments {
     #[arg(long)]
     config: PathBuf,
+    /// Receive FM peer assignments on the trusted standalone owner's private pipe.
+    #[arg(long)]
+    pair_events_stdin: bool,
 }
 
 async fn stop() -> Result<()> {
@@ -19,7 +22,10 @@ async fn stop() -> Result<()> {
     }
 }
 
-async fn run(config: Config) -> Result<kuberic_node::Outcome> {
+async fn run(config: Config, pair_events: bool) -> Result<kuberic_node::Outcome> {
+    if pair_events {
+        return kuberic_node::run_with_pair_events(config, stop()).await;
+    }
     if let Some(binding) = &config.authority {
         for (variable, expected) in [
             ("POD_UID", binding.pod_uid.as_str()),
@@ -50,8 +56,9 @@ async fn run(config: Config) -> Result<kuberic_node::Outcome> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
-    let result = match Config::read(&Arguments::parse().config) {
-        Ok(config) => run(config).await,
+    let args = Arguments::parse();
+    let result = match Config::read(&args.config) {
+        Ok(config) => run(config, args.pair_events_stdin).await,
         Err(error) => Err(error),
     };
     match result {

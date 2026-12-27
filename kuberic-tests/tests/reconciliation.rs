@@ -10,6 +10,646 @@ use kuberic_fm::{AcceptedIntent, Phase, State};
 use support::*;
 
 #[test]
+fn healthy_replay_recovers_only_the_exact_original_admission() {
+    let mut config = config();
+    config.schema_version = kuberic_fm::Lifetime::DisposablePair as u32;
+    let mut state = State::new(config.clone()).unwrap();
+    bootstrap(&mut state, &config);
+    for _ in 0..3 {
+        let work = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
+        state
+            .observe(work.node, &completion(&work.message))
+            .unwrap();
+    }
+    let admission = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
+    let original = decode_do_reconfiguration(&admission.message).unwrap().0;
+    let reply = completion(&admission.message);
+    state.observe(admission.node, &reply).unwrap();
+    let recovery = kuberic_fm::Recovery {
+        pending_removal: None,
+        pending_build: None,
+        pending_admission: None,
+        removed: None,
+        expected: state.status().completed_configuration.unwrap(),
+        names: (1..=3).map(|i| format!("node{i}")).collect(),
+    };
+    let mut members = decode_do_reconfiguration_reply(&reply)
+        .unwrap()
+        .0
+        .replicas
+        .0;
+    members.reverse();
+    assert_eq!(recovery.replay(&config, &members).unwrap(), original);
+    for fault in 0..7 {
+        let mut changed = members.clone();
+        match fault {
+            0 => {
+                changed.pop();
+            }
+            1 => changed[0].node.instance += 1,
+            2 => changed[0].instance += 1,
+            3 => changed[0].current_role = NativeReplicaRole::Idle,
+            4 => changed[0].state = NativeReplicaState::InBuild,
+            5 => changed[0].replication_endpoint.clear(),
+            _ => changed[0].last_lsn = 100,
+        }
+        assert!(recovery.replay(&config, &changed).is_err());
+    }
+    let mut later = recovery;
+    later.expected.configuration_epoch += 1;
+    assert!(later.replay(&config, &members).is_err());
+}
+
+#[test]
+fn healthy_replay_reproduces_first_pair_readmission_after_either_role_is_lost() {
+    for victim in [0, 1] {
+        let mut config = config();
+        config.schema_version = kuberic_fm::Lifetime::DisposablePair as u32;
+        let mut state = State::new(config.clone()).unwrap();
+        bootstrap(&mut state, &config);
+        let replies = serving(&mut state);
+        let initial = decode_do_reconfiguration_reply(&replies[3].1).unwrap().0;
+        let receipt = pair_termination(&config, &initial, victim);
+        state.confirm_pair_termination(receipt.clone()).unwrap();
+        let removal = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
+        let request = decode_do_reconfiguration(&removal.message).unwrap().0;
+        let mut survivors = completed_configuration(&request);
+        survivors.replicas.0.reverse();
+        if victim == config.primary_index().unwrap() {
+            for replica in &mut survivors.replicas.0 {
+                replica.first_lsn = 1;
+                replica.last_lsn = 17;
+            }
+        }
+        let reply = do_reconfiguration_reply_message(&survivors, Owner::Fm).unwrap();
+        state.observe(removal.node, &reply).unwrap();
+        state
+            .begin_pair_repair(receipt, survivors.unit.current.configuration)
+            .unwrap();
+        config.nodes[victim] = state.status().pair_replacement.unwrap().replacement;
+        state.observe(victim, &node_up(&config, victim)).unwrap();
+        let inventory = replica_up_message(
+            &ReplicaUp {
+                last: true,
+                ..Default::default()
+            },
+            Owner::Fm,
+        )
+        .unwrap();
+        state.observe(victim, &inventory).unwrap();
+        let build = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
+        state
+            .observe(build.node, &completion(&build.message))
+            .unwrap();
+        let admission = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
+        let pending = state.authority_projection();
+        let original = decode_do_reconfiguration(&admission.message).unwrap().0;
+        let reply = completion(&admission.message);
+        state.observe(admission.node, &reply).unwrap();
+        let mut recovery = kuberic_fm::Recovery {
+            pending_removal: None,
+            pending_build: None,
+            pending_admission: None,
+            removed: None,
+            expected: state.status().completed_configuration.unwrap(),
+            names: (1..=3).map(|i| format!("node{i}")).collect(),
+        };
+        let mut members = decode_do_reconfiguration_reply(&reply)
+            .unwrap()
+            .0
+            .replicas
+            .0;
+        members.reverse();
+        for member in &mut members {
+            member.first_lsn = -1;
+            member.last_lsn = -1;
+        }
+        assert_eq!(recovery.replay(&config, &members).unwrap(), original);
+        let mut interrupted = recovery.clone();
+        interrupted.pending_admission = Some(Box::new(pending));
+        assert_eq!(interrupted.replay(&config, &members).unwrap(), original);
+        let activation = FailoverUnitInfo {
+            unit: original.configuration.unit.clone(),
+            intermediate: original.configuration.unit.current,
+            service: original.configuration.service.clone(),
+            report_from_primary: true,
+            replicas: ObjectArray(
+                original
+                    .configuration
+                    .replicas
+                    .0
+                    .iter()
+                    .map(|r| ReplicaInfo {
+                        description: r.clone(),
+                        intermediate_role: r.current_role,
+                    })
+                    .collect(),
+            ),
+            local_deleted: false,
+        };
+        let primary = admission.node;
+        let promoted = victim == config.primary_index().unwrap();
+        let policy = kuberic_fm::ActivationRecovery {
+            original: !promoted,
+            promoted,
+        };
+        let wrong_role = kuberic_fm::ActivationRecovery {
+            original: promoted,
+            promoted: !promoted,
+        };
+        assert!(recovery
+            .validate_activation(&config, primary, &activation, &original, policy)
+            .is_err());
+        assert!(interrupted
+            .validate_activation(&config, primary, &activation, &original, Default::default())
+            .is_err());
+        assert!(interrupted
+            .validate_activation(&config, primary, &activation, &original, wrong_role)
+            .is_err());
+        interrupted
+            .validate_activation(&config, primary, &activation, &original, policy)
+            .unwrap();
+        assert!(interrupted
+            .validate_activation(&config, victim, &activation, &original, policy)
+            .is_err());
+        for fault in 0..10 {
+            let mut bad = activation.clone();
+            match fault {
+                0 => bad.unit.previous.configuration -= 1,
+                1 => bad.intermediate.configuration -= 1,
+                2 => bad.replicas.0[2].intermediate_role = NativeReplicaRole::Idle,
+                3 => bad.replicas.0[2].description.previous_role = NativeReplicaRole::Secondary,
+                4 => bad.replicas.0[2].description.node.instance -= 1,
+                5 => bad.report_from_primary = false,
+                6 => bad.local_deleted = true,
+                7 => bad.replicas.0[1].description.state = NativeReplicaState::InBuild,
+                8 => bad.replicas.0[2].description.replication_endpoint.push('x'),
+                _ => bad.replicas.0[0].description.service_endpoint.push('x'),
+            }
+            assert!(interrupted
+                .validate_activation(&config, primary, &bad, &original, policy)
+                .is_err());
+        }
+        assert!(interrupted.replay(&config, &survivors.replicas.0).is_err());
+        let mut idle = members.clone();
+        idle.iter_mut()
+            .find(|r| r.id == config.nodes[victim].replica_id)
+            .unwrap()
+            .current_role = NativeReplicaRole::Idle;
+        assert!(interrupted.replay(&config, &idle).is_err());
+        for fault in 0..5 {
+            let mut changed = interrupted.clone();
+            let before = changed.pending_admission.as_mut().unwrap();
+            match fault {
+                0 => before.completed.as_mut().unwrap().configuration_epoch += 1,
+                1 => before.accepted = None,
+                2 => {
+                    before
+                        .repair
+                        .as_mut()
+                        .unwrap()
+                        .successor
+                        .as_mut()
+                        .unwrap()
+                        .replica_id += 1
+                }
+                3 => {
+                    before
+                        .repair
+                        .as_mut()
+                        .unwrap()
+                        .predecessor
+                        .configuration_epoch += 1
+                }
+                _ => before.repair.as_mut().unwrap().node_id = config.nodes[2].identity.id.clone(),
+            }
+            assert!(changed.replay(&config, &members).is_err());
+        }
+        let mut stale = config.clone();
+        stale.nodes[victim].identity.instance = 1;
+        assert!(recovery.replay(&stale, &members).is_err());
+        recovery.expected.configuration_epoch += 0x1_0000_0001;
+        assert!(recovery.replay(&config, &members).is_err());
+        recovery.expected.configuration_epoch -= 0x1_0000_0001;
+        recovery.expected.primary_node_id = config.nodes[victim].identity.id.clone();
+        assert!(recovery.replay(&config, &members).is_err());
+    }
+}
+
+#[test]
+fn build_replay_matches_the_original_request_only_for_consistent_idle_views() {
+    for victim in [0, 1] {
+        let mut config = config();
+        config.schema_version = kuberic_fm::Lifetime::DisposablePair as u32;
+        let mut state = State::new(config.clone()).unwrap();
+        bootstrap(&mut state, &config);
+        let replies = serving(&mut state);
+        let initial = decode_do_reconfiguration_reply(&replies[3].1).unwrap().0;
+        let receipt = pair_termination(&config, &initial, victim);
+        state.confirm_pair_termination(receipt.clone()).unwrap();
+        let removal = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
+        let reply = completion(&removal.message);
+        state.observe(removal.node, &reply).unwrap();
+        let survivors = decode_do_reconfiguration_reply(&reply).unwrap().0;
+        state
+            .begin_pair_repair(receipt, survivors.unit.current.configuration)
+            .unwrap();
+        let pair = state.status().pair_replacement.unwrap();
+        config.nodes[victim] = pair.replacement.clone();
+        let recovery = kuberic_fm::Recovery {
+            pending_removal: None,
+            pending_build: Some(Box::new(pair)),
+            pending_admission: None,
+            removed: None,
+            expected: state.status().completed_configuration.unwrap(),
+            names: (1..=3).map(|i| format!("node{i}")).collect(),
+        };
+        state.observe(victim, &node_up(&config, victim)).unwrap();
+        let empty = replica_up_message(
+            &ReplicaUp {
+                last: true,
+                ..Default::default()
+            },
+            Owner::Fm,
+        )
+        .unwrap();
+        state.observe(victim, &empty).unwrap();
+        let build = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
+        let original = decode_add_replica(&build.message).unwrap().0;
+        let mut idle = decode_add_replica_reply(&completion(&build.message))
+            .unwrap()
+            .0
+            .replica;
+        let primary = build.node;
+        let secondary = 3 - primary - victim;
+        let mut views = vec![survivors.replicas.0.clone(); 3];
+        views[primary].push(idle.clone());
+        views[secondary].reverse();
+        idle.state = NativeReplicaState::InBuild;
+        views[victim] = vec![idle];
+        assert_eq!(recovery.replay_build(&config, &views).unwrap(), original);
+        assert!(recovery.replay(&config, &views[primary]).is_err());
+        for fault in 0..7 {
+            let mut bad = views.clone();
+            match fault {
+                0 => bad[primary][2].state = NativeReplicaState::InBuild,
+                1 => bad[victim][0].state = NativeReplicaState::Ready,
+                2 => bad[victim][0].replication_endpoint.push('x'),
+                3 => bad[primary][2].node.instance -= 1,
+                4 => bad[secondary][0].replication_endpoint.push('x'),
+                5 => bad[victim].clear(),
+                _ => bad[primary][2].instance += 1,
+            }
+            assert!(recovery.replay_build(&config, &bad).is_err());
+        }
+    }
+}
+
+#[test]
+fn removed_pair_replay_requires_the_committed_exit_and_both_survivors() {
+    let mut config = config();
+    config.schema_version = kuberic_fm::Lifetime::DisposablePair as u32;
+    let mut initial = State::new(config.clone()).unwrap();
+    bootstrap(&mut initial, &config);
+    let replies = serving(&mut initial);
+    let baseline = decode_do_reconfiguration_reply(&replies[3].1).unwrap().0;
+    for victim in [0, 1, 2] {
+        let mut state = initial.clone();
+        let receipt = pair_termination(&config, &baseline, victim);
+        let loss = state
+            .propose_native_pair(
+                1,
+                kuberic_fm::PairEvent::Terminated(receipt.clone()),
+                Duration::ZERO,
+            )
+            .unwrap();
+        state
+            .accept_native_proposal(loss.clone(), Duration::ZERO)
+            .unwrap();
+        let removal = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
+        let original = decode_do_reconfiguration(&removal.message).unwrap().0;
+        let reply = completion(&removal.message);
+        let proposal = state
+            .propose_native_observation(1, removal.node, &reply, Duration::ZERO)
+            .unwrap();
+        let removed = proposal.removed_pair();
+        let recovery = kuberic_fm::Recovery {
+            pending_removal: None,
+            pending_build: None,
+            pending_admission: None,
+            expected: proposal.after().completed.clone().unwrap(),
+            names: (1..=3).map(|i| format!("node{i}")).collect(),
+            removed,
+        };
+        assert_eq!(recovery.removed.as_ref().unwrap().termination, receipt);
+        assert_eq!(
+            recovery.primary_removed(),
+            victim == config.primary_index().unwrap()
+        );
+        let mut members = decode_do_reconfiguration_reply(&reply)
+            .unwrap()
+            .0
+            .replicas
+            .0;
+        members.reverse();
+        assert_eq!(recovery.replay(&config, &members).unwrap(), original);
+        let mut pending = recovery.clone();
+        pending.pending_removal = Some(Box::new(loss.after().clone()));
+        assert_eq!(loss.loss_replay(), recovery.removed.as_ref());
+        assert_eq!(pending.replay(&config, &members).unwrap(), original);
+        for fault in 0..7 {
+            let mut changed = pending.clone();
+            let before = changed.pending_removal.as_mut().unwrap();
+            match fault {
+                0 => before.accepted = None,
+                1 => before.completed.as_mut().unwrap().configuration_epoch += 1,
+                2 => {
+                    before
+                        .repair
+                        .as_mut()
+                        .unwrap()
+                        .predecessor
+                        .identity
+                        .replica_instance += 1
+                }
+                3 => before.repair.as_mut().unwrap().predecessor_deleted = true,
+                4 => before.completed.as_mut().unwrap().members.clear(),
+                5 => {
+                    before.completed.as_mut().unwrap().primary_node_id =
+                        config.nodes[2].identity.id.clone()
+                }
+                _ => {
+                    before.accepted = Some(kuberic_fm::AcceptedIntent::Loss {
+                        configuration_epoch: recovery.expected.configuration_epoch,
+                        candidate_node_id: Some(config.nodes[2].identity.id.clone()),
+                    })
+                }
+            }
+            assert!(changed.replay(&config, &members).is_err());
+        }
+        assert!(recovery.replay(&config, &members[..1]).is_err());
+        assert!(recovery.replay(&config, &baseline.replicas.0).is_err());
+        for fault in 0..9 {
+            let mut changed = recovery.clone();
+            let record = changed.removed.as_mut().unwrap();
+            match fault {
+                0 => record.termination.configuration_epoch += 1,
+                1 => record.termination.placement.identity.instance += 1,
+                2 => record.termination.placement = config.nodes[(victim + 1) % 3].clone(),
+                3 => record.replication_endpoint.clear(),
+                4 => changed.expected.configuration_epoch += 1,
+                5 => {
+                    record.service_endpoint = if record.service_endpoint.is_some() {
+                        None
+                    } else {
+                        Some("foreign".into())
+                    }
+                }
+                6 => changed.expected.primary_node_id = config.nodes[2].identity.id.clone(),
+                7 => changed.expected.configuration_epoch += 0x1_0000_0001,
+                _ => changed.removed = None,
+            }
+            assert!(changed.replay(&config, &members).is_err());
+        }
+    }
+}
+
+#[test]
+fn disposable_pair_loss_is_one_decision_across_report_eof_and_termination_orderings() {
+    let mut config = config();
+    config.schema_version = kuberic_fm::Lifetime::DisposablePair as u32;
+    let mut initial = State::new(config.clone()).unwrap();
+    bootstrap(&mut initial, &config);
+    let replies = serving(&mut initial);
+    let completed = decode_do_reconfiguration_reply(&replies[3].1).unwrap().0;
+    for victim in [0, 1] {
+        let receipt = pair_termination(&config, &completed, victim);
+        let report = replica_up_message(
+            &current_app_host_loss(&config, &completed, victim),
+            Owner::Fm,
+        )
+        .unwrap();
+        for order in ["RET", "ERT", "RTE", "ETR", "TRE", "TER"] {
+            let mut state = initial.clone();
+            let mut command = None;
+            for event in order.chars() {
+                match event {
+                    'R' => {
+                        state.observe(victim, &report).unwrap();
+                    }
+                    'E' => state.disconnected(victim).unwrap(),
+                    'T' => {
+                        state.confirm_pair_termination(receipt.clone()).unwrap();
+                        command = Some(state.reconcile(Duration::ZERO).unwrap().pop().unwrap());
+                    }
+                    _ => unreachable!(),
+                }
+                assert!(state.status().service_endpoint.is_none());
+                if command.is_none() {
+                    assert_eq!(state.phase(), Phase::AwaitingTermination);
+                    assert_eq!(state.authority_projection(), initial.authority_projection());
+                }
+                assert!(state.reconcile(Duration::ZERO).unwrap().is_empty());
+            }
+            let command = command.unwrap();
+            assert_ne!(command.node, victim);
+            let accepted = state.authority_projection();
+            state.confirm_pair_termination(receipt.clone()).unwrap();
+            assert_eq!(state.authority_projection(), accepted);
+            assert!(state
+                .reconcile(Duration::from_millis(1))
+                .unwrap()
+                .is_empty());
+            let reply = completion(&command.message);
+            state.observe(command.node, &reply).unwrap();
+            assert_eq!(state.phase(), Phase::Degraded);
+            let after = state.authority_projection();
+            assert_eq!(after.completed.as_ref().unwrap().members.len(), 2);
+            assert!(after.accepted.is_none());
+            let repair = after.repair.as_ref().unwrap();
+            assert!(repair.successor.is_none() && !repair.predecessor_deleted);
+            state.disconnected(victim).unwrap();
+            state.observe(victim, &report).unwrap();
+            state.confirm_pair_termination(receipt.clone()).unwrap();
+            state.observe(command.node, &reply).unwrap();
+            assert_eq!(state.authority_projection(), after);
+            assert!(state.reconcile(Duration::from_secs(10)).unwrap().is_empty());
+        }
+    }
+}
+
+#[test]
+fn disposable_pair_never_promotes_on_timeout_stale_evidence_or_a_second_disconnect() {
+    let mut config = config();
+    config.schema_version = kuberic_fm::Lifetime::DisposablePair as u32;
+    let mut state = State::new(config.clone()).unwrap();
+    bootstrap(&mut state, &config);
+    let replies = serving(&mut state);
+    let completed = decode_do_reconfiguration_reply(&replies[3].1).unwrap().0;
+    let receipt = pair_termination(&config, &completed, 1);
+    state.disconnected(1).unwrap();
+    let before = state.authority_projection();
+    for field in 0..6 {
+        let mut stale = receipt.clone();
+        match field {
+            0 => stale.deployment.push('x'),
+            1 => stale.partition.push('x'),
+            2 => stale.placement.identity.instance += 1,
+            3 => stale.placement.replica_id += 1,
+            4 => stale.placement.replica_instance += 1,
+            _ => stale.configuration_epoch -= 1,
+        }
+        assert!(state.confirm_pair_termination(stale).is_err());
+    }
+    assert!(state.reconcile(Duration::from_secs(60)).unwrap().is_empty());
+    assert_eq!(state.authority_projection(), before);
+    state.confirm_pair_termination(receipt.clone()).unwrap();
+    let accepted = state.authority_projection();
+    let mut changed = receipt;
+    changed.host_pid += 10;
+    assert!(state.confirm_pair_termination(changed).is_err());
+    assert!(state.disconnected(0).is_err());
+    assert_eq!(state.phase(), Phase::ControlUnknown);
+    assert_eq!(state.authority_projection(), accepted);
+    assert!(state.status().service_endpoint.is_none());
+}
+
+#[test]
+fn disposable_pair_repair_requires_exact_removal_fresh_inventory_and_final_admission() {
+    let mut config = config();
+    config.schema_version = kuberic_fm::Lifetime::DisposablePair as u32;
+    let mut state = State::new(config.clone()).unwrap();
+    bootstrap(&mut state, &config);
+    let replies = serving(&mut state);
+    let committed = decode_do_reconfiguration_reply(&replies[3].1).unwrap().0;
+    let receipt = pair_termination(&config, &committed, 0);
+    let inventory = replica_up_message(
+        &ReplicaUp {
+            last: true,
+            ..Default::default()
+        },
+        Owner::Fm,
+    )
+    .unwrap();
+    let delayed = state.propose_observation(0, &inventory).unwrap();
+    state.confirm_pair_termination(receipt.clone()).unwrap();
+    assert!(state
+        .begin_pair_repair(receipt.clone(), receipt.configuration_epoch + 1)
+        .is_err());
+    let removal = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
+    state
+        .observe(removal.node, &completion(&removal.message))
+        .unwrap();
+    let survivors = state.status().completed_configuration.unwrap();
+    let epoch = survivors.configuration_epoch;
+    let mut wrong = receipt.clone();
+    wrong.host_pid += 10;
+    assert!(state.begin_pair_repair(wrong, epoch).is_err());
+    assert!(state.begin_pair_repair(receipt.clone(), epoch + 1).is_err());
+    assert_eq!(
+        state.begin_pair_repair(receipt.clone(), epoch).unwrap(),
+        Some(0)
+    );
+    let assignment = state.status().pair_replacement.unwrap();
+    assert_eq!(
+        state.begin_pair_repair(receipt.clone(), epoch).unwrap(),
+        None
+    );
+    assert_eq!(state.status().pair_replacement.as_ref(), Some(&assignment));
+    assert!(state.confirm_pair_termination(receipt).is_err());
+    let intent = state.authority_projection().repair.unwrap();
+    assert!(!intent.predecessor_deleted);
+    assert_eq!(
+        intent.successor.unwrap().replica_id,
+        assignment.replacement.replica_id
+    );
+    assert!(state.reconcile(Duration::ZERO).unwrap().is_empty());
+    assert!(state.propose_observation(0, &inventory).is_err());
+    let mut expired = state.clone();
+    assert!(expired
+        .reconcile(Duration::from_millis(config.operation_timeout_ms))
+        .is_err());
+    assert_eq!(expired.phase(), Phase::ControlUnknown);
+
+    config.nodes[0] = assignment.replacement;
+    state.observe(0, &node_up(&config, 0)).unwrap();
+    assert!(state.accept_observation(delayed).is_err());
+    assert!(state.reconcile(Duration::ZERO).unwrap().is_empty());
+    state.observe(0, &inventory).unwrap();
+    let build = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
+    assert_eq!(wire::action(&build.message).unwrap(), "AddReplica");
+    let replica = decode_add_replica(&build.message).unwrap().0.replica;
+    assert_eq!(replica.node, config.nodes[0].identity.native().unwrap());
+    assert_eq!(replica.current_role, NativeReplicaRole::Idle);
+    state
+        .observe(build.node, &completion(&build.message))
+        .unwrap();
+    let admission = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
+    assert_eq!(state.status().completed_configuration, Some(survivors));
+    assert_eq!(state.phase(), Phase::Restoring);
+    state
+        .observe(admission.node, &completion(&admission.message))
+        .unwrap();
+    assert_eq!(state.phase(), Phase::Serving);
+    assert!(state.status().pair_replacement.is_none());
+    assert_eq!(
+        state.status().completed_configuration.unwrap().members["1"].replica_id,
+        replica.id
+    );
+}
+
+#[test]
+fn disposable_pair_rejects_queued_predecessor_inventory_at_the_same_placement() {
+    let mut original = config();
+    original.schema_version = kuberic_fm::Lifetime::DisposablePair as u32;
+    let mut successor = original.clone();
+    successor.nodes[0].identity.instance += 1;
+    successor.nodes[0].replica_id += 1;
+    successor.nodes[0].replica_instance += 1;
+
+    // Empty bootstrap inventory has no replica body to identify its sender.
+    let inventory = replica_up_message(
+        &ReplicaUp {
+            last: true,
+            ..Default::default()
+        },
+        Owner::Fm,
+    )
+    .unwrap();
+    let mut old = State::new(original.clone()).unwrap();
+    old.observe(0, &node_up(&original, 0)).unwrap();
+    let delayed = old.propose_observation(0, &inventory).unwrap();
+    let mut current = State::new(successor.clone()).unwrap();
+    current.observe(0, &node_up(&successor, 0)).unwrap();
+    assert!(current
+        .accept_observation(delayed)
+        .unwrap_err()
+        .to_string()
+        .contains("incarnation"));
+    assert!(current.observe(0, &inventory).unwrap().is_some());
+}
+
+#[test]
+fn disposable_pairs_cannot_mix_with_fixed_nodes_or_repair_only_the_application() {
+    let fixed = config();
+    let mut pairs = fixed.clone();
+    pairs.schema_version = kuberic_fm::Lifetime::DisposablePair as u32;
+    let mut state = State::new(pairs.clone()).unwrap();
+    assert!(state.propose_observation(0, &node_up(&fixed, 0)).is_err());
+    assert!(State::new(fixed)
+        .unwrap()
+        .propose_observation(0, &node_up(&pairs, 0))
+        .is_err());
+    bootstrap(&mut state, &pairs);
+    let replies = serving(&mut state);
+    let committed = decode_do_reconfiguration_reply(&replies[3].1).unwrap().0;
+    let report = current_app_host_loss(&pairs, &committed, 1);
+    let error = state.propose_app_host_loss(1, &report).unwrap_err();
+    assert!(error.to_string().contains("verified termination"));
+    assert!(state.authority_projection().repair.is_none());
+}
+
+#[test]
 fn authority_projection_does_not_admit_created_or_ready_idle_replicas() {
     let config = config();
     let mut state = State::new(config.clone()).unwrap();

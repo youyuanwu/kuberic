@@ -66,7 +66,18 @@ fn authority_environment(
     Ok(())
 }
 
-pub async fn run(path: &Path) -> Result<()> {
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PairCrash {
+    pub resource_uid: String,
+    pub pod_uid: String,
+    pub deployment: String,
+    pub placement: kuberic_fm::Placement,
+    pub host_pid: u32,
+    pub application_pid: u32,
+}
+
+pub async fn run(path: &Path) -> Result<std::process::ExitCode> {
     // Install the handler before acquiring the child; tini forwards kubelet SIGTERM here.
     let mut term = signal(SignalKind::terminate())?;
     // ConfigMap keys are symlinks; the host deliberately accepts only regular files.
@@ -102,6 +113,36 @@ pub async fn run(path: &Path) -> Result<()> {
     let child = owner.as_mut().context("missing original node handle")?;
     let (exit, stopping) = supervise(child, &mut term, Duration::from_secs(23)).await?;
     let cleanup = child.cleanup_with_budget(Duration::from_secs(2))?;
+    if !stopping && !exit.success() && binding.cohort.allocation.spec.disposable_pairs {
+        let status: Value =
+            serde_json::from_slice(&fs::read(config.run_directory.join("status.json"))?)?;
+        ensure!(
+            child.status().reaped
+                && child.status().group_drained
+                && status["deployment"] == config.deployment
+                && status["node"] == serde_json::to_value(&config.node.identity)?
+                && status["cleanup"]["clean"] != true,
+            "unexpected pair exit lacks matching host evidence"
+        );
+        let crash = PairCrash {
+            resource_uid,
+            pod_uid,
+            deployment: config.deployment,
+            placement: config.node,
+            host_pid: child.pid(),
+            application_pid: status["application_pid"]
+                .as_u64()
+                .context("missing paired application PID")?
+                .try_into()?,
+        };
+        let encoded = serde_json::to_vec(&crash)?;
+        ensure!(
+            encoded.len() < 4096,
+            "pair crash report exceeds termination message budget"
+        );
+        fs::write("/dev/termination-log", encoded)?;
+        return Ok(std::process::ExitCode::FAILURE);
+    }
     ensure!(
         stopping,
         "node exited before controller-owned Pod deletion: {exit}"
@@ -140,7 +181,7 @@ pub async fn run(path: &Path) -> Result<()> {
         "cleanup report exceeds termination-message limit"
     );
     fs::write("/dev/termination-log", encoded)?;
-    Ok(())
+    Ok(std::process::ExitCode::SUCCESS)
 }
 
 async fn supervise(

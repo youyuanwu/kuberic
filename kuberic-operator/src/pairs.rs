@@ -1,0 +1,423 @@
+use anyhow::{ensure, Context, Result};
+use kube::ResourceExt;
+use kuberic_fm::{PairEvent, PairReplacement, PairTermination, Phase};
+
+use crate::{
+    plan::{admitted, metadata, native_work_plan, pod_spec_matches, validate_allocation},
+    resources, Allocation, Binding, FrozenCohort, NativeReplicaIdentity, Observation, PairIdentity,
+    Plan, Settings,
+};
+
+pub(crate) fn initial(allocation: &Allocation, index: usize) -> Option<PairIdentity> {
+    allocation.spec.disposable_pairs.then(|| PairIdentity {
+        node_instance: 1,
+        replica: NativeReplicaIdentity {
+            replica_id: allocation.nodes[index].replica_id,
+            replica_instance: 1,
+        },
+    })
+}
+
+pub(crate) fn validate_rebind(
+    old: &FrozenCohort,
+    new: &FrozenCohort,
+    assignment: &PairReplacement,
+) -> Result<()> {
+    assignment.validate(&new.allocation.deployment, &new.allocation.partition)?;
+    let nodes = new.fm_config()?.nodes;
+    let index = nodes
+        .iter()
+        .position(|p| p == &assignment.replacement)
+        .context("missing successor placement")?;
+    ensure!(
+        old.allocation == new.allocation
+            && (0..3)
+                .filter(|i| *i != index)
+                .all(|i| old.bindings[i] == new.bindings[i]
+                    && assignment.survivors.contains(&nodes[i]))
+            && (old == new
+                || (old.fm_config()?.nodes[index] == assignment.predecessor.placement
+                    && old.bindings[index].pod_uid != new.bindings[index].pod_uid
+                    && old.bindings[index].config_map_uid != new.bindings[index].config_map_uid)),
+        "replacement changed a survivor or reused the predecessor"
+    );
+    Ok(())
+}
+
+pub(crate) fn plan(observation: &Observation, settings: &Settings) -> Result<Option<Plan>> {
+    let set = &observation.set;
+    let Some(status) = &set.status else {
+        return Ok(None);
+    };
+    if !set.spec.disposable_pairs
+        || status.teardown.is_some()
+        || (observation.pair_exit.is_none() && status.pair_retirement.is_none())
+        || (observation.fm.is_none()
+            && matches!(
+                status.phase,
+                crate::ControllerPhase::Configuring | crate::ControllerPhase::Recovering
+            )
+            && status.pair_retirement.is_some())
+    {
+        return Ok(None);
+    }
+    let cohort = status.cohort().context("pair loss before Pod binding")?;
+    let allocation = &cohort.allocation;
+    let deleting = set.metadata.deletion_timestamp.is_some();
+    validate_allocation(set, allocation, settings, !deleting)?;
+    admitted(observation, allocation)?;
+    let report = observation.fm.as_ref().context("missing live pair FM")?;
+    report.primary_index()?;
+    if status.phase == crate::ControllerPhase::Blocked {
+        return Ok(Some(Plan::Blocked(
+            status
+                .reason
+                .clone()
+                .context("blocked pair status has no reason")?,
+        )));
+    }
+    if status.phase == crate::ControllerPhase::Recovering {
+        if let Some(error) = &report.status.error {
+            anyhow::bail!("pair FM recovery failed: {error}");
+        }
+    }
+    ensure!(
+        set.finalizers().iter().any(|v| v == resources::FINALIZER)
+            && status
+                .native_authority
+                .as_ref()
+                .is_some_and(|a| a.owner.holder_id == observation.fm_holder_id)
+            && report.status.error.is_none()
+            && !report.joined,
+        "pair recovery lost its admitted owner or healthy FM"
+    );
+    crate::discovery::validate(observation, false)?;
+    crate::access::validate(observation, false)?;
+    crate::plan::validate_service(
+        set,
+        allocation,
+        observation
+            .service
+            .as_ref()
+            .context("missing pair Service")?,
+    )?;
+    let retired = status.pair_retirement.as_ref();
+    let exit = observation.pair_exit.as_ref();
+    let index = allocation
+        .nodes
+        .iter()
+        .position(|node| {
+            retired.map_or_else(
+                || exit.is_some_and(|e| e.placement.identity.id == node.node_id),
+                |r| r.node_id == node.node_id,
+            )
+        })
+        .context("unknown failed placement")?;
+    let binding = &cohort.bindings[index];
+    if retired.is_some_and(|r| r.predecessor != *binding) {
+        if report.cohort != cohort
+            || observation
+                .processes
+                .as_ref()
+                .is_none_or(|p| p.cohort != cohort)
+        {
+            let pair = report
+                .status
+                .pair_replacement
+                .as_ref()
+                .context("missing live repair assignment")?;
+            validate_rebind(&report.cohort, &cohort, pair)?;
+            return Ok(Some(Plan::BindPair(Box::new(pair.clone()))));
+        }
+        ensure!(exit.is_none(), "second pair exited during build");
+        return Ok(None);
+    }
+    ensure!(
+        report.cohort == cohort,
+        "pair recovery changed the live cohort"
+    );
+    ensure!(
+        crate::teardown::process_nodes(observation, &cohort)?.is_some_and(|nodes| nodes
+            .iter()
+            .all(|node| matches!(node.outcome, crate::CleanupState::Pending))),
+        "recovery requires the live process owner and no normal cleanup receipts"
+    );
+    let exit = exit.context("missing physical pair termination proof")?;
+    ensure!(
+        retired.is_none_or(|r| r.container_id == exit.container_id),
+        "terminated container changed"
+    );
+    ensure!(
+        binding.pod_uid == exit.pod_uid && exit.placement == cohort.fm_config()?.nodes[index],
+        "pair exit changed its Pod UID or incarnation"
+    );
+    if report.status.phase == Phase::Recovering {
+        let replay = kuberic_api::restart_recovery(set)?;
+        let removed = replay
+            .removed
+            .as_ref()
+            .context("missing retained removal")?;
+        if let Some(work) = &report.native_work {
+            let confirmed = crate::processes::PodProcesses::confirmed_removal(
+                observation.pods[index]
+                    .as_ref()
+                    .context("missing retained Pod")?,
+                &cohort,
+                retired.context("missing retirement")?,
+                removed,
+            )?;
+            ensure!(
+                &confirmed == exit
+                    && work.replayed_removal() == Some(removed)
+                    && work.after().completed.as_ref() == Some(&replay.expected)
+                    && work.after().repair == work.before().repair
+                    && work.after().accepted.is_none()
+                    && ((status.phase == crate::ControllerPhase::Recovering
+                        && replay.pending_removal.as_deref() == Some(work.before()))
+                        || (status.phase == crate::ControllerPhase::Restoring
+                            && kuberic_api::validate_authority(set)? == *work.after())),
+                "removal result no longer matches recovery authority"
+            );
+        } else {
+            ensure!(
+                status.phase == crate::ControllerPhase::Recovering,
+                "unexpected recovery session during retirement"
+            );
+            return Ok(Some(Plan::Wait));
+        }
+    }
+    let predecessor = PairTermination {
+        deployment: allocation.deployment.clone(),
+        partition: allocation.partition.clone(),
+        placement: exit.placement.clone(),
+        configuration_epoch: status
+            .native_authority
+            .as_ref()
+            .and_then(|a| a.repair.as_ref())
+            .map(|r| r.predecessor.configuration_epoch)
+            .or(status.configuration_epoch)
+            .context("pair exit before stable membership")?,
+        host_pid: exit.host_pid,
+        application_pid: exit.application_pid,
+    };
+    for (slot, current) in cohort.bindings.iter().enumerate() {
+        if slot == index && retired.is_some_and(|r| r.removal_epoch.is_some()) {
+            continue;
+        }
+        let pod = observation.pods[slot]
+            .as_ref()
+            .context("missing bound pair Pod")?;
+        let map = observation.config_maps[slot]
+            .as_ref()
+            .context("missing bound pair ConfigMap")?;
+        metadata(&pod.metadata, set, allocation, false)?;
+        metadata(&map.metadata, set, allocation, false)?;
+        let desired = resources::pod(set, allocation, slot)?;
+        ensure!(
+            pod.uid().as_ref() == Some(&current.pod_uid)
+                && pod_spec_matches(
+                    pod.spec.as_ref().context("missing bound Pod spec")?,
+                    desired.spec.as_ref().context("missing desired Pod spec")?
+                )
+                && pod.status.as_ref().is_some_and(|s| (slot == index
+                    || !matches!(s.phase.as_deref(), Some("Failed" | "Succeeded")))
+                    && s.container_statuses
+                        .as_ref()
+                        .is_none_or(|cs| cs.iter().all(|c| c.restart_count == 0)))
+                && pod.labels().get(resources::POD_UID) == Some(&current.pod_uid)
+                && pod.labels().get(resources::NODE_ID) == Some(&allocation.nodes[slot].node_id)
+                && pod
+                    .finalizers()
+                    .iter()
+                    .any(|f| f == crate::processes::FINALIZER)
+                && pod.status.as_ref().and_then(|s| s.pod_ip.as_ref()) == Some(&current.ip)
+                && map.uid().as_ref() == Some(&current.config_map_uid)
+                && resources::matches_config(map, &cohort, slot)?,
+            "pair resource binding changed"
+        );
+    }
+    let disabled = resources::disabled_selector(set)?;
+    if !crate::projection::routing_matches(observation, &disabled)? {
+        return Ok(Some(Plan::Route(disabled)));
+    }
+    if let Some(work) = &report.native_work {
+        if let Some(event) = work.pair_event() {
+            let proof = match event {
+                PairEvent::Terminated(proof)
+                | PairEvent::Replace {
+                    predecessor: proof, ..
+                } => proof,
+            };
+            ensure!(
+                *proof == predecessor,
+                "native decision changed verified pair exit"
+            );
+        }
+        // Survivor traffic can arrive under the new native placement before
+        // the supervisor has consumed the committed replacement binding.
+        if report.status.pair_replacement.is_none() || work.pair_event().is_some() {
+            return native_work_plan(observation);
+        }
+    }
+    let Some(retired) = retired else {
+        return Ok(Some(Plan::PairEvent(Box::new(PairEvent::Terminated(
+            predecessor,
+        )))));
+    };
+    let Some(removal_epoch) = retired.removal_epoch else {
+        return Ok(Some(Plan::Wait));
+    };
+    ensure!(
+        report.status.configuration_epoch == Some(removal_epoch)
+            && matches!(report.status.phase, Phase::Degraded | Phase::Restoring),
+        "missing survivor removal completion"
+    );
+    let pod = observation.pods[index].as_ref();
+    let map = observation.config_maps[index].as_ref();
+    if !retired.vacated {
+        if let Some(pod) = pod {
+            metadata(&pod.metadata, set, allocation, true)?;
+            ensure!(
+                pod.uid().as_ref() == Some(&binding.pod_uid),
+                "foreign predecessor Pod"
+            );
+            if pod.metadata.deletion_timestamp.is_none() {
+                return Ok(Some(Plan::DeletePod(index)));
+            }
+            return Ok(Some(
+                if pod
+                    .finalizers()
+                    .iter()
+                    .any(|v| v == crate::processes::FINALIZER)
+                {
+                    Plan::ReleaseCleanupReport(index)
+                } else {
+                    Plan::Wait
+                },
+            ));
+        }
+        if let Some(map) = map {
+            metadata(&map.metadata, set, allocation, true)?;
+            ensure!(
+                map.uid().as_ref() == Some(&binding.config_map_uid),
+                "foreign predecessor ConfigMap"
+            );
+            return Ok(Some(if map.metadata.deletion_timestamp.is_none() {
+                Plan::DeleteConfigMap(index)
+            } else {
+                Plan::Wait
+            }));
+        }
+        let mut next = status.clone();
+        next.pair_retirement.as_mut().unwrap().vacated = true;
+        return Ok(Some(Plan::Status(Box::new(next))));
+    }
+    for object in pod
+        .map(|pod| &pod.metadata)
+        .into_iter()
+        .chain(map.map(|map| &map.metadata))
+    {
+        metadata(object, set, allocation, deleting)?;
+        ensure!(
+            object
+                .annotations
+                .as_ref()
+                .and_then(|a| a.get(resources::REPLACES))
+                == Some(&binding.pod_uid),
+            "successor does not identify its retired predecessor"
+        );
+    }
+    if deleting {
+        if report.status.pair_replacement.is_none() {
+            if let Some(pod) = pod {
+                ensure!(
+                    pod.finalizers().is_empty(),
+                    "unbound successor already has a cleanup owner"
+                );
+                return Ok(Some(if pod.metadata.deletion_timestamp.is_some() {
+                    Plan::Wait
+                } else {
+                    Plan::DeletePod(index)
+                }));
+            }
+            if let Some(map) = map {
+                ensure!(
+                    map.immutable != Some(true),
+                    "unbound successor already configured"
+                );
+                return Ok(Some(if map.metadata.deletion_timestamp.is_some() {
+                    Plan::Wait
+                } else {
+                    Plan::DeleteConfigMap(index)
+                }));
+            }
+            return Ok(None);
+        }
+        ensure!(
+            pod.is_some() && map.is_some(),
+            "cannot recreate a missing successor during deletion"
+        );
+    }
+    let Some(map) = map else {
+        return Ok(Some(Plan::CreateConfigMap(index)));
+    };
+    ensure!(
+        map.uid().as_ref() != Some(&binding.config_map_uid)
+            && map.immutable != Some(true)
+            && map.data.as_ref().is_none_or(|data| data.is_empty()),
+        "successor configuration published before binding"
+    );
+    let Some(pod) = pod else {
+        return Ok(Some(Plan::CreatePod(index)));
+    };
+    let uid = pod.uid().context("unidentified successor Pod")?;
+    ensure!(
+        uid != binding.pod_uid
+            && pod.labels().get(resources::NODE_ID) == Some(&retired.node_id)
+            && pod.metadata.deletion_timestamp.is_none()
+            && map.metadata.deletion_timestamp.is_none()
+            && pod_spec_matches(
+                pod.spec.as_ref().context("missing replacement spec")?,
+                resources::pod(set, allocation, index)?
+                    .spec
+                    .as_ref()
+                    .context("missing desired spec")?
+            ),
+        "invalid replacement Pod"
+    );
+    if pod.labels().get(resources::POD_UID) != Some(&uid) {
+        return Ok(Some(Plan::LabelPod(index)));
+    }
+    let Some(ip) = pod.status.as_ref().and_then(|s| s.pod_ip.as_ref()) else {
+        return Ok(Some(Plan::Wait));
+    };
+    let Some(pair) = &report.status.pair_replacement else {
+        return Ok(Some(Plan::PairEvent(Box::new(PairEvent::Replace {
+            predecessor,
+            removal_epoch,
+            ip: Some(ip.parse()?),
+        }))));
+    };
+    ensure!(
+        pair.predecessor == predecessor
+            && pair.removal_epoch == removal_epoch
+            && pair.replacement.address.ip().to_string() == *ip,
+        "changed FM assignment"
+    );
+    let mut next = status.clone();
+    next.bindings.as_mut().unwrap()[index] = Binding {
+        pod_uid: uid,
+        config_map_uid: map.uid().context("unidentified replacement map")?,
+        ip: ip.clone(),
+        control_port: binding.control_port,
+        pair: Some(PairIdentity {
+            node_instance: pair.replacement.identity.instance,
+            replica: NativeReplicaIdentity {
+                replica_id: pair.replacement.replica_id,
+                replica_instance: pair.replacement.replica_instance,
+            },
+        }),
+    };
+    validate_rebind(&cohort, &next.cohort().unwrap(), pair)?;
+    Ok(Some(Plan::Status(Box::new(next))))
+}

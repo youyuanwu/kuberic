@@ -1,13 +1,15 @@
 //! Kuberic-owned process composition for an original volatile 3/2 Node.
 //! Fube supplies native Node/RA/RAP/Hosting, ingress and transport execution.
-//! No reconnect, peer replacement or runtime/store adoption.
+//! Standalone schema 2 can replace an explicitly fenced peer, never adopt its store.
 #![forbid(unsafe_code)]
 
 pub mod authority;
 pub mod config;
+mod handover;
 pub mod observer;
+mod replacement;
 
-pub use config::{AuthorityBinding, Config, Fm, Identity, Placement, RUN_ROOT};
+pub use config::{AuthorityBinding, Config, Fm, Identity, Lifetime, Placement, RUN_ROOT};
 use fube_hosting::local::{Activation, NodeContext, Options};
 use fube_local_host::manifest::Package;
 use fube_node::{
@@ -82,9 +84,16 @@ fn activation(config: &Config) -> Result<Activation> {
 
 struct Host {
     config: Config,
+    lifetime: Lifetime,
     peers: Vec<Peer>,
     fm: Option<Link>,
     fm_incoming: Option<Incoming>,
+    offline_reply: Option<handover::OfflineReply>,
+    add_replica_submissions: u64,
+    activate_submissions: u64,
+    last_activate_generation: Option<i64>,
+    activation_replays: u64,
+    get_lsn_submissions: u64,
     fm_loss: Option<String>,
     node: Option<Node>,
     store: Option<Arc<Store>>,
@@ -96,11 +105,19 @@ struct Host {
     error: Option<String>,
     targets: Targets,
     authority: Option<Arc<authority::Authority>>,
+    replacement: replacement::Updates,
+    handover: handover::Handover,
 }
 
 impl Host {
-    fn new(config: Config) -> Result<Self> {
+    fn new(mut config: Config, events: Option<replacement::Events>) -> Result<Self> {
         config.validate()?;
+        if let Some(replacement::Events::Parent { launch_owner, .. }) = &events {
+            // The immutable ConfigMap pins discovery; a later replacement
+            // bootstraps against the owner checked by the direct parent read.
+            config.fm.identity.instance = launch_owner.instance;
+            config.fm.generation = launch_owner.generation;
+        }
         let authority = config
             .authority
             .as_ref()
@@ -154,10 +171,17 @@ impl Host {
             })
             .collect();
         let owner = Self {
+            lifetime: Lifetime::from_schema(config.schema_version)?,
             config,
             peers,
             fm: None,
             fm_incoming: None,
+            offline_reply: None,
+            add_replica_submissions: 0,
+            activate_submissions: 0,
+            last_activate_generation: None,
+            activation_replays: 0,
+            get_lsn_submissions: 0,
             fm_loss: None,
             node: None,
             store: None,
@@ -169,6 +193,8 @@ impl Host {
             error: None,
             targets,
             authority,
+            replacement: replacement::Updates::new(events),
+            handover: handover::Handover::default(),
         };
         owner.status("starting", None)?;
         Ok(owner)
@@ -176,6 +202,11 @@ impl Host {
 
     fn fail(&mut self, error: String) {
         if self.error.is_none() {
+            if self.lifetime == Lifetime::DisposablePair {
+                if let Some(node) = &self.node {
+                    node.stop_admission();
+                }
+            }
             self.error = Some(error);
             if let Err(error) = emit(
                 &mut std::io::stderr().lock(),
@@ -194,9 +225,10 @@ impl Host {
     }
 
     fn control_error(&self) -> Option<&str> {
-        self.fm_loss
-            .as_deref()
-            .or_else(|| self.peers.iter().find_map(|peer| peer.loss.as_deref()))
+        self.fm_loss.as_deref().or_else(|| match self.lifetime {
+            Lifetime::FixedNode => self.peers.iter().find_map(|peer| peer.loss.as_deref()),
+            Lifetime::DisposablePair => None,
+        })
     }
 
     fn observe_channels(&mut self, stopping: bool) -> Result<()> {
@@ -229,14 +261,18 @@ impl Host {
         let state = snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.committed.as_ref());
-        let status = serde_json::json!({
-            "schema_version": 1, "protocol_profile": "external-fm-volatile-configured-v1",
+        let mut status = serde_json::json!({
+            "schema_version": 1, "protocol_profile": match self.lifetime {
+                Lifetime::FixedNode => "external-fm-volatile-configured-v1",
+                Lifetime::DisposablePair => "external-fm-volatile-pair-v2",
+            },
             "replica_set": {"target": self.config.target, "minimum": self.config.minimum, "immutable": true},
             "deployment": self.config.deployment, "node": self.config.node.identity,
             "name": self.config.name, "address": self.config.node.address, "stage": stage,
             "control_bootstrapped": self.bootstrapped,
             "control_unknown": self.error.is_some() || self.control_error().is_some(),
             "fm_connected": self.fm.as_ref().is_some_and(Self::live),
+            "fm_instance": self.node.as_ref().map(|node| node.fm_session().source.instance),
             "peers_connected": self.peers.iter().filter(|peer| peer.link.as_ref().is_some_and(Self::live)).count(),
             "application_pid": self.node.as_ref().and_then(|node| node.activation().process_status()).map(|process| process.pid),
             "runtime_root": self.node.as_ref().and_then(|node| node.activation().root()),
@@ -260,6 +296,12 @@ impl Host {
                 .map(|configuration| format!("{:?}", configuration.stage)),
             "primary_swap_stage": state.and_then(|state| state.swap.as_ref())
                 .map(|swap| format!("{:?}", swap.stage)),
+            "failover_progress": state.and_then(|state| state.swap.as_ref())
+                .filter(|swap| swap.failover)
+                .map(|swap| serde_json::json!({
+                    "local": swap.local_progress.as_ref().map(|replica| replica.last_lsn),
+                    "remote": swap.remote_progress.iter().map(|reply| reply.replica.replica.last_lsn).collect::<Vec<_>>(),
+                })),
             "configuration_members": state.and_then(|state| state.reconfiguration.as_ref())
                 .map(|configuration| configuration.request.replicas.0.iter().filter(|replica| replica.current_role.is_active()).count()),
             "generations": self.node.as_ref().map(|node| {
@@ -280,6 +322,57 @@ impl Host {
             "control_error": self.control_error(),
             "error": self.error.as_deref().or(self.control_error()), "cleanup": outcome,
         });
+        if let (Some(node), Some(state)) = (&self.node, state) {
+            if stage == "running" && snapshot.as_ref().is_some_and(|s| !s.fenced) {
+                if let Some(reply) = &self.offline_reply {
+                    status["offline_reply"] = reply
+                        .evidence(node, &self.config, state, self.adapter.replies())
+                        .unwrap_or_default();
+                }
+            }
+            let queued_replies = |body: &Configuration| {
+                self.adapter
+                    .replies()
+                    .iter()
+                    .filter(|item| {
+                        matches!(&item.effect, ra::Effect::DoReconfigurationReply(reply)
+                        if reply.error == 0 && reply.unit == body.unit
+                            && reply.replicas == body.replicas)
+                    })
+                    .count()
+            };
+            if let Some(configuration) = &state.reconfiguration {
+                status["activation_acks"] = configuration.activated.len().into();
+                if let Some(current) = &state.configuration {
+                    status["queued_configuration_replies"] = queued_replies(current).into();
+                }
+            }
+            status["fm_quiescent"] = self.adapter.fm_quiescent(node).into();
+            if let Some(swap) = state.swap.as_ref().filter(|s| s.failover) {
+                status["failover_activation_acks"] = swap.activated.len().into();
+                status["queued_failover_replies"] = queued_replies(&swap.body).into();
+            }
+            status["add_replica_submissions"] = self.add_replica_submissions.into();
+            status["activate_submissions"] = self.activate_submissions.into();
+            status["last_activate_generation"] = self.last_activate_generation.into();
+            status["activation_replays"] = self.activation_replays.into();
+            status["get_lsn_submissions"] = self.get_lsn_submissions.into();
+            status["remote_builds"] = state.remote_idles.iter().filter_map(|remote| {
+                let request = remote.fm_request.as_ref()?;
+                if request.unit != state.body.unit {
+                    return None;
+                }
+                let build = remote.build.as_ref()?;
+                let reply = remote.add_reply();
+                Some(serde_json::json!({
+                    "replica_id": request.replica.id, "replica_instance": request.replica.instance,
+                    "epoch": request.unit.current, "result": build.result,
+                    "queued_replies": self.adapter.replies().iter().filter(|item| {
+                        matches!(&item.effect, ra::Effect::AddReplicaReply(body) if Some(body) == reply.as_ref())
+                    }).count(),
+                }))
+            }).collect();
+        }
         let bytes = serde_json::to_vec(&status).map_err(err)?;
         if bytes.len() > fube_node::control::MAX_BODY_BYTES {
             return Err("Node status exceeds 64 KiB".into());
@@ -309,7 +402,12 @@ impl Host {
             .enumerate()
             .filter_map(|(index, peer)| {
                 let id = peer.placement.identity.native().expect("validated peer");
-                (number < u128::from_le_bytes(id.id)).then_some((u128::from_le_bytes(id.id), index))
+                (self.config.replacement.is_some()
+                    || (self.lifetime == Lifetime::DisposablePair
+                        && self.config.authority.is_some()
+                        && local.instance > 1)
+                    || number < u128::from_le_bytes(id.id))
+                .then_some((u128::from_le_bytes(id.id), index))
             })
             .collect();
         outgoing.sort_unstable();
@@ -371,7 +469,7 @@ impl Host {
         let version = FabricVersionInstance::native_default();
         let up = NodeUp::fresh_stateless(
             self.config.name.clone(),
-            "fube-node".into(),
+            self.lifetime.node_type().into(),
             self.config.node.address.into(),
             version,
         )
@@ -442,12 +540,28 @@ impl Host {
         Ok(())
     }
 
+    fn drive_node(&mut self, stopping: bool) -> Result<()> {
+        let node = self.node.as_mut().expect("started Node");
+        // drive polls the owned child even before registration or after IPC loss.
+        let result = node.drive();
+        if self.lifetime == Lifetime::DisposablePair {
+            if let Some(process) = node.activation().process_status() {
+                if process.exit_observed && !(stopping && process.termination_requested) {
+                    return Err(format!("paired application exited: pid={}", process.pid));
+                }
+            }
+        }
+        result.map_err(err)
+    }
+
     async fn step(&mut self, stopping: bool) -> Result<()> {
-        let Some(node) = self.node.as_mut() else {
-            return Ok(());
-        };
-        node.drive().map_err(err)?;
+        let empty_before_drive = self.adapter.replies().is_empty();
+        self.drive_node(stopping)?;
         self.observe_channels(stopping)?;
+        if !stopping && self.replacement.events.is_some() {
+            self.advance_replacement().await?;
+            self.advance_handover().await;
+        }
         let control_unknown = self.error.is_some() || self.control_error().is_some();
         let node = self.node.as_mut().expect("retained Node");
         if let Some(description) = &self.description {
@@ -468,10 +582,14 @@ impl Host {
             }
         }
         self.adapter.capture(node);
+        // Retain timer-driven Activate retries and delayed replies until
+        // the successor's exact replay has been submitted to the RA.
+        let hold_peers = self.handover.waiting_for_activation_replay();
         let target = self
             .adapter
             .peer_replies()
             .front()
+            .filter(|_| !hold_peers)
             .and_then(|reply| peer_target(&reply.effect));
         let selected = target.and_then(|target| {
             self.peers.iter().position(|peer| {
@@ -481,10 +599,20 @@ impl Host {
                     .is_ok_and(|identity| &identity == target)
             })
         });
+        let fm = self.fm.as_ref().filter(|link| Self::live(link));
+        if self.lifetime == Lifetime::DisposablePair {
+            handover::OfflineReply::observe(
+                &mut self.offline_reply,
+                empty_before_drive,
+                fm.is_some(),
+                self.adapter.replies(),
+                || node.fm_session(),
+            );
+        }
         self.adapter
             .advance_with_peer(
                 node,
-                self.fm.as_ref().filter(|link| Self::live(link)),
+                fm,
                 selected
                     .and_then(|index| self.peers[index].link.as_ref())
                     .filter(|link| Self::live(link)),
@@ -498,6 +626,9 @@ impl Host {
             return Ok(());
         }
         for peer in &mut self.peers {
+            if hold_peers {
+                break;
+            }
             let Some(link) = peer.link.as_ref().filter(|link| Self::live(link)) else {
                 continue;
             };
@@ -517,10 +648,16 @@ impl Host {
                             error,
                             stopping,
                         )?;
-                        if !stopping {
+                        if !stopping && self.lifetime == Lifetime::FixedNode {
                             return Ok(());
                         }
                         continue;
+                    }
+                    Err(wire::ReceiveError::Invalid(error))
+                        if self.lifetime == Lifetime::DisposablePair
+                            && kuberic_fm::closed_one_way(link, &error) =>
+                    {
+                        continue
                     }
                     Err(wire::ReceiveError::Invalid(error)) => return Err(error),
                 }
@@ -533,6 +670,20 @@ impl Host {
                     stopping,
                 )? {
                     Some(id) => {
+                        match incoming.action()?.as_str() {
+                            "Activate" => {
+                                self.activate_submissions =
+                                    self.activate_submissions.saturating_add(1);
+                                self.last_activate_generation = decode_activate(&incoming.message)
+                                    .ok()
+                                    .map(|(_, header)| header.number.generation);
+                            }
+                            "GetLSN" => {
+                                self.get_lsn_submissions =
+                                    self.get_lsn_submissions.saturating_add(1)
+                            }
+                            _ => {}
+                        }
                         self.adapter.track_peer_command(id)?;
                     }
                     None => peer.incoming = Some(incoming),
@@ -540,6 +691,9 @@ impl Host {
             }
         }
         if self.adapter.acknowledgements().len() == 32 {
+            return Ok(());
+        }
+        if self.handover.negotiating() && node.generation_state().upload_pending {
             return Ok(());
         }
         if let Some(link) = self.fm.as_ref().filter(|link| Self::live(link)) {
@@ -557,6 +711,13 @@ impl Host {
                 }
             }
             if let Some(mut incoming) = self.fm_incoming.take() {
+                if self.handover.negotiating() {
+                    if let Err(reason) = self.handover.admit(node, &incoming, &self.config) {
+                        self.fm_loss = Some(reason);
+                        link.retire();
+                        return Ok(());
+                    }
+                }
                 if !stopping {
                     if let Some(admission) =
                         self.ingress.generation(node, link, &mut incoming).await?
@@ -574,6 +735,17 @@ impl Host {
                 match self.ingress.fm_incoming(node, link, &incoming, stopping)? {
                     Admission::Retained => self.fm_incoming = Some(incoming),
                     Admission::Submitted(acknowledgement) => {
+                        if matches!(
+                            self.handover,
+                            handover::Handover::Replay(handover::Replay::Activation)
+                        ) {
+                            self.activation_replays = self.activation_replays.saturating_add(1);
+                            self.handover = handover::Handover::Active;
+                        }
+                        if incoming.action()? == "AddReplica" {
+                            self.add_replica_submissions =
+                                self.add_replica_submissions.saturating_add(1);
+                        }
                         if let Some(acknowledgement) = acknowledgement {
                             self.adapter.track_acknowledgement(acknowledgement)?;
                         }
@@ -584,16 +756,8 @@ impl Host {
         Ok(())
     }
 
-    async fn cleanup_node(&mut self, deadline: Instant) -> Result<()> {
+    async fn close_replica(&mut self, deadline: Instant) -> Result<()> {
         let partition = self.config.partition_id()?;
-        let Some(node) = &self.node else {
-            return Ok(());
-        };
-        let app_pid = node
-            .activation()
-            .process_status()
-            .map(|process| process.pid);
-        let root = node.activation().root().map(Path::to_path_buf);
         let graceful = deadline.min(Instant::now() + Duration::from_secs(8));
         let mut requested = false;
         loop {
@@ -616,6 +780,22 @@ impl Host {
             self.step(true).await?;
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
+        Ok(())
+    }
+
+    async fn cleanup_node(&mut self, deadline: Instant) -> Result<()> {
+        let Some(node) = &self.node else {
+            return Ok(());
+        };
+        let app_pid = node
+            .activation()
+            .process_status()
+            .map(|process| process.pid);
+        let root = node.activation().root().map(Path::to_path_buf);
+        let failed_pair = self.lifetime == Lifetime::DisposablePair && self.error.is_some();
+        if !failed_pair {
+            self.close_replica(deadline).await?;
+        }
         loop {
             let node = self.node.as_mut().expect("retained Node");
             let terminated = match node.terminate() {
@@ -628,7 +808,12 @@ impl Host {
             if terminated && node.quiescent() {
                 break;
             }
-            self.step(true).await?;
+            if failed_pair {
+                // Drain local Hosting releases without dispatching or admitting repairs.
+                node.drive().map_err(err)?;
+            } else {
+                self.step(true).await?;
+            }
             if Instant::now() >= deadline {
                 return Err("original Node physical cleanup incomplete".into());
             }
@@ -750,19 +935,47 @@ fn channel_loss(
 }
 
 /// Run once. Losing an admitted session never reconnects or grants promotion;
-/// the original owner stays alive until the caller requests local shutdown.
+/// the fixed owner stays alive until the caller requests local shutdown.
+/// Disposable pairs also stop on unexpected application exit or fatal drive error.
 /// The standalone native driver supplies no Kubernetes authority consumer.
 pub async fn run(
     config: Config,
     stop: impl Future<Output = Result<()>>,
+    authority: Option<authority::Requests>,
+) -> Result<Outcome> {
+    run_inner(config, stop, authority, None).await
+}
+
+pub async fn run_with_pair_events(
+    config: Config,
+    stop: impl Future<Output = Result<()>>,
+) -> Result<Outcome> {
+    if config.schema_version != Lifetime::DisposablePair as u32 || config.authority.is_some() {
+        return Err("pair events require a standalone schema 2 Node".into());
+    }
+    run_inner(
+        config,
+        stop,
+        None,
+        Some(replacement::Events::Supervisor(
+            kuberic_fm::pair_events().map_err(err)?,
+        )),
+    )
+    .await
+}
+
+async fn run_inner(
+    config: Config,
+    stop: impl Future<Output = Result<()>>,
     mut authority: Option<authority::Requests>,
+    events: Option<replacement::Events>,
 ) -> Result<Outcome> {
     if authority.is_some() && config.authority.is_none() {
         return Err(
             "local authority requests require a bound KubericSet authority consumer".into(),
         );
     }
-    let mut owner = Host::new(config)?;
+    let mut owner = Host::new(config, events)?;
     let identity = owner.config.node.identity.native()?;
     tokio::pin!(stop);
     let started = tokio::select! {
@@ -777,6 +990,9 @@ pub async fn run(
             tokio::select! {
                 result = &mut stop => {
                     if let Err(error) = result { owner.fail(error); }
+                    if owner.lifetime == Lifetime::DisposablePair {
+                        if let Err(error) = owner.drive_node(true) { owner.fail(error); }
+                    }
                     break;
                 }
                 _ = tokio::time::sleep(Duration::from_millis(2)) => {
@@ -792,11 +1008,18 @@ pub async fn run(
                         if let Err(error) = owner.status("running", None) { owner.fail(error); }
                         status_at = Instant::now() + Duration::from_millis(50);
                     }
+                    if owner.lifetime == Lifetime::DisposablePair && owner.error.is_some() {
+                        break;
+                    }
                 }
             }
         }
     }
     drop(authority);
+    if let handover::Handover::Connecting(task, _) = &mut owner.handover {
+        task.abort();
+        let _ = task.await;
+    }
     if let Err(error) = owner.status("stopping", None) {
         owner.fail(error);
     }

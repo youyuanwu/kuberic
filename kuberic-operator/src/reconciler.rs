@@ -107,6 +107,129 @@ impl Reconciler {
         self.observe_set(set).await
     }
 
+    /// Only a new, unpinned backend may claim a healthy pair cohort.
+    /// No listener or local process evidence is admitted until this CAS wins.
+    pub async fn claim_healthy(
+        &self,
+        set: &KubericSet,
+        predecessor: &crate::NativeOwner,
+    ) -> Result<()> {
+        self.claim_recovery(set, predecessor, Default::default())
+            .await
+    }
+
+    pub(crate) async fn claim_recovery(
+        &self,
+        set: &KubericSet,
+        predecessor: &crate::NativeOwner,
+        policy: crate::runtime::RepairRecoveryPolicy,
+    ) -> Result<()> {
+        ensure!(
+            self.sets.get(&set.name_any()).await? == *set,
+            StaleObservation::Resources
+        );
+        let recovery = kuberic_api::restart_recovery(set)?;
+        let mut next = set.status.clone().context("missing recovery status")?;
+        let allocation = next
+            .allocation
+            .clone()
+            .context("missing recovery allocation")?;
+        crate::plan::validate_allocation(set, &allocation, &self.settings, true)?;
+        if recovery.repairing() {
+            ensure!(
+                policy.allows(&recovery),
+                "restart at this repair stage is disabled"
+            );
+        }
+        if let Some(removed) = &recovery.removed {
+            let retired = next
+                .pair_retirement
+                .as_ref()
+                .context("missing retirement")?;
+            let slot = allocation
+                .nodes
+                .iter()
+                .find(|n| n.node_id == retired.node_id)
+                .context("missing retired slot")?;
+            let pod = self.pods.get(&slot.pod_name).await?;
+            crate::plan::metadata(&pod.metadata, set, &allocation, false)?;
+            crate::processes::PodProcesses::confirmed_removal(
+                &pod,
+                &next.cohort().context("missing cohort")?,
+                retired,
+                removed,
+            )?;
+        }
+        let native = next
+            .native_authority
+            .as_mut()
+            .context("missing recovery authority")?;
+        ensure!(
+            self.processes.supports_pairs()
+                && self.fm.allocation().await?.is_none()
+                && self.processes.allocation().await?.is_none()
+                && self
+                    .fm
+                    .owner_scope(&allocation.resource_uid, None)
+                    .await
+                    .is_none()
+                && set.finalizers().iter().any(|f| f == resources::FINALIZER)
+                && allocation.fm.discovery()?.is_some()
+                && predecessor.instance == allocation.fm.instance
+                && predecessor.generation == allocation.fm.generation
+                && predecessor.holder_id != self.fm.holder_id(),
+            "invalid or already occupied FM recovery scope"
+        );
+        let successor = crate::NativeOwner {
+            holder_id: self.fm.holder_id(),
+            instance: predecessor
+                .instance
+                .checked_add(1)
+                .context("FM instance exhausted")?,
+            generation: predecessor
+                .generation
+                .checked_add(1)
+                .context("FM generation exhausted")?,
+        };
+        if native.owner != successor {
+            ensure!(
+                &native.owner == predecessor
+                    && if recovery.pending_removal.is_some() {
+                        next.phase == ControllerPhase::Reconfiguring
+                    } else if recovery.repairing() {
+                        next.phase == ControllerPhase::Restoring
+                    } else {
+                        next.phase == ControllerPhase::Serving
+                            && next
+                                .service_endpoint
+                                .as_ref()
+                                .is_some_and(|e| !e.is_empty())
+                    },
+                StaleObservation::Owner
+            );
+            native.owner = successor.clone();
+            next.phase = ControllerPhase::Configuring;
+            next.service_endpoint = None;
+            self.commit_authority(set, next).await?;
+        } else {
+            ensure!(
+                next.phase == ControllerPhase::Configuring && next.service_endpoint.is_none(),
+                StaleObservation::Owner
+            );
+        }
+        self.fm.reserve(&allocation).await?;
+        self.processes.reserve(&allocation).await?;
+        ensure!(
+            self.fm
+                .owner_scope(&allocation.resource_uid, Some(&successor))
+                .await
+                .as_ref()
+                == Some(&successor),
+            StaleObservation::Owner
+        );
+        Ok(())
+    }
+
     async fn observe_set(&self, set: KubericSet) -> Result<Observation> {
         let name = set.name_any();
         let uid = set.uid().context("KubericSet has no UID")?;
@@ -155,6 +278,8 @@ impl Reconciler {
         };
         let node_access = self.access.observe(&name).await?;
         Ok(Observation {
+            pair_exit: self.processes.pair_exit().await?,
+            supports_pairs: self.processes.supports_pairs(),
             set,
             pods,
             config_maps,
@@ -258,8 +383,10 @@ impl Reconciler {
                     .context("owner fence has no allocation")?;
                 ensure!(
                     native.owner.holder_id == self.fm.holder_id()
-                        && native.owner.instance == allocation.fm.instance
-                        && native.owner.generation == allocation.fm.generation,
+                        && ((native.owner.instance == allocation.fm.instance
+                            && native.owner.generation == allocation.fm.generation)
+                            || (allocation.spec.disposable_pairs
+                                && kuberic_api::successor_of(&native.owner, &allocation.fm))),
                     StaleObservation::Owner
                 );
             }
@@ -394,6 +521,15 @@ impl Reconciler {
         let accepted = set.status.as_ref().cloned().unwrap_or_default();
         let allocation = accepted.allocation.as_ref();
         match plan {
+            Plan::PairEvent(event) => {
+                let cohort = accepted.cohort().context("missing pair cohort")?;
+                self.fm.pair_event(&cohort, *event).await?;
+            }
+            Plan::BindPair(assignment) => {
+                let cohort = accepted.cohort().context("missing replacement binding")?;
+                self.fm.bind_pair(&cohort, &assignment).await?;
+                self.processes.bind_pair(&cohort, &assignment).await?;
+            }
             Plan::FenceProjection(target) => {
                 Box::pin(self.fence_projection(&current, target)).await?;
             }
@@ -539,6 +675,15 @@ impl Reconciler {
             Plan::StartFm(cohort) => {
                 self.fm.start(&cohort).await?;
             }
+            Plan::RecoverFm(recovery) => {
+                let cohort = accepted.cohort().context("missing recovery bindings")?;
+                let owner = &accepted
+                    .native_authority
+                    .as_ref()
+                    .context("missing recovery owner")?
+                    .owner;
+                self.fm.recover(&cohort, owner, *recovery).await?;
+            }
             Plan::ConfigureNode(index) => {
                 let cohort = accepted.cohort().context("missing frozen cohort")?;
                 let mut map = current
@@ -575,6 +720,8 @@ impl Reconciler {
             }
             Plan::Status(status) => {
                 if status.allocation != accepted.allocation
+                    || status.pair_retirement != accepted.pair_retirement
+                    || status.bindings != accepted.bindings
                     || status.native_authority != accepted.native_authority
                     || status.primary_node_id != accepted.primary_node_id
                     || status.configuration_epoch != accepted.configuration_epoch
@@ -635,7 +782,8 @@ impl Reconciler {
                     .as_mut()
                     .context("missing retained teardown")?;
                 teardown.stage = stage;
-                if stage == TeardownStage::Pods {
+                if stage == TeardownStage::Pods && !teardown.cohort.allocation.spec.disposable_pairs
+                {
                     teardown.native_deleted = teardown
                         .cohort
                         .allocation
@@ -903,6 +1051,19 @@ impl Reconciler {
                         .clone(),
                 };
                 service.metadata = metadata;
+                if target == ProjectionTarget::ClientService
+                    && current.set.spec.disposable_pairs
+                    && current.set.status.as_ref().is_some_and(|status| {
+                        status.phase == ControllerPhase::Configuring
+                            && status.configuration_epoch.is_some()
+                    })
+                {
+                    service
+                        .spec
+                        .as_mut()
+                        .context("missing client service spec")?
+                        .selector = Some(resources::disabled_selector(&current.set)?);
+                }
                 self.services
                     .replace(&service.name_any(), &PostParams::default(), &service)
                     .await?;
@@ -938,6 +1099,43 @@ impl Reconciler {
                     .context("missing FM EndpointSlice")?
                     .clone();
                 endpoints.metadata = metadata;
+                let allocation = current
+                    .set
+                    .status
+                    .as_ref()
+                    .and_then(|s| s.allocation.as_ref())
+                    .context("missing discovery allocation")?;
+                if allocation.spec.disposable_pairs
+                    && kuberic_api::successor_of(owner, &allocation.fm)
+                {
+                    ensure!(
+                        !current.fm_foreign_endpoints
+                            && endpoints
+                                .metadata
+                                .annotations
+                                .as_ref()
+                                .and_then(|a| a.get(crate::discovery::SERVICE_UID))
+                                == allocation.fm.service_uid.as_ref()
+                            && current
+                                .fm_service
+                                .as_ref()
+                                .and_then(|service| service.uid())
+                                == allocation.fm.service_uid,
+                        "cannot replace foreign FM discovery"
+                    );
+                    let desired = crate::discovery::endpoint_slice(
+                        &current.set,
+                        allocation,
+                        current.fm_listener.context("missing recovery listener")?,
+                    )?;
+                    endpoints.endpoints = desired.endpoints;
+                    endpoints.ports = desired.ports;
+                    endpoints
+                        .metadata
+                        .annotations
+                        .get_or_insert_default()
+                        .extend(desired.metadata.annotations.unwrap_or_default());
+                }
                 self.endpoints
                     .replace(&endpoints.name_any(), &PostParams::default(), &endpoints)
                     .await?;

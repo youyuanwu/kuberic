@@ -1,0 +1,176 @@
+use std::time::Duration;
+
+use fube_node::control::wire::{self, Target};
+use kuberic_fm::PairReplacement;
+use tokio::{net::TcpListener, sync::mpsc, time::Instant};
+
+use crate::{err, ra, Host, Peer, Placement, Result};
+
+pub(super) enum Events {
+    Supervisor(mpsc::Receiver<anyhow::Result<PairReplacement>>),
+    Parent {
+        launch_owner: kuberic_api::NativeOwner,
+        updates: mpsc::Receiver<ParentUpdate>,
+    },
+}
+
+pub(super) enum ParentUpdate {
+    Peer(Update),
+    Owner(crate::Fm, Box<kuberic_fm::Recovery>),
+}
+
+pub(super) struct Update {
+    pub previous: Placement,
+    pub replacement: Placement,
+    pub survivors: [Placement; 2],
+    pub removal_epoch: i64,
+}
+
+#[derive(Default)]
+pub(super) struct Updates {
+    pub events: Option<Events>,
+    pending: Option<(Update, Instant)>,
+    listener: Option<(usize, TcpListener, Instant)>,
+}
+
+impl Updates {
+    pub fn new(events: Option<Events>) -> Self {
+        Self {
+            events,
+            ..Default::default()
+        }
+    }
+}
+
+impl Host {
+    pub(super) async fn advance_replacement(&mut self) -> Result<()> {
+        if let Some((slot, listener, deadline)) = &self.replacement.listener {
+            if Instant::now() >= *deadline {
+                return Err("replacement peer connection timed out".into());
+            }
+            let Ok(accepted) =
+                tokio::time::timeout(Duration::from_millis(1), listener.accept()).await
+            else {
+                return Ok(());
+            };
+            let (stream, address) = accepted.map_err(err)?;
+            let peer = &mut self.peers[*slot];
+            if address.ip() != *peer.placement.address.ip() {
+                return Ok(());
+            }
+            peer.link = Some(
+                self.targets
+                    .accept(
+                        &peer.placement.identity.native()?,
+                        stream,
+                        (*deadline).min(wire::deadline()),
+                    )
+                    .await?,
+            );
+            self.replacement.listener = None;
+            return Ok(());
+        }
+
+        let (assignment, deadline) = match self.replacement.pending.take() {
+            Some(pending) => pending,
+            None => {
+                let events = self.replacement.events.as_mut().expect("pair owner");
+                let update = match events {
+                    Events::Supervisor(events) => {
+                        let Ok(event) = events.try_recv() else {
+                            return Ok(());
+                        };
+                        let pair = event.map_err(err)?;
+                        pair.validate(&self.config.deployment, &self.config.partition)
+                            .map_err(err)?;
+                        Update {
+                            previous: pair.predecessor.placement,
+                            replacement: pair.replacement,
+                            survivors: pair.survivors,
+                            removal_epoch: pair.removal_epoch,
+                        }
+                    }
+                    Events::Parent { updates, .. } => {
+                        let Ok(event) = updates.try_recv() else {
+                            return Ok(());
+                        };
+                        match event {
+                            ParentUpdate::Peer(update) => update,
+                            ParentUpdate::Owner(fm, recovery) => {
+                                self.handover.request(fm, recovery);
+                                return Ok(());
+                            }
+                        }
+                    }
+                };
+                (update, Instant::now() + self.config.startup_budget())
+            }
+        };
+        if Instant::now() >= deadline {
+            return Err("peer replacement did not drain before deadline".into());
+        }
+        if self.control_error().is_some() {
+            return Ok(());
+        }
+        let old = &assignment.previous;
+        if self.peers.iter().any(|peer| {
+            peer.placement.identity.id == old.identity.id
+                && peer.placement.identity.instance > old.identity.instance
+        }) {
+            return Ok(());
+        }
+        let slot = self
+            .peers
+            .iter()
+            .position(|peer| peer.placement == *old)
+            .ok_or("replacement does not match the exact predecessor")?;
+        if !assignment.survivors.contains(&self.config.node)
+            || !assignment
+                .survivors
+                .contains(&self.peers[1 - slot].placement)
+        {
+            return Err("replacement changed a surviving placement".into());
+        }
+        let node = self.node.as_mut().expect("started Node");
+        let state = node
+            .snapshot(self.config.partition_id()?.guid.0)
+            .committed
+            .ok_or("replacement requires a surviving replica")?;
+        if state.body.unit.current.configuration != assignment.removal_epoch {
+            return Err("peer replacement does not match local removal epoch".into());
+        }
+        let previous = old.identity.native()?;
+        let successor = assignment.replacement.identity.native()?;
+        self.adapter.capture(node);
+        match node.replace_peer_after_fencing(&previous, successor.clone()) {
+            Ok(()) => {}
+            Err(fube_node::local::Error::Ra(ra::Failure::Capacity)) => {
+                self.replacement.pending = Some((assignment, deadline));
+                return Ok(());
+            }
+            Err(error) => return Err(err(error)),
+        }
+        // Once the RA advances, a partial transport/ingress rebind is fatal.
+        self.targets
+            .replace_after_fencing(
+                &previous,
+                Target::new(successor, wire::Role::Peer, None, self.config.generation()?)?,
+                deadline.min(wire::deadline()),
+            )
+            .await?;
+        self.adapter.retire_peer(&previous)?;
+        self.peers[slot] = Peer {
+            placement: assignment.replacement.clone(),
+            link: None,
+            incoming: None,
+            loss: None,
+        };
+        self.config.peers[slot] = assignment.replacement;
+        self.ingress = self.config.ingress()?;
+        let listener = TcpListener::bind(self.config.node.address)
+            .await
+            .map_err(err)?;
+        self.replacement.listener = Some((slot, listener, deadline));
+        Ok(())
+    }
+}

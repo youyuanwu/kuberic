@@ -9,18 +9,28 @@ use tokio::{
 };
 
 use crate::{
-    Config, ListenerBinding, NativeProposal, NativeWork, Phase, State, Status, SwitchoverProposal,
+    Config, Lifetime, ListenerBinding, NativeProposal, NativeWork, PairEvent, Phase, State, Status,
+    SwitchoverProposal,
 };
 use std::sync::Arc;
 
 pub struct NativeControl {
+    pub resume_activation: crate::ActivationRecovery,
     pub work: mpsc::Sender<NativeWork>,
     pub notify: Arc<dyn Fn() -> Result<()> + Send + Sync>,
+    pub pair_events: Option<mpsc::Receiver<Result<PairEvent>>>,
+    pub recovery: Option<crate::Recovery>,
 }
 
 struct Acceptance {
     control: Option<NativeControl>,
     serial: u64,
+}
+
+struct Controls {
+    requests: mpsc::Receiver<SwitchoverRequest>,
+    native: Option<NativeControl>,
+    events: mpsc::Receiver<Result<PairEvent>>,
 }
 
 impl Acceptance {
@@ -79,6 +89,20 @@ async fn send_outbound(links: &[Option<Link>], outbound: crate::Outbound) -> Res
         .map_err(anyhow::Error::msg)
 }
 
+fn transport_loss(error: &wire::Failure) -> bool {
+    matches!(
+        error,
+        wire::Failure::Io(_)
+            | wire::Failure::Native(furpc::Error::Transport { .. } | furpc::Error::Closed)
+    )
+}
+
+/// Pinned fube can report a retired one-way response slot as Invalid("Closed")
+/// after validating the source. Never treat other validation errors as EOF.
+pub fn closed_one_way(link: &Link, error: &str) -> bool {
+    error == "Closed" && link.terminal_error().as_ref().is_some_and(transport_loss)
+}
+
 pub enum SwitchoverRequest {
     Propose {
         target_node_id: String,
@@ -124,6 +148,34 @@ pub async fn run(
     .await
 }
 
+/// Standalone, trusted local process owner only. The native channels cannot
+/// supply physical termination evidence.
+pub async fn run_with_pair_events(
+    config: Config,
+    listener: impl Into<ListenerBinding>,
+    shutdown: impl Future<Output = Result<()>>,
+    events: mpsc::Receiver<Result<PairEvent>>,
+    observe: impl FnMut(&Status) -> Result<()>,
+) -> Result<()> {
+    ensure!(
+        config.schema_version == Lifetime::DisposablePair as u32,
+        "pair events require standalone schema 2"
+    );
+    run_inner(
+        config,
+        listener.into(),
+        shutdown,
+        std::future::pending(),
+        Controls {
+            requests: mpsc::channel(1).1,
+            native: None,
+            events,
+        },
+        observe,
+    )
+    .await
+}
+
 /// Invalidation stops new FM intent and withdraws publication. It does not
 /// certify that a remote application writer has stopped.
 pub async fn run_guarded(
@@ -139,8 +191,11 @@ pub async fn run_guarded(
         listener.into(),
         shutdown,
         invalidated,
-        requests,
-        None,
+        Controls {
+            requests,
+            native: None,
+            events: mpsc::channel(1).1,
+        },
         observe,
     )
     .await
@@ -152,16 +207,27 @@ pub async fn run_controlled(
     shutdown: impl Future<Output = Result<()>>,
     invalidated: impl Future<Output = String>,
     requests: mpsc::Receiver<SwitchoverRequest>,
-    control: NativeControl,
+    mut control: NativeControl,
     observe: impl FnMut(&Status) -> Result<()>,
 ) -> Result<()> {
+    ensure!(
+        (config.schema_version == Lifetime::DisposablePair as u32) == control.pair_events.is_some(),
+        "pair owner channel must match the FM lifetime"
+    );
+    let events = control
+        .pair_events
+        .take()
+        .unwrap_or_else(|| mpsc::channel(1).1);
     run_inner(
         config,
         listener.into(),
         shutdown,
         invalidated,
-        requests,
-        Some(control),
+        Controls {
+            requests,
+            native: Some(control),
+            events,
+        },
         observe,
     )
     .await
@@ -172,8 +238,7 @@ async fn run_inner(
     listener: ListenerBinding,
     shutdown: impl Future<Output = Result<()>>,
     invalidated: impl Future<Output = String>,
-    requests: mpsc::Receiver<SwitchoverRequest>,
-    control: Option<NativeControl>,
+    controls: Controls,
     mut observe: impl FnMut(&Status) -> Result<()>,
 ) -> Result<()> {
     config.validate()?;
@@ -189,7 +254,7 @@ async fn run_inner(
             result = drive(
                 &config,
                 listener,
-                (shutdown, requests, control),
+                (shutdown, controls),
                 &mut state,
                 &mut links,
                 &mut previous,
@@ -221,21 +286,101 @@ async fn run_inner(
 async fn drive(
     config: &Config,
     listener: TcpListener,
-    control: (
-        impl Future<Output = Result<()>>,
-        mpsc::Receiver<SwitchoverRequest>,
-        Option<NativeControl>,
-    ),
+    control: (impl Future<Output = Result<()>>, Controls),
     state: &mut State,
     links: &mut [Option<Link>],
     previous: &mut Option<Status>,
     observe: &mut impl FnMut(&Status) -> Result<()>,
 ) -> Result<()> {
     let started = Instant::now();
-    let (shutdown, mut requests, control) = control;
-    let mut acceptance = Acceptance { control, serial: 0 };
+    let pairs = config.schema_version == Lifetime::DisposablePair as u32;
+    let (shutdown, controls) = control;
+    let Controls {
+        mut requests,
+        native,
+        mut events,
+    } = controls;
+    let mut acceptance = Acceptance {
+        control: native,
+        serial: 0,
+    };
     let mut stopping = false;
     let mut admitted = [false; 3];
+    if let Some((recovery, resume_activation)) = acceptance.control.as_mut().and_then(|control| {
+        control
+            .recovery
+            .take()
+            .map(|r| (r, control.resume_activation))
+    }) {
+        let recovered = tokio::time::timeout(
+            Duration::from_secs(45),
+            recovery.negotiate(config, &listener, links, state, resume_activation),
+        )
+        .await
+        .with_context(|| {
+            let missing_primary = config.nodes.iter().zip(links.iter()).any(|(node, link)| {
+                node.identity.id == recovery.expected.primary_node_id && link.is_none()
+            });
+            if missing_primary && recovery.pending_removal.is_some() && recovery.primary_removed() {
+                format!(
+                    "FM recovery deadline: candidate {} did not connect for promotion replay; native write access may still be granted",
+                    recovery.expected.primary_node_id
+                )
+            } else if missing_primary && recovery.pending_removal.is_some() {
+                format!(
+                    "FM recovery deadline: Primary {} did not connect for removal replay; native write access may still be granted",
+                    recovery.expected.primary_node_id
+                )
+            } else if missing_primary && recovery.pending_admission.is_some() {
+                format!(
+                    "FM recovery deadline: Primary {} did not connect for admission replay; native write access may still be granted",
+                    recovery.expected.primary_node_id
+                )
+            } else if missing_primary && recovery.pending_build.is_some() {
+                format!(
+                    "FM recovery deadline: Primary {} did not connect for build replay",
+                    recovery.expected.primary_node_id
+                )
+            } else {
+                "FM recovery deadline".to_string()
+            }
+        })??;
+        if let Some(before) = recovery.pending_admission.or(recovery.pending_removal) {
+            // Replay proved execution. The parent still holds C and T until
+            // the reconciler commits the result and releases this barrier.
+            let decision = match recovery.removed {
+                Some(removed) => crate::native::NativeDecision::ReplayedRemoval(Box::new(removed)),
+                None => crate::native::NativeDecision::ReplayedAdmission,
+            };
+            let proposal = NativeProposal::new(
+                acceptance.next()?,
+                config,
+                *before,
+                recovered.authority_projection(),
+                recovered.status(),
+                None,
+                decision,
+            );
+            let permit = acceptance.permit(proposal).await?;
+            let result = if links.iter().zip(&config.nodes).all(|(link, node)| {
+                if recovery.expected.members.contains_key(&node.identity.id) {
+                    link.as_ref().is_some_and(Link::is_live)
+                } else {
+                    link.is_none()
+                }
+            }) {
+                publish(&recovered, previous, observe)
+            } else {
+                Err(anyhow::anyhow!(
+                    "lost a survivor before configuration acceptance"
+                ))
+            };
+            finish_native(permit, result)?;
+        }
+        *state = recovered;
+        // Keep any removed slot closed until the accepted replacement event.
+        admitted.fill(true);
+    }
     tokio::pin!(shutdown);
     loop {
         let now = started.elapsed();
@@ -290,6 +435,39 @@ async fn drive(
             return Ok(());
         }
         tokio::select! {
+            Some(event) = events.recv(), if !stopping => {
+                let event = event?;
+                let (receipt, replacing) = match &event {
+                    PairEvent::Terminated(receipt) => (receipt, false),
+                    PairEvent::Replace { predecessor, .. } => (predecessor, true),
+                };
+                if state.superseded(receipt) {
+                    continue;
+                }
+                let node = config.nodes.iter().position(|node| node.identity.id == receipt.placement.identity.id)
+                    .context("foreign pair event")?;
+                let proposal = state.propose_native_pair(acceptance.next()?, event, started.elapsed())?;
+                let permit = if acceptance.control.is_some() {
+                    Some(acceptance.permit(proposal.clone()).await?)
+                } else { None };
+                let result = async {
+                    state.accept_native_proposal(proposal, started.elapsed())?;
+                    if replacing {
+                        ensure!(links[node].is_none(), "predecessor link still retained");
+                        admitted[node] = false;
+                    } else {
+                        if let Some(link) = links[node].take() {
+                            link.close().await.map_err(anyhow::Error::msg)?;
+                        }
+                    }
+                    publish(state, previous, observe)
+                }.await;
+                if let Some(permit) = permit {
+                    finish_native(permit, result)?;
+                } else {
+                    result?;
+                }
+            }
             Some(request) = requests.recv(), if !stopping => {
                 match request {
                     SwitchoverRequest::Propose {
@@ -333,7 +511,7 @@ async fn drive(
             }
             accepted = listener.accept() => {
                 let (stream, source) = accepted?;
-                let node = config.nodes.iter().position(|node| source.ip() == *node.address.ip());
+                let node = (0..config.nodes.len()).find(|index| source.ip() == *state.placement(*index).address.ip());
                 if let Some(node) = node.filter(|node| !admitted[*node] && !stopping) {
                     let channel = wire::accept(
                         stream,
@@ -343,7 +521,7 @@ async fn drive(
                     links[node] = Some(Link::new(
                         channel,
                         config.fm.identity.native().map_err(anyhow::Error::msg)?,
-                        config.nodes[node].identity.native().map_err(anyhow::Error::msg)?,
+                        state.placement(node).identity.native().map_err(anyhow::Error::msg)?,
                         config.generation()?,
                     ).map_err(anyhow::Error::msg)?);
                     admitted[node] = true;
@@ -362,12 +540,19 @@ async fn drive(
                 continue;
             };
             let mut incoming = match link
-                .receive(Instant::now() + Duration::from_millis(1))
+                .receive_checked(Instant::now() + Duration::from_millis(1))
                 .await
             {
                 Ok(Some(incoming)) => incoming,
                 Ok(None) => continue,
                 Err(error) => {
+                    let lost = match &error {
+                        wire::ReceiveError::Invalid(reason) => {
+                            pairs && closed_one_way(&link, reason)
+                        }
+                        wire::ReceiveError::Transport(cause) => transport_loss(cause),
+                    };
+                    ensure!(lost, "node {node} native channel failed: {error}");
                     state
                         .disconnected(node)
                         .with_context(|| format!("original node {node} receive failed: {error}"))?;
@@ -403,19 +588,33 @@ async fn drive(
                     state.accept_observation(proposal)?
                 };
                 if let Some(response) = response {
-                    if let Some(reply) = incoming.reply.take() {
+                    let result = if let Some(reply) = incoming.reply.take() {
                         reply
                             .reply(
                                 link.seal(response).map_err(anyhow::Error::msg)?,
                                 wire::deadline(),
                             )
-                            .await?;
+                            .await
+                            .map_err(anyhow::Error::from)
                     } else {
                         ensure!(
                             wire::action(&response).map_err(anyhow::Error::msg)? != "NodeUpAck",
                             "NodeUp is missing its original correlated reply context"
                         );
-                        link.send(response).await.map_err(anyhow::Error::msg)?;
+                        link.send(response).await.map_err(anyhow::Error::msg)
+                    };
+                    if let Err(error) = result {
+                        if !pairs
+                            || !link.terminal_error().as_ref().is_some_and(transport_loss)
+                                && !state.is_lost_pair(node)
+                        {
+                            return Err(error);
+                        }
+                        state
+                            .disconnected(node)
+                            .with_context(|| format!("node {node} reply failed: {error}"))?;
+                        link.close().await.map_err(anyhow::Error::msg)?;
+                        *slot = None;
                     }
                 } else {
                     ensure!(
