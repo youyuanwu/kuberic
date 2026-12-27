@@ -266,11 +266,19 @@ commits direct writes while the last update is held and after refusal.
 Only the surviving Secondary reconnects. The parent retains the failed
 Pod, its ConfigMap and the three-voter loss; no replacement is allocated.
 
-**Next: review reply retirement.** Compare the separate proposals for
-[build](validation.md#unsent-build-reply-at-handover) and
-[configuration](validation.md#unsent-configuration-reply-at-handover)
-results. Qualify the exact session and completion guards before changing
-the adapter or relaxing any Kuberic refusal.
+**Reply retirement review: blocked on upstream evidence.** The
+[review](validation.md#reply-retirement-review) separates a matching
+native result from proof of delivery ownership. `offline_reply` records
+local observations only. The pinned adapter lacks request-to-link
+provenance, send-attempt tracking and a check for receipts buffered
+behind the visible reply. Do not discard or retarget the queue.
+
+**Next: build-only adapter review gate.** Before changing fube or its pin,
+agree on the predecessor fence, atomic refusal cases and the exact
+[build replay contract](validation.md#unsent-build-reply-at-handover).
+Keep [configuration replies](validation.md#unsent-configuration-reply-at-handover)
+separate: an `End` handover has already been refused by the time the
+final callback returns.
 
 ## Later phases
 

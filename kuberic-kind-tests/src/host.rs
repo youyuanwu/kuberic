@@ -1128,6 +1128,33 @@ impl Cluster {
                 "--node-index",
                 &index.to_string(),
             ])?)?;
+            if scenario.expects_refusal() {
+                let expected = match scenario {
+                    Scenario::ActiveCopyFmRestart if index == 1 => Some("build"),
+                    Scenario::LatePromotionFmRestart if index == 0 => Some("promotion"),
+                    _ if scenario.final_update_primary() == Some(index) => Some("configuration"),
+                    _ => None,
+                };
+                let reply = &status["offline_reply"];
+                if let Some(kind) = expected.filter(|_| generation == 2) {
+                    ensure!(
+                        reply["kind"] == kind
+                            && reply["fm_instance"] == cohort.allocation.fm.instance
+                            && reply["generation"] == cohort.allocation.fm.generation
+                            && reply["epoch"] == status["replica_epoch"]
+                            && reply["operation"].is_u64()
+                            && status["fm_connected"] == false
+                            && status["fm_quiescent"] == false,
+                        "missing matching offline {kind} result: {status}"
+                    );
+                    eprintln!("{}: {reply}", scenario.name());
+                } else {
+                    ensure!(
+                        reply.is_null(),
+                        "unexpected offline reply at slot {index}: {reply}"
+                    );
+                }
+            }
             if let Some(primary) = scenario.final_update_primary() {
                 let leader = index == primary;
                 let placement = &cohort.fm_config()?.nodes[index];

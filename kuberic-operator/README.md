@@ -135,6 +135,13 @@ leaves the set `Blocked` and routing disabled. In the Primary's local
 `result: 0` with `queued_replies: 1` means successful copy, not admission.
 These diagnostics are not a recovery store.
 
+`offline_reply` is a [read-only delivery observation](../docs/replica-manager/validation.md#reply-retirement-review)
+for disposable pairs. It identifies a single matching success first seen
+without an FM link to send on, with its operation, observed FM instance,
+generation and replica epoch. A matching queue count alone is weaker: a
+failed send can leave the reply queued. Neither signal proves which link
+originally accepted the request or permits removing or resending the reply.
+
 ## Restart before the admission status commit
 
 `--experimental-admission-restart` requires `--experimental-healthy-fm-restart`,

@@ -117,6 +117,16 @@ the same retained predecessor and no replacement. Normal repair must then
 preserve the Primary endpoint and writes, and the rebuilt member must
 take over after a subsequent Primary crash.
 
+## Offline reply checks
+
+The active-copy, late-removal, late-promotion and both late-admission
+journeys require a single [offline reply observation](../docs/replica-manager/validation.md#reply-retirement-review)
+on the original Primary session after the callback returns. Check the
+kind, old FM instance and generation, current replica epoch and operation.
+No other Node may report one. The unfinished Primary role change is the
+negative control: no successful result exists even after callback release.
+All of these journeys still require refusal, not a new delivery.
+
 ## Restart during the final Secondary removal callback
 
 `late_removal_fm_restart` holds the original Primary's current-configuration

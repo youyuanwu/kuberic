@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{collections::VecDeque, time::Duration};
 
 use fube_node::control::wire::{self, Link, Target, Targets};
 use fube_ra::protocol::*;
@@ -320,6 +320,179 @@ fn completed_build(remote: &ra::RemoteIdle, body: &AddReplica) -> bool {
                 && reply.replica == expected
                 && !reply.replica.replication_endpoint.is_empty()
         })
+}
+
+// Diagnostic only. The adapter exposes neither a per-dispatch FM session nor
+// send history. Never infer "unsent" from a matching queue entry after a send.
+pub(super) struct OfflineReply {
+    session: ra::FmSession,
+    operation: u64,
+    entity: ra::EntityId,
+}
+
+impl OfflineReply {
+    pub(super) fn observe(
+        observation: &mut Option<Self>,
+        previously_empty: bool,
+        offered_link: bool,
+        replies: &VecDeque<ra::Dispatched>,
+        session: impl FnOnce() -> ra::FmSession,
+    ) {
+        if offered_link || replies.len() != 1 {
+            *observation = None;
+        } else if previously_empty {
+            *observation = Some(Self {
+                session: session(),
+                operation: replies[0].operation,
+                entity: replies[0].entity,
+            });
+        } else if observation.as_ref().is_some_and(|old| {
+            old.operation != replies[0].operation || old.entity != replies[0].entity
+        }) {
+            *observation = None;
+        }
+    }
+
+    fn matches_session(&self, expected: &ra::FmSession, generations: &ra::GenerationState) -> bool {
+        self.session == *expected
+            && generations.proposed == expected.generation
+            && generations.receive == expected.generation
+            && generations.send == expected.generation
+            && !generations.upload_pending
+    }
+
+    pub(super) fn evidence(
+        &self,
+        node: &Node,
+        config: &Config,
+        state: &ra::EntityState,
+        replies: &VecDeque<ra::Dispatched>,
+    ) -> Option<serde_json::Value> {
+        let session = node.fm_session();
+        let partition = config.partition_id().ok()?;
+        let dispatch = replies.front()?;
+        if replies.len() != 1
+            || dispatch.operation != self.operation
+            || dispatch.entity != self.entity
+            || self.entity != partition.guid.0
+            || session.source != config.fm.identity.native().ok()?
+            || session.generation != config.generation().ok()?.number
+            || !self.matches_session(&session, &node.generation_state())
+            || node.pending_lfum_uploads() != 0
+            || !state.fm_primary
+            || state.phase != ra::Phase::Ready
+            || state.runtime.is_none()
+            || state.intermediate_configuration.is_some()
+            || state.body.unit.id != partition
+            || state.body.replica.current_role != NativeReplicaRole::Primary
+            || state.body.replica.node != config.node.identity.native().ok()?
+            || state.body.replica.id != config.node.replica_id
+            || state.body.replica.instance != config.node.replica_instance
+        {
+            return None;
+        }
+        let kind = match &dispatch.effect {
+            ra::Effect::AddReplicaReply(reply) => {
+                let remote = state.remote_idle(&reply.replica.node)?;
+                let request = remote.fm_request.as_deref()?;
+                if request.unit != state.body.unit
+                    || request.service != state.body.service
+                    || !config.peers.iter().any(|peer| {
+                        peer.identity.native().is_ok_and(|n| n == remote.target)
+                            && peer.replica_id == reply.replica.id
+                            && peer.replica_instance == reply.replica.instance
+                    })
+                    || !completed_build(remote, request)
+                    || remote.add_reply().as_ref() != Some(reply)
+                {
+                    return None;
+                }
+                "build"
+            }
+            ra::Effect::DoReconfigurationReply(reply) => {
+                let request = retained_request(state).ok()?;
+                let swap = state
+                    .swap
+                    .as_ref()
+                    .filter(|s| s.body.unit.current == state.body.unit.current);
+                let result = state.configuration.as_ref()?;
+                if request.service != state.body.service
+                    || result.service != state.body.service
+                    || result.unit != state.body.unit
+                    || reply.error != 0
+                    || reply.unit != result.unit
+                    || reply.replicas != result.replicas
+                    || swap.is_some_and(|s| &s.body != result)
+                {
+                    return None;
+                }
+                if swap.is_some() {
+                    "promotion"
+                } else {
+                    "configuration"
+                }
+            }
+            _ => return None,
+        };
+        Some(serde_json::json!({
+            "kind": kind,
+            "operation": self.operation,
+            "fm_instance": self.session.source.instance,
+            "generation": self.session.generation.generation,
+            "epoch": state.body.unit.current,
+        }))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn offline_observation_cannot_reclassify_a_send_or_a_mixed_batch() {
+    let session = || ra::FmSession {
+        source: NodeInstance {
+            id: [1; 16],
+            instance: 1,
+        },
+        generation: GenerationNumber {
+            owner: [1; 16],
+            generation: 1,
+        },
+    };
+    let reply = ra::Dispatched {
+        operation: 7,
+        entity: [2; 16],
+        effect: ra::Effect::AddReplicaReply(Default::default()),
+    };
+    let mut queue = VecDeque::from([reply.clone()]);
+    let mut observed = None;
+    OfflineReply::observe(&mut observed, true, false, &queue, session);
+    let original = session();
+    let mut generations = ra::GenerationState {
+        proposed: original.generation.clone(),
+        receive: original.generation.clone(),
+        send: original.generation.clone(),
+        upload_pending: false,
+    };
+    let stamp = observed.as_ref().unwrap();
+    assert!(stamp.matches_session(&original, &generations));
+    let mut changed = original.clone();
+    changed.source.instance += 1;
+    assert!(!stamp.matches_session(&changed, &generations));
+    generations.send.generation += 1;
+    assert!(!stamp.matches_session(&original, &generations));
+
+    // A failed or cancelled send can leave the same dispatch at the front.
+    OfflineReply::observe(&mut observed, false, true, &queue, session);
+    OfflineReply::observe(&mut observed, false, false, &queue, session);
+    assert!(observed.is_none());
+    queue.push_back(reply);
+    OfflineReply::observe(&mut observed, true, false, &queue, session);
+    queue.pop_front();
+    OfflineReply::observe(&mut observed, false, false, &queue, session);
+    assert!(observed.is_none());
+    OfflineReply::observe(&mut observed, true, false, &queue, session);
+    queue[0].operation += 1;
+    OfflineReply::observe(&mut observed, false, false, &queue, session);
+    assert!(observed.is_none());
 }
 
 #[cfg(test)]

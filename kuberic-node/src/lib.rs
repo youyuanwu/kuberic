@@ -88,6 +88,7 @@ struct Host {
     peers: Vec<Peer>,
     fm: Option<Link>,
     fm_incoming: Option<Incoming>,
+    offline_reply: Option<handover::OfflineReply>,
     add_replica_submissions: u64,
     activate_submissions: u64,
     last_activate_generation: Option<i64>,
@@ -175,6 +176,7 @@ impl Host {
             peers,
             fm: None,
             fm_incoming: None,
+            offline_reply: None,
             add_replica_submissions: 0,
             activate_submissions: 0,
             last_activate_generation: None,
@@ -321,6 +323,13 @@ impl Host {
             "error": self.error.as_deref().or(self.control_error()), "cleanup": outcome,
         });
         if let (Some(node), Some(state)) = (&self.node, state) {
+            if stage == "running" && snapshot.as_ref().is_some_and(|s| !s.fenced) {
+                if let Some(reply) = &self.offline_reply {
+                    status["offline_reply"] = reply
+                        .evidence(node, &self.config, state, self.adapter.replies())
+                        .unwrap_or_default();
+                }
+            }
             let queued_replies = |body: &Configuration| {
                 self.adapter
                     .replies()
@@ -546,6 +555,7 @@ impl Host {
     }
 
     async fn step(&mut self, stopping: bool) -> Result<()> {
+        let empty_before_drive = self.adapter.replies().is_empty();
         self.drive_node(stopping)?;
         self.observe_channels(stopping)?;
         if !stopping && self.replacement.events.is_some() {
@@ -589,10 +599,20 @@ impl Host {
                     .is_ok_and(|identity| &identity == target)
             })
         });
+        let fm = self.fm.as_ref().filter(|link| Self::live(link));
+        if self.lifetime == Lifetime::DisposablePair {
+            handover::OfflineReply::observe(
+                &mut self.offline_reply,
+                empty_before_drive,
+                fm.is_some(),
+                self.adapter.replies(),
+                || node.fm_session(),
+            );
+        }
         self.adapter
             .advance_with_peer(
                 node,
-                self.fm.as_ref().filter(|link| Self::live(link)),
+                fm,
                 selected
                     .and_then(|index| self.peers[index].link.as_ref())
                     .filter(|link| Self::live(link)),
