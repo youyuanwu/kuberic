@@ -1,19 +1,21 @@
-# Proposal: Kuberic dispatches external RA actions
+# Integrating fube's ControlledNode into Kuberic
 
-[Questions for fube](#questions-for-fube) | [Proposed Rust API](fube-node-api.md) | [Design guide](README.md)
+[Dispatch decisions](#dispatch-decisions) | [Node integration guide](fube-node-api.md) | [Migration](#migration-and-acceptance)
 
-**Decision proposed for review:** keep the Node drive loop in Kuberic.
-Reuse `fube-ra` for Reconfiguration Agent (RA) decisions and
-`fube-node::local::Node` for local execution. Let a Kuberic dispatcher
-control admission, routing and delivery between the RA, the Failover
-Manager (FM) and peer RAs. The dispatcher runs in `kuberic-node-host`,
-not in a sidecar or a new service.
+**Status: upstream API available; Kuberic migration planned.**
+[youyuanwu/fube#135](https://github.com/youyuanwu/fube/pull/135) introduced
+`fube_node::control::ControlledNode`, pinned here at
+`4c0f398bc6fcaf9cd787639ec08b7de24c1c156f`. Kuberic still uses
+[`Adapter`](../../kuberic-node/src/lib.rs#L557-L627). Updating the pin
+does not switch dispatchers or enable additional recovery cases.
 
-**Initial request to fube:** separate native action handling from transport
-policy in `fube-node::control`. Keep native validation, protocol timers
-and semantic acknowledgements reusable. `fube-node::local` may need to
-expose buffered work for backpressure and handover. No change to `fube-ra`,
-new crate or Kubernetes dependency is assumed for this extraction.
+**Decision:** keep the drive loop in `kuberic-node-host`. Kuberic discovers
+the Failover Manager (FM) and peers, validates Kubernetes authority and
+selects an authorized route. `ControlledNode` owns the local Node, native
+Reconfiguration Agent (RA) execution, ingress, send attempts, timers and
+semantic acknowledgements. Kuberic cannot rewrite an action or manufacture
+its completion. No new sidecar, wire protocol or persistent Pod store is
+needed.
 
 Using `fube-ra` alone would make Kuberic implement Hosting registration,
 leases, application IPC and callback delivery. Embedding a complete Node
@@ -21,37 +23,36 @@ would put FM discovery and peer routing behind the wrong boundary. Reusing
 local execution lets fube evolve toward native Service Fabric (SF) semantics
 while Kuberic supplies the infrastructure that native Federation provides.
 
-## Questions for fube
+## Dispatch decisions
 
-These choices are open. The [API sketch](fube-node-api.md) illustrates
-one implementation, not a requirement to preserve the current adapter.
-Please settle the delivery model before freezing the public types.
+The [upstream contract](../../fube/docs/cluster/ExternalRaDispatch.md)
+answers the seven design questions for **configured links**. This profile
+does not implement native Federation routing.
 
-1. **Dispatch interface:** Should `fube-node` offer typed actions for an
-   external dispatcher to claim and complete, or call a transport trait
-   supplied by the embedding application? How should the API enforce one
-   owner for receipts, timers and acknowledgements?
-2. **Logical FM delivery:** When the FM location is unknown, which one-way
-   actions may be lost and regenerated as in native SF, and which must be
-   retained? Who initiates resolution and retry for each class?
-3. **Owner changes:** What makes a not-yet-sent action eligible after the
-   FM changes? Is a drain barrier sufficient, or does any action need
-   originating-session evidence? If so, where can fube capture it before
-   a delayed RAP or peer completion?
-4. **Ambiguous sends:** After cancellation or link loss during a write,
-   what native event resolves the attempt? Which cases require a terminal
-   host error rather than retry, supersession or a bounded wait?
-5. **Ordering and backpressure:** Which actions must remain ordered across
-   destinations? Should `local::Node` support partial receipt collection,
-   separate capacity for local and remote work, or another way to keep
-   RAP and cleanup progressing during an FM outage?
-6. **Peer replacement:** How should the API fence queued and in-flight
-   peer actions when an incarnation is retired? Where should it bind the
-   RA's current send generation and reject late completions?
-7. **Native retry compatibility:** Is exact `AddReplica` replay sufficient
-   for the supported profile? Which differences in a regenerated request
-   for the same ready instance should SF accept, and would supporting
-   them require a separate `fube-ra` change?
+1. **Dispatch interface.** Pull eligible metadata from `offers()` and
+   select an `ActionId` and registered `BindingId`. Fube owns the payload
+   and completion. There is no host transport trait or public raw drain.
+2. **Logical FM delivery.** Kuberic discovers the authorized FM. Without
+   a route, fube retains unsent work. Native loss and regeneration are
+   not an option the host can enable by dropping a queued reply.
+3. **Owner changes.** Fence and join the predecessor, prove the initial
+   drain, then negotiate on a new binding. Only matching activation traffic
+   can be held across installation. No FM reply may cross the barrier.
+4. **Ambiguous sends.** Cancelling an event waiter does not cancel its
+   write. A possibly submitted failure retires the link. FM uncertainty
+   blocks rebinding and is terminal for the disposable pair; a peer
+   failure alone does not authorize replacement.
+5. **Ordering and backpressure.** One ordinary send at a time, one FM
+   reply FIFO and one shared peer reply FIFO. A stalled head can prevent
+   collection of another 32-slot batch and eventually stall local work.
+   Kuberic must bound waits, not skip the head.
+6. **Peer replacement.** Fube binds the exact incarnation and RA send
+   generation. Kuberic proves termination and assignment, waits for
+   confirmed link closure and retries only `PeerReplacementError::Busy`
+   within the original deadline.
+7. **Native retry compatibility.** Exact `AddReplica` replay suffices for
+   a completed build. Widening the accepted request for the same replica
+   lifetime would require independent native evidence and `fube-ra` tests.
 
 ## Native SF semantics come first
 
@@ -61,7 +62,7 @@ The reference here is Microsoft Service Fabric source at
 This is a source comparison, not a claim of runtime parity. In particular,
 the word *reply* does not imply a response on the original connection.
 
-| Question | Native SF behavior at that revision | Implication for the proposal |
+| Question | Native SF behavior at that revision | Implication for Kuberic |
 | --- | --- | --- |
 | Where does a build reply go? | The [RA queues an action for a logical FM](https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/ra/Infrastructure.SendMessageActions.h#L14-L50). [FM transport](https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/ra/Communication.FMTransport.h#L121-L134) calls [Federation](https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/FederationWrapper.cpp#L31-L105), which uses its known FM Primary location or drops the one-way message and starts resolution. | Do not require a one-way result to remain bound to the request socket. Keep genuinely correlated exchanges, such as LFUM uploads, separate. |
 | What recovers a lost `AddReplicaReply`? | [FM pending work](https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/fm/PendingTask.cpp#L131-L171) can regenerate an eligible `AddReplica`. After admission checks, the [Primary RA](https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/ra/ReconfigurationAgent.cpp#L1848-L1936) can answer from the same ready replica instance. The [FM checks current build state](https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/fm/FailoverUnitMessageProcessor.cpp#L64-L90). | Test convergence without repeating a completed copy. Do not require an archive of original requests or byte-identical replies. |
@@ -76,14 +77,14 @@ carry the sender's send generation and target a specific Node incarnation.
 Neither a sender-side validity check nor a successful write proves that
 the receiver still wants the result.
 
-**The active-copy failure is a transport design question.** The pinned
-[fube adapter](../../fube/crates/libs/fube-node/src/control/mod.rs#L238-L269)
-requires an empty reply queue to resume. The [build path](../../fube/crates/libs/fube-ra/src/peer.rs#L735-L769)
+**A completed copy is not a drained transport.** The configured profile
+[requires empty reply queues at initial drain](../../fube/docs/cluster/ExternalRaDispatch.md#initial-drain-and-installation-predicates).
+The [build path](../../fube/crates/libs/fube-ra/src/peer.rs#L735-L769)
 can [regenerate success on an exact retry](../../fube/crates/libs/fube-ra/tests/entity.rs#L14708-L14789)
 without another completed copy, but rejects a changed request for the
 same lifetime. This proves neither active-copy takeover nor a need to
 add session tags to every RA effect. Review one-way loss and retry
-separately from extraction.
+separately from migration.
 
 Kuberic has neither native Federation nor the replicated FM service. It
 must still establish [authority and current intent](../background/operator-restart-research.md#service-fabric-fm-state-and-recovery)
@@ -92,36 +93,7 @@ or redirect queued work in the current adapter. Keep the existing refusal
 until a replacement path proves safe under loss, duplication and stale
 delivery.
 
-## What can be reused today
-
-Kuberic already embeds fube libraries, not `fube-node-runner`. At fube
-`667565267f1438e25f47dab834b7d9887159c93b`:
-
-- [Kuberic's drive loop](../../kuberic-node/src/lib.rs#L543-L627) already
-  calls `Node::drive`, selects links and advances the control adapter.
-  [Local execution](../../fube/crates/libs/fube-node/src/local.rs#L3123-L3163)
-  sends `BuildIdle`, open and close to the RA proxy (RAP). Leave that path
-  intact.
-- [External work](../../fube/crates/libs/fube-node/src/local.rs#L3218-L3265)
-  includes both `LocalResponse` receipts (such as `AddReplicaReply` and
-  peer messages) and `ExternalPending` work (such as reports and timers).
-  `take_external_up_to` alone misses the former. The current
-  [adapter](../../fube/crates/libs/fube-node/src/control/mod.rs#L405-L490)
-  consumes whole receipt batches and combines native checks with delivery.
-  Split that responsibility rather than racing it for receipts.
-- [Peer replacement](../../kuberic-node/src/replacement.rs) updates the RA,
-  transport targets, queued peer work and ingress in order. A failure partway
-  through can leave the host unable to continue safely.
-- [FM handover](../../kuberic-node/src/handover.rs) reads `EntityState`,
-  `RemoteIdle`, swap and configuration stages. After a promotion, the last
-  completed configuration can still describe the *previous* admission.
-  Kuberic has to know when to use the retained swap request instead.
-
-The new interface should expose the action and its native constraints,
-not mutable queues or RA state. Kuberic decides whether the destination
-is authorized. Fube decides whether the action is still valid.
-
-## Deployment and ownership
+## Target deployment and ownership
 
 ```text
 Operator reconciler ---- writes status ----> KubericSet
@@ -130,12 +102,11 @@ Operator reconciler ---- writes status ----> KubericSet
        |             Replica Pod: kuberic-node-host
        |                Kuberic observer + authority policy
        |                            |
-       +-- native control <-> Kuberic dispatcher <--> peer RAs
-                                |           ^
-                       commands |           | external actions
-                                v           |
-                         fube-node::local::Node
-                           fube-ra + volatile store
+       |                 Kuberic drive loop
+       |                   | routes   ^ offers and events
+       |                   v          |
+       +-- native control <-> ControlledNode <--> peer RAs
+                           local::Node + volatile RA store
                            Hosting / RAP IPC
                                 |
                          Application process
@@ -165,7 +136,7 @@ For a [disposable pair](../../kuberic-node/src/observer/pairs.rs):
    native execution.
 2. A watch event prompts a fresh parent read. Kuberic validates the owner
    and peer bindings. A stale event or failed read cannot authorize a change.
-3. The observer passes validated changes to the dispatcher. It coordinates
+3. The observer passes validated changes to the drive loop. It coordinates
    native admission and peer binding with its route table. Fube receives
    no Kubernetes client, credentials, resource versions or `KubericSet`
    objects.
@@ -181,7 +152,7 @@ participates in application writes.
 | Boundary | Kuberic | Fube |
 | --- | --- | --- |
 | Incoming FM command | FM dispatches committed intent; Node checks owner and binding | Validate native message, generation, epoch and entity state |
-| One-way FM result or report | Resolve the authorized FM and perform delivery | Produce typed body, reject stale effects and track any required semantic ACK |
+| One-way FM result or report | Select an authorized FM binding and poll delivery | Validate and send the payload, settle the attempt and track any required semantic ACK |
 | Peer traffic | Bind an exact Node incarnation to a Pod address and link | Choose peer, enforce native generation and validate peer progress |
 | Open, close, copy, role change | Observe outcome; do not intercept application calls | Drive Hosting, RAP IPC and completion back into RA |
 | Application exit | Stop the disposable pair and obtain termination evidence | Report local loss and cleanup, not permission to replace |
@@ -189,7 +160,7 @@ participates in application writes.
 | RA state | No per-action CRD writes or durable Pod journal | Commit to the in-memory store before releasing effects |
 
 The application uses its own runtime and replicator (`fube-runtime` and
-`fube-data` in the current fixture). Neither belongs in the FM. This request
+`fube-data` in the current fixture). Neither belongs in the FM. This design
 does not require fube's local FM, Federation, placement engine, persistent
 RA recovery or a fork of the RA for Kubernetes.
 
@@ -200,11 +171,11 @@ RA recovery or a fork of the RA for Kubernetes.
    `AddReplica`. The Primary's dispatcher checks the sender and binding
    and submits the command through native ingress.
 2. The RA emits `PeerCreateReplica` for the new incarnation. Kuberic
-   resolves that exact peer and sends the typed message. The returned
+   selects the exact peer binding and calls `start_send`. The returned
    `CreateReplicaReply` goes back through peer ingress. It proves neither
    successful copy nor active membership.
-3. Fube executes `BuildIdle` locally through RAP and feeds the callback
-   into the RA. No Kubernetes round trip is needed for the callback.
+3. Fube executes `BuildIdle` through the local RA proxy (RAP) and feeds
+   the callback into the RA. No Kubernetes round trip is needed.
 4. The dispatcher routes `AddReplicaReply` to the authorized FM. A local
    write is not FM acceptance. The FM validates the result against pending
    work before proposing admission. The operator commits that separate
@@ -241,23 +212,28 @@ or unsupported evidence must block recovery, not trigger a fresh bootstrap.
 
 ## Migration and acceptance
 
-1. **Resolve the [questions for fube](#questions-for-fube) before fixing the API.**
-   Exercise it without Kubernetes. Keep the existing adapter as a caller
-   of the shared native machinery, not a second consumer on the same Node.
-2. **Migrate Kuberic without changing outcomes.** Keep `Node::drive`,
-   ingress, the observer and supervisor. Replace the adapter's routing
-   decisions with the Kuberic dispatcher. Verify that a changed parent
-   or local Pod binding cannot authorize handover or peer replacement.
-   Run the existing [process and KinD journeys](validation.md) for bootstrap,
-   failover, replacement, restart and cleanup. Active-copy and late-reply
-   cases must still refuse takeover at this stage.
-3. **Qualify lost build replies before changing recovery.** Compare the
-   native one-way delivery and retry path with the
-   [adapter-specific retirement alternative](validation.md#reply-retirement-review).
-   Interrupt copy across an FM change, lose or duplicate the result, and
-   verify no repeat of a completed copy, no second allocation and no
-   admission from stale evidence. An in-progress build may receive retries.
-   Qualify configuration replies separately.
+The [upstream two-Node fixture](../../fube/docs/cluster/ExternalRaDispatch.md#implementation-and-acceptance)
+exercises real applications, not Kuberic's three-Node topology, Kubernetes
+authority, promotion or Pod replacement. The following work is downstream:
+
+1. **Drive loop.** Attach `ControlledNode` at fresh bootstrap. Replace
+   manual receipt handling, `Adapter` and `LfumUploadState` with the
+   [owner-driven loop](fube-node-api.md#drive-loop). Never run both owners.
+2. **Routing and replacement.** Register exact bindings, preserve retained
+   input and test stale identities, capacity refusal and partial rebinds.
+3. **FM recovery.** Revalidate the parent after waits, preserve Kuberic's
+   recovery probe and exact replay checks, and test grant revocation.
+4. **Diagnostics and shutdown.** Resolve the [observation gaps](fube-node-api.md#diagnostics-and-shutdown)
+   without weakening result matching or physical cleanup evidence.
+5. **Qualification.** Run [process and KinD journeys](validation.md) for
+   bootstrap, Primary and Secondary loss, replacement, restart and teardown.
+   Preserve completed build, promotion and admission replay, and activation
+   continuation on both original and promoted Primaries. Active copy,
+   incomplete promotion and late unsent replies must still block takeover.
+
+Investigate native one-way loss and regeneration only after this migration.
+The [reply retirement alternative](validation.md#reply-retirement-review)
+is not part of `ControlledNode`.
 
 The boundary works when Kuberic can change FM discovery without modifying
 the RA, and fube can change local execution without Kuberic reimplementing

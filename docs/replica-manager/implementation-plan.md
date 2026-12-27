@@ -104,8 +104,8 @@ not node isolation or loss of the supervisor itself.
   a failure with Cargo, the pinned submodule and ordinary user permissions.
   Do not require a kubeconfig, a native SF installation or privileged
   network setup. Keep KinD tests separate from the default test run.
-- Keep [fube](../../fube/) at `667565267f1438e25f47dab834b7d9887159c93b`
-  through the local and Kubernetes milestones (phases 0-4). Use its public
+- The local and Kubernetes milestones (phases 0-4) used [fube](../../fube/)
+  `667565267f1438e25f47dab834b7d9887159c93b`. Continue using public
   libraries without local patches, vendored copies or changes to its test app.
   The [fube-cluster Node lifecycle](../../fube/crates/tools/fube-cluster/src/fm/node_lifecycle.rs)
   is a reference, not a dependency on its private manager or filesystem.
@@ -241,9 +241,8 @@ only its activation reply. Other intermediate stages, candidate redirection,
 multiple repairs, switchover and teardown remain unsupported.
 
 **Active copy: refusal qualified.** The original build can finish after
-disconnect but its unsent reply prevents Primary handover. Review the
-[narrow adapter proposal](validation.md#unsent-build-reply-at-handover)
-before changing fube. Do not relax quiescence in Kuberic.
+disconnect but its [unsent reply](validation.md#unsent-build-reply-at-handover)
+prevents Primary handover. Preserve this refusal during migration.
 
 **Interrupted promotion: refusal at the role callback.** The candidate
 can report Primary and later open a listener without completing the swap.
@@ -251,8 +250,8 @@ See [direct access versus FM authority](reconfiguration.md#unfinished-primary-ro
 
 **Late promotion: control refusal with a live writer.** The final callback
 can complete after FM disconnect. The [unsent promotion reply](reconfiguration.md#late-promotion-with-an-unsent-reply)
-prevents takeover even though direct writes commit. The build-only adapter
-proposal above does not cover this result.
+prevents takeover even though direct writes commit. Build replay does
+not cover this result.
 
 **Late repair admission: control refusal with a live writer.** For both
 the original and promoted Primary, the bound replacement applies direct
@@ -266,19 +265,20 @@ commits direct writes while the last update is held and after refusal.
 Only the surviving Secondary reconnects. The parent retains the failed
 Pod, its ConfigMap and the three-voter loss; no replacement is allocated.
 
-**Reply retirement review: blocked on upstream evidence.** The
+**Reply retirement remains unsupported.** The
 [review](validation.md#reply-retirement-review) separates a matching
 native result from proof of delivery ownership. `offline_reply` records
-local observations only. The pinned adapter lacks request-to-link
-provenance, send-attempt tracking and a check for receipts buffered
-behind the visible reply. Do not discard or retarget the queue.
+local observations only. `ControlledNode` tracks attempts and buffered
+receipts but does not establish the originating session of delayed RA
+results. Do not discard or retarget the queue.
 
-**Proposed next step: review [external RA action dispatch](fube-replica-host.md)
-with fube.** Resolve the [open delivery and API questions](fube-replica-host.md#questions-for-fube)
-before freezing the [proposed API](fube-node-api.md). Start in `fube-node`,
-keeping local execution in `local::Node` and routing in `kuberic-node-host`.
-Qualify mixed batches, backpressure, cancelled sends and stale bindings
-without changing which handovers succeed. Do not add per-action CRD writes.
+**Next: integrate `ControlledNode` in Kuberic.** The pin is now
+`4c0f398bc6fcaf9cd787639ec08b7de24c1c156f` ([youyuanwu/fube#135](https://github.com/youyuanwu/fube/pull/135)).
+The [dispatch decisions](fube-replica-host.md#dispatch-decisions) are
+settled for configured links. Follow the [migration sequence](fube-replica-host.md#migration-and-acceptance)
+and [API guide](fube-node-api.md). Qualify the existing three-Node
+recovery and refusal cases before extending them. The pin alone does not
+switch Kuberic from `Adapter` or qualify the new host loop.
 
 **First recovery review: lost build replies.** Compare
 [native FM routing and retry](fube-replica-host.md#native-sf-semantics-come-first)

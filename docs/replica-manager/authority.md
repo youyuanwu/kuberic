@@ -77,9 +77,9 @@ log sequence numbers (LSNs) as a substitute for actual execution.
 3. Dispatch only work justified by committed authority. The Kuberic Node
    checks the parent, owner and local binding; fube enforces native admission.
    Watches trigger validation; an event or a TCP connection is not a grant.
-   The [proposed dispatcher](fube-replica-host.md) checks external routes
-   without a CRD round trip per RA action. Fence old sessions and late
-   effects at execution and completion, not only on send.
+   In the [ControlledNode design](fube-replica-host.md), Kuberic selects
+   authorized bindings without a CRD round trip per RA action. Fence old
+   sessions and late effects at execution and completion, not only on send.
 4. Validate replies against the exact command, epoch, incarnation and session.
    A status poll, successful send or membership listing is not completion.
    Repeat unchanged work only where the native operation supports exact retry.
