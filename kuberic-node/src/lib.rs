@@ -622,13 +622,11 @@ impl Host {
                     .as_ref(),
             )
             .await?;
-        if control_unknown && !stopping {
+        let pause_admission = control_unknown && !stopping;
+        if pause_admission && self.lifetime == Lifetime::FixedNode {
             return Ok(());
         }
         for peer in &mut self.peers {
-            if hold_peers {
-                break;
-            }
             let Some(link) = peer.link.as_ref().filter(|link| Self::live(link)) else {
                 continue;
             };
@@ -662,6 +660,11 @@ impl Host {
                     Err(wire::ReceiveError::Invalid(error)) => return Err(error),
                 }
             }
+            // Complete the bounded wire handoff before its handler expires.
+            // Keep the original frame on this peer until RA admission resumes.
+            if pause_admission || hold_peers {
+                continue;
+            }
             if let Some(incoming) = peer.incoming.take() {
                 match self.ingress.peer_incoming(
                     node,
@@ -690,7 +693,7 @@ impl Host {
                 }
             }
         }
-        if self.adapter.acknowledgements().len() == 32 {
+        if pause_admission || self.adapter.acknowledgements().len() == 32 {
             return Ok(());
         }
         if self.handover.negotiating() && node.generation_state().upload_pending {
