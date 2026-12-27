@@ -326,6 +326,11 @@ async fn drive(
                     "FM recovery deadline: candidate {} did not connect for promotion replay; native write access may still be granted",
                     recovery.expected.primary_node_id
                 )
+            } else if missing_primary && recovery.pending_admission.is_some() {
+                format!(
+                    "FM recovery deadline: Primary {} did not connect for admission replay; native write access may still be granted",
+                    recovery.expected.primary_node_id
+                )
             } else if missing_primary && recovery.pending_build.is_some() {
                 format!(
                     "FM recovery deadline: Primary {} did not connect for build replay",

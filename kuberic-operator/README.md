@@ -143,6 +143,13 @@ by the Primary. Routing stays disabled during recovery until the reconciler
 commits the three-member result. A running copy, an Idle replica or an
 incomplete activation cannot satisfy [this contract](../docs/replica-manager/reconfiguration.md#completed-admission-with-pending-status).
 
+If the operator exits during the [final admission callback](../docs/replica-manager/reconfiguration.md#late-admission-with-an-unsent-reply),
+both Secondaries can reconnect while the Primary retains an unsent result.
+`queued_configuration_replies` counts successful replies matching the
+current native unit and replicas. Even with `Blocked` and a disabled
+Service, the Primary may commit direct writes to the rebuilt replica.
+Keep the binding and admission intent; do not retry with a fresh replica.
+
 ## Restart during Secondary activation
 
 Two independent flags extend `--experimental-admission-restart` and

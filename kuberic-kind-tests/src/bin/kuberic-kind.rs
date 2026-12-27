@@ -45,6 +45,8 @@ enum Operation {
         late_promotion: bool,
         #[arg(long, requires = "disposable_pairs", conflicts_with_all = ["healthy_fm_restart", "after_secondary_removal", "after_primary_removal"])]
         admission_restart: bool,
+        #[arg(long, requires = "admission_restart", conflicts_with = "activation_restart", value_parser = ["original", "promoted"])]
+        late_admission: Option<String>,
         #[arg(long, requires = "admission_restart")]
         activation_restart: bool,
         #[arg(long, requires = "activation_restart")]
@@ -97,6 +99,8 @@ enum Operation {
         node_index: usize,
     },
     CopyBarrier {
+        #[arg(long, conflicts_with_all = ["activation", "promotion", "current_configuration"])]
+        admission: bool,
         #[arg(long, conflicts_with_all = ["activation", "promotion"])]
         current_configuration: bool,
         #[arg(long, conflicts_with = "activation")]
@@ -142,6 +146,7 @@ async fn main() -> Result<()> {
             active_promotion,
             late_promotion,
             admission_restart,
+            late_admission,
             activation_restart,
             after_promotion,
             build_restart,
@@ -163,6 +168,10 @@ async fn main() -> Result<()> {
                 Scenario::ActiveCopyFmRestart
             } else if build_restart {
                 Scenario::BuildFmRestart
+            } else if late_admission.as_deref() == Some("promoted") {
+                Scenario::PromotedLateAdmissionFmRestart
+            } else if late_admission.is_some() {
+                Scenario::LateAdmissionFmRestart
             } else if admission_restart {
                 Scenario::AdmissionFmRestart
             } else if late_promotion {
@@ -227,6 +236,7 @@ async fn main() -> Result<()> {
             );
         }
         Operation::CopyBarrier {
+            admission,
             activation,
             promotion,
             current_configuration,
@@ -242,7 +252,9 @@ async fn main() -> Result<()> {
                     node_index,
                     hold,
                     release,
-                    if current_configuration {
+                    if admission {
+                        driver::Barrier::Admission
+                    } else if current_configuration {
                         driver::Barrier::CurrentConfiguration
                     } else if promotion {
                         driver::Barrier::Promotion

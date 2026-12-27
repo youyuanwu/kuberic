@@ -982,6 +982,78 @@ async fn candidate_access(cohort: &kuberic_operator::FrozenCohort, writable: boo
     Ok(())
 }
 
+async fn admission_access(
+    cohort: &kuberic_operator::FrozenCohort,
+    primary: usize,
+    held: bool,
+) -> Result<()> {
+    let endpoint = format!(
+        "{}:{}",
+        cohort.bindings[primary].ip, cohort.allocation.spec.client_port
+    );
+    let (before, command, value, lsn) = if held {
+        ("acknowledged", "write-more", "continued", 2)
+    } else {
+        ("continued", "write-final", "final", 3)
+    };
+    let epoch = if primary == 1 {
+        0x1_0000_0004_i64
+    } else {
+        0x2_0000_0004_i64
+    };
+    let access = format!("OK role=Primary epoch=1:{epoch} read=Granted write=Granted ");
+    let read = application(&endpoint, "read").await?;
+    let write = application(&endpoint, command).await?;
+    let after = application(&endpoint, "read").await?;
+    ensure!(
+        read.starts_with(&access)
+            && read.trim_end().ends_with(&format!("value={before}"))
+            && write.starts_with(&access)
+            && write
+                .trim_end()
+                .ends_with(&format!("committed={lsn} value={value}"))
+            && after == write,
+        "unexpected direct admission access: {read:?}; {write:?}; {after:?}"
+    );
+    // A quorum acknowledgement alone does not prove the replacement applied it.
+    let config = cohort.fm_config()?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let state: serde_json::Value =
+            serde_json::from_str(&application(&endpoint, "state").await?)?;
+        let peers = state["peers"]
+            .as_array()
+            .context("missing admission peers")?;
+        if state["provider"]["last"] == lsn
+            && peers.len() == 2
+            && config
+                .nodes
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != primary)
+                .all(|(_, node)| {
+                    peers.iter().any(|peer| {
+                        peer["replica"] == node.replica_id
+                            && peer["configured"] == true
+                            && peer["applied"] == lsn
+                    })
+                })
+        {
+            println!(
+                "{}",
+                serde_json::json!({"event":"admission_access", "held":held,
+                "set_uid":cohort.allocation.resource_uid, "write":write, "peers":peers})
+            );
+            return Ok(());
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "admission write not applied by both Secondaries: {state}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 async fn interrupted_repair(
     sets: &Api<KubericSet>,
     services: &Api<Service>,
@@ -991,6 +1063,8 @@ async fn interrupted_repair(
 ) -> Result<()> {
     let promotion = scenario.promotion_barrier().is_some();
     let late = scenario == Scenario::LatePromotionFmRestart;
+    let admission = scenario.late_admission_slots();
+    let mut bound = None;
     let uid = &original.allocation.resource_uid;
     let name = started.name_any();
     let deadline = Instant::now() + Duration::from_secs(180);
@@ -1051,6 +1125,11 @@ async fn interrupted_repair(
                                 "candidate {} did not connect for promotion replay; native write access may still be granted",
                                 original.allocation.nodes[0].node_id
                             )
+                        } else if let Some((_, primary)) = admission {
+                            format!(
+                                "Primary {} did not connect for admission replay; native write access may still be granted",
+                                original.allocation.nodes[primary].node_id
+                            )
                         } else {
                             format!(
                                 "Primary {} did not connect for build replay",
@@ -1067,10 +1146,19 @@ async fn interrupted_repair(
                         );
                         if promotion {
                             candidate_access(&cohort, late).await?;
+                        } else if let Some((_, primary)) = admission {
+                            admission_access(&cohort, primary, false).await?;
                         }
+                        let event = if promotion {
+                            "promotion_restart_blocked"
+                        } else if admission.is_some() {
+                            "admission_restart_blocked"
+                        } else {
+                            "copy_restart_blocked"
+                        };
                         println!(
                             "{}",
-                            serde_json::json!({"event":if promotion { "promotion_restart_blocked" } else { "copy_restart_blocked" }, "set_uid":uid, "cohort":cohort, "reason":status.reason})
+                            serde_json::json!({"event":event, "set_uid":uid, "cohort":cohort, "reason":status.reason})
                         );
                         return Ok(());
                     }
@@ -1078,12 +1166,72 @@ async fn interrupted_repair(
                         if late {
                             candidate_access(&cohort, false).await?;
                         }
+                        let event = if let Some((_, primary)) = admission {
+                            admission_access(&cohort, primary, true).await?;
+                            "admission_release_ready"
+                        } else if promotion {
+                            "promotion_release_ready"
+                        } else {
+                            "copy_release_ready"
+                        };
                         println!(
                             "{}",
-                            serde_json::json!({"event":if promotion { "promotion_release_ready" } else { "copy_release_ready" },"set_uid":uid,"cohort":cohort})
+                            serde_json::json!({"event":event,"set_uid":uid,"cohort":cohort})
                         );
                         recovering = true;
                     }
+                }
+            }
+        } else if let Some((fresh, primary)) = admission {
+            if cohort.bindings[fresh] != original.bindings[fresh] {
+                let replay = kuberic_api::restart_recovery(&current)?;
+                let epoch = if primary == 1 {
+                    0x1_0000_0004
+                } else {
+                    0x2_0000_0004
+                };
+                ensure!(
+                    status.phase == ControllerPhase::Restoring
+                        && status.configuration_epoch == Some(epoch - 1)
+                        && status.primary_node_id.as_ref()
+                            == Some(&original.allocation.nodes[primary].node_id)
+                        && native.members.len() == 2
+                        && !native
+                            .members
+                            .contains_key(&original.allocation.nodes[fresh].node_id)
+                        && started
+                            .status
+                            .as_ref()
+                            .and_then(|s| s.native_authority.as_ref())
+                            .is_some_and(|a| a.owner == native.owner)
+                        && (0..3)
+                            .filter(|i| *i != fresh)
+                            .all(|i| cohort.bindings[i] == original.bindings[i]),
+                    "late admission lost the original two-voter baseline: {status:?}"
+                );
+                if let Some(binding) = &bound {
+                    ensure!(
+                        &cohort == binding,
+                        "replacement reallocated before admission"
+                    );
+                    if replay.pending_admission.is_some() {
+                        ensure!(
+                            replay.expected.configuration_epoch == epoch,
+                            "unexpected admission epoch"
+                        );
+                        before = Some(status.clone());
+                        println!(
+                            "{}",
+                            serde_json::json!({"event":"restart_ready","set_uid":uid,"cohort":cohort})
+                        );
+                    }
+                } else {
+                    ensure!(replay.pending_build.is_some(), "missed held copy");
+                    println!(
+                        "{}",
+                        serde_json::json!({"event":"activation_bound","set_uid":uid,"cohort":cohort})
+                    );
+                    bound = Some(cohort);
                 }
             }
         } else if (promotion && status.phase == ControllerPhase::Reconfiguring)

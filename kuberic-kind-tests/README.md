@@ -28,8 +28,9 @@ runner's lock. Image staging uses that same target root. Only staged executables
 build context. Each scenario gets its own namespace, service account, Role,
 RoleBinding and non-restarting driver Job. Successful lifecycle namespaces
 are deleted. The [active-copy](#restart-during-active-copy),
-[role change](#restart-during-primary-role-change) and
-[late promotion](#restart-during-the-final-promotion-callback) refusal tests
+[role change](#restart-during-primary-role-change),
+[late promotion](#restart-during-the-final-promotion-callback) and
+[late admission](#restart-during-the-final-admission-callback) refusal tests
 retain their blocked sets until the owned cluster is deleted.
 The default kubeconfig, existing clusters and mismatched ownership receipts
 are rejected; Kubernetes commands always specify kubeconfig and context.
@@ -209,6 +210,21 @@ one in the successor generation. The native retry timer can produce more
 than one peer delivery. The Primary must finish with both acknowledgements
 at the original admission epoch. The driver verifies promotion of the
 replacement after the next Primary crash, data continuity, writes and teardown.
+
+## Restart during the final admission callback
+
+`late_admission_fm_restart` and `promoted_late_admission_fm_restart`
+interrupt the original and promoted Primary respectively. Hold copy until
+the replacement is bound, then arm the Primary's current-configuration
+barrier and release copy. Kill the operator only at `End` with both
+activation acknowledgements and two completed Secondaries.
+
+Require direct writes to commit both while the callback is held and
+after recovery blocks. Check the applied LSN for **both** the original
+Secondary and bound replacement. Only those two Nodes join generation
+two. One matching `DoReconfigurationReply` remains queued on the original
+Primary session. The disabled Service, two-voter parent, `admitRepair`
+and bindings must survive without another build, activation or election.
 
 ## Restart during the admission status commit
 

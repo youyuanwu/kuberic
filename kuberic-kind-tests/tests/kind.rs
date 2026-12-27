@@ -85,6 +85,24 @@ fn removed_primary_fm_restart_replays_promotion_before_replacement() {
 
 #[test]
 #[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn late_admission_fm_restart_retains_the_bound_replacement_and_unsent_reply() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::LateAdmissionFmRestart)
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn promoted_late_admission_fm_restart_retains_the_elected_primary_and_unsent_reply() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::PromotedLateAdmissionFmRestart)
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
 fn late_promotion_fm_restart_retains_the_original_reply_after_peer_activation() {
     Cluster::from_env()
         .unwrap()

@@ -321,23 +321,27 @@ impl Host {
             "error": self.error.as_deref().or(self.control_error()), "cleanup": outcome,
         });
         if let (Some(node), Some(state)) = (&self.node, state) {
-            if let Some(configuration) = &state.reconfiguration {
-                status["activation_acks"] = configuration.activated.len().into();
-            }
-            status["fm_quiescent"] = self.adapter.fm_quiescent(node).into();
-            if let Some(swap) = state.swap.as_ref().filter(|s| s.failover) {
-                status["failover_activation_acks"] = swap.activated.len().into();
-                status["queued_failover_replies"] = self
-                    .adapter
+            let queued_replies = |body: &Configuration| {
+                self.adapter
                     .replies()
                     .iter()
                     .filter(|item| {
                         matches!(&item.effect, ra::Effect::DoReconfigurationReply(reply)
-                        if reply.error == 0 && reply.unit == swap.body.unit
-                            && reply.replicas == swap.body.replicas)
+                        if reply.error == 0 && reply.unit == body.unit
+                            && reply.replicas == body.replicas)
                     })
                     .count()
-                    .into();
+            };
+            if let Some(configuration) = &state.reconfiguration {
+                status["activation_acks"] = configuration.activated.len().into();
+                if let Some(current) = &state.configuration {
+                    status["queued_configuration_replies"] = queued_replies(current).into();
+                }
+            }
+            status["fm_quiescent"] = self.adapter.fm_quiescent(node).into();
+            if let Some(swap) = state.swap.as_ref().filter(|s| s.failover) {
+                status["failover_activation_acks"] = swap.activated.len().into();
+                status["queued_failover_replies"] = queued_replies(&swap.body).into();
             }
             status["add_replica_submissions"] = self.add_replica_submissions.into();
             status["activate_submissions"] = self.activate_submissions.into();

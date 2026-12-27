@@ -125,6 +125,7 @@ pub enum Barrier {
     Activation,
     Promotion,
     CurrentConfiguration,
+    Admission,
 }
 
 pub fn copy_barrier(
@@ -152,11 +153,14 @@ pub fn copy_barrier(
         cohort.allocation.spec.service.application_number,
     ));
     let activation = barrier == Barrier::Activation;
+    let admission = barrier == Barrier::Admission;
     let promotion = matches!(barrier, Barrier::Promotion | Barrier::CurrentConfiguration);
-    if promotion || (activation && config.node.identity.instance == 2) {
+    if admission || promotion || (activation && config.node.identity.instance == 2) {
         let (name, stage) = match barrier {
             Barrier::Promotion => ("local-primary-role", "Catchup"),
-            Barrier::CurrentConfiguration => ("local-current-configuration", "End"),
+            Barrier::CurrentConfiguration | Barrier::Admission => {
+                ("local-current-configuration", "End")
+            }
             Barrier::Activation => ("local-secondary-role", "Secondary"),
             Barrier::Copy => unreachable!(),
         };
@@ -165,7 +169,12 @@ pub fn copy_barrier(
         let released = work.join(format!("{name}.release"));
         ensure!(
             cohort.allocation.spec.disposable_pairs
-                && if promotion {
+                && if admission {
+                    node_index < 2
+                        && config.node.identity.instance == 1
+                        && cohort.fm_config()?.nodes[1 - node_index].identity.instance == 2
+                        && status["replica_role"] == 4
+                } else if promotion {
                     node_index == 0
                         && cohort.fm_config()?.primary_index()? == 1
                         && config.node.identity.instance == 1
@@ -176,14 +185,18 @@ pub fn copy_barrier(
         );
         if hold {
             ensure!(
-                status["replica_role"] == if promotion { 3 } else { 2 }
-                    && status["primary_swap_stage"].is_null()
-                    && !gate.exists()
+                (if admission {
+                    work.join("local-copy-state.held").exists()
+                        && !work.join("local-copy-state.retired").exists()
+                } else {
+                    status["replica_role"] == if promotion { 3 } else { 2 }
+                        && status["primary_swap_stage"].is_null()
+                }) && !gate.exists()
                     && !held.exists()
                     && !released.exists(),
                 "not the original role before transition: {status}"
             );
-            std::fs::write(&gate, b"hold application role callback")?;
+            std::fs::write(&gate, b"hold configuration callback")?;
         } else if release {
             ensure!(
                 held.exists()
@@ -195,9 +208,9 @@ pub fn copy_barrier(
                     } else {
                         status["local_configuration_stage"] == stage
                     },
-                "role change did not span the original FM disconnect: {status}"
+                "configuration callback did not span the original FM disconnect: {status}"
             );
-            std::fs::write(&released, b"finish original role callback")?;
+            std::fs::write(&released, b"finish original configuration callback")?;
             std::fs::remove_file(gate)?;
         }
         return Ok(serde_json::json!({

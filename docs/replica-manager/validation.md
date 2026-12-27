@@ -175,6 +175,12 @@ in the current fixed-Node profile or evidence that an RA store is required.
   rejects the original operator's final write after Primary replacement.
   The new FM must prove the same admission, retain all three processes and
   complete the parent transition without allocating another replica.
+- [x] **FM exit during the final admission callback (refusal only):**
+  [KinD](../../kuberic-kind-tests/README.md#restart-during-the-final-admission-callback)
+  holds `End` on the original or promoted Primary after both activation
+  replies. Check both Secondaries' applied LSNs before release and after
+  `Blocked`. Keep the two-voter baseline, admission intent, exact successor
+  and one unsent native result.
 - [ ] **Kuberic integration tests:** qualify the unequal-progress variant.
   Fube [models history-aware redirection](../../fube/crates/libs/fube-ra/tests/entity.rs),
   but its [restart journey](../../fube/crates/tools/fube-cluster/src/tests/restart.rs)
@@ -244,6 +250,7 @@ a successful availability test.
 | Build completes but reply is lost | Require matching replay or observation before admitting that Idle; a new Idle cannot inherit completion. |
 | FM exits while copy is active | Preserve the original build and its reply ownership. Block if the Primary cannot drain the old session. |
 | FM exits during the first replacement's Secondary callback | Require the matching activation flag, both completed Secondary views and the committed Primary's exact pending activation. After promotion also require completed failover history. Otherwise block. |
+| FM exits during the Primary's final admission update | Do not count completed Secondary views or replication progress as FM acceptance. Preserve the allocation and account for an active writer. |
 | Replacement fails before admission | Do not count its vote or reuse its identity. Block further allocation until retirement and a new allocation fence are defined. |
 | B.1 loses volatile state after A.1+B.1 acknowledge X; A.1 then disappears | B.2+C.1 must not elect a Primary or claim X survived. |
 | FM dies after promotion, before C is committed | Recover the exact result from original participants or block. A role label alone is insufficient. |

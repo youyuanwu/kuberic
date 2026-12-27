@@ -254,11 +254,17 @@ can complete after FM disconnect. The [unsent promotion reply](reconfiguration.m
 prevents takeover even though direct writes commit. The build-only adapter
 proposal above does not cover this result.
 
-**Next: late repair admission.** Hold the Primary's current-configuration
-update after the replacement's activation, before the final three-voter
-reply. Check which replicas can hand over, which result remains queued
-and whether the bound replacement participates in direct writes. Keep
-the two-voter baseline, admission intent and allocation until exact proof.
+**Late repair admission: control refusal with a live writer.** For both
+the original and promoted Primary, the bound replacement applies direct
+writes before and after the [final admission callback](reconfiguration.md#late-admission-with-an-unsent-reply)
+returns. Both Secondaries can reconnect. The Primary retains one unsent
+result, so the parent keeps the two voters, intent and binding.
+
+**Next: late Secondary removal.** Interrupt the final current-configuration
+update after the surviving Secondary activates but before the two-voter
+reply. Verify the failed Pod stays retained and no replacement is allocated.
+Check whether the native quorum can commit direct writes across this
+boundary before proposing changes to reply retirement.
 
 ## Later phases
 

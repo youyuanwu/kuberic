@@ -321,6 +321,28 @@ queue, recreate the adapter, forward the reply to a new FM or retry
 
 See the [reproduction and proposed adapter contract](validation.md#unsent-build-reply-at-handover).
 
+### Late admission with an unsent reply
+
+At `End` both Secondaries have completed activation, but the Primary is
+still applying the current configuration. The parent retains the two
+voters, the bound successor and `admitRepair`. The Primary has **two**
+activation acknowledgements, so it cannot use the single-missing-reply
+activation path. A restart at this point is not a lost status write.
+
+Both Secondaries can upload their completed views to FM 2. The Primary
+rejects handover before the final callback returns. When it returns, the
+Primary reaches `Complete` with a successful `DoReconfigurationReply`
+queued on generation one. That delivery is still outstanding. Two stable
+uploads cannot authorize the three-voter status commit, another build or
+another allocation. FM 2 times out with the original intent intact.
+
+Unlike a [change of Primary](#late-promotion-with-an-unsent-reply), this
+admission keeps the same Primary. Direct writes can commit **while the
+callback is held**. The replacement can apply those writes even though
+it is not in the parent's completed membership. An applied LSN proves
+neither which acknowledgements formed the write quorum nor that the FM
+received the admission result.
+
 ### Completed admission with pending status
 
 The [admission opt-in](../../kuberic-operator/README.md#restart-before-the-admission-status-commit)

@@ -28,6 +28,8 @@ pub enum Scenario {
     ActivationFmRestart,
     PromotedActivationFmRestart,
     AdmissionFmRestart,
+    LateAdmissionFmRestart,
+    PromotedLateAdmissionFmRestart,
     SecondaryAppRepair,
     CopyHeldSecondaryRepair,
     Switchover,
@@ -36,7 +38,7 @@ pub enum Scenario {
 impl Scenario {
     fn restarts_fm(self) -> bool {
         self == Self::HealthyFmRestart
-            || self == Self::ActiveCopyFmRestart
+            || self.expects_refusal()
             || self.activation_slots().is_some()
             || self.interrupts_repair()
             || self.removed_slot().is_some()
@@ -54,7 +56,22 @@ impl Scenario {
     }
 
     fn expects_refusal(self) -> bool {
-        self == Self::ActiveCopyFmRestart || self.promotion_barrier().is_some()
+        self == Self::ActiveCopyFmRestart
+            || self.promotion_barrier().is_some()
+            || self.late_admission_slots().is_some()
+    }
+
+    fn late_admission_slots(self) -> Option<(usize, usize)> {
+        match self {
+            Self::LateAdmissionFmRestart => Some((0, 1)),
+            Self::PromotedLateAdmissionFmRestart => Some((1, 0)),
+            _ => None,
+        }
+    }
+
+    fn held_copy_slots(self) -> Option<(usize, usize)> {
+        self.activation_slots()
+            .or_else(|| self.late_admission_slots())
     }
 
     fn promotion_barrier(self) -> Option<driver::Barrier> {
@@ -100,6 +117,7 @@ impl Scenario {
                 | Self::RemovedSecondaryFmRestart
                 | Self::PendingRemovalFmRestart
                 | Self::ActiveCopyFmRestart
+                | Self::LateAdmissionFmRestart
                 | Self::ActivationFmRestart
         )
     }
@@ -137,6 +155,8 @@ impl Scenario {
             Self::ActivationFmRestart => "activation-fm-restart",
             Self::PromotedActivationFmRestart => "promoted-activation-fm-restart",
             Self::AdmissionFmRestart => "admission-fm-restart",
+            Self::LateAdmissionFmRestart => "late-admission-fm-restart",
+            Self::PromotedLateAdmissionFmRestart => "promoted-late-admission-fm-restart",
             Self::SecondaryAppRepair => "secondary-app-repair",
             Self::CopyHeldSecondaryRepair => "copy-held-secondary-repair",
             Self::Switchover => "switchover",
