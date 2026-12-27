@@ -85,6 +85,12 @@ both survivors agree and the Primary replays the exact completed request.
 Only the [two-voter status commit](../docs/replica-manager/reconfiguration.md#pending-secondary-removal)
 permits retirement. This flag does not resume an in-progress removal or election.
 
+If the [last removal callback](../docs/replica-manager/reconfiguration.md#late-secondary-removal-with-an-unsent-reply)
+finishes after disconnect, the original Primary can retain a successful
+reply and remain writable. The successor reports `Blocked` without
+releasing the failed Pod or allocating a replacement. A disabled Service
+does not revoke direct access to that Primary.
+
 ## Restart before the promotion status commit
 
 `--experimental-pending-promotion-restart` requires healthy FM restart and

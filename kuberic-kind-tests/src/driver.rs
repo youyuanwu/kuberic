@@ -126,6 +126,7 @@ pub enum Barrier {
     Promotion,
     CurrentConfiguration,
     Admission,
+    Removal,
 }
 
 pub fn copy_barrier(
@@ -154,11 +155,12 @@ pub fn copy_barrier(
     ));
     let activation = barrier == Barrier::Activation;
     let admission = barrier == Barrier::Admission;
+    let removal = barrier == Barrier::Removal;
     let promotion = matches!(barrier, Barrier::Promotion | Barrier::CurrentConfiguration);
-    if admission || promotion || (activation && config.node.identity.instance == 2) {
+    if removal || admission || promotion || (activation && config.node.identity.instance == 2) {
         let (name, stage) = match barrier {
             Barrier::Promotion => ("local-primary-role", "Catchup"),
-            Barrier::CurrentConfiguration | Barrier::Admission => {
+            Barrier::CurrentConfiguration | Barrier::Admission | Barrier::Removal => {
                 ("local-current-configuration", "End")
             }
             Barrier::Activation => ("local-secondary-role", "Secondary"),
@@ -169,7 +171,15 @@ pub fn copy_barrier(
         let released = work.join(format!("{name}.release"));
         ensure!(
             cohort.allocation.spec.disposable_pairs
-                && if admission {
+                && if removal {
+                    node_index == cohort.fm_config()?.primary_index()?
+                        && cohort
+                            .fm_config()?
+                            .nodes
+                            .iter()
+                            .all(|p| p.identity.instance == 1)
+                        && status["replica_role"] == 4
+                } else if admission {
                     node_index < 2
                         && config.node.identity.instance == 1
                         && cohort.fm_config()?.nodes[1 - node_index].identity.instance == 2
@@ -185,7 +195,11 @@ pub fn copy_barrier(
         );
         if hold {
             ensure!(
-                (if admission {
+                (if removal {
+                    status["local_configuration_complete"] == true
+                        && status["configuration_members"] == 3
+                        && status["primary_swap_stage"].is_null()
+                } else if admission {
                     work.join("local-copy-state.held").exists()
                         && !work.join("local-copy-state.retired").exists()
                 } else {

@@ -137,6 +137,12 @@ in the current fixed-Node profile or evidence that an RA store is required.
   and accepted three-voter loss until both survivors prove removal. Require
   the successor's exact two-voter commit before replacement, unchanged
   Primary routing after repair and later promotion of the rebuilt member.
+- [x] **FM exit during the final Secondary removal callback (refusal only):**
+  [KinD](../../kuberic-kind-tests/README.md#restart-during-the-final-secondary-removal-callback)
+  holds `End` after the surviving Secondary's activation. The Primary
+  keeps an unsent result and commits direct writes across the interruption.
+  Require the original three-voter loss, failed Pod and ConfigMap, no
+  replacement and the surviving Secondary's applied LSN.
 - [x] **Primary promotion before status commit:** [KinD](../../kuberic-kind-tests/README.md#restart-during-the-promotion-status-commit)
   rejects the original owner's two-voter write after a completed swap.
   Require the same winner, progress, endpoint and `GetLSN` counts across
@@ -233,6 +239,35 @@ never `BuildIdle`. After an approved pin update, rerun the held-copy
 journey requiring one admission, promotion, acknowledged data and normal
 teardown. Keep a pending-copy refusal test.
 
+### Unsent configuration reply at handover
+
+On the same pin, `late_removal_fm_restart` removes Secondary 10 with
+Primary 20 and Secondary 30. Hold the current-configuration callback at
+`1:4294967299`, restart FM 1 and release after the Primary refuses
+handover at `End`. Replica 30 negotiates generation two. Replica 20
+finishes at generation one with a matching successful `DoReconfigurationReply`
+and `fm_quiescent == false`. Replica 30 applies LSN 2 while held and LSN 3
+after `Blocked`. The late promotion and admission cases above reproduce
+the same delivery problem with different retained requests.
+
+**Proposal for review, not implemented:** keep this distinct from retiring
+a build reply. For one fenced, closed predecessor session, allow retirement
+of exactly one unsent `DoReconfigurationReply` only after native completion.
+Match the local Primary, partition, epoch, exact retained request and
+successful result. Compare the full stable unit and active replicas,
+including endpoints and progress. A failover requires the completed swap,
+not the earlier admission record. Reject an intermediate stage, duplicate,
+in-flight send, failed reply, mismatch or any other outstanding work
+without changing the queue. Never retarget the reply or synthesize an ACK.
+
+The Node would also have to defer its handover decision at the exact
+pending `End` boundary and revalidate after completion. Retiring a reply
+alone cannot undo an already refused handover. Require a bounded wait,
+the same owner and intent, normal quiescence, generation negotiation,
+matching inventories and exact replay before committing status. Test
+each rejection above and prove replay does not repeat activation or
+election, lose direct writes or allocate another replacement.
+
 ## Interruption matrix
 
 Inject each failure before and after the named boundary. A safe refusal
@@ -247,6 +282,7 @@ a successful availability test.
 | FM status write commits but response is lost | Reread and reuse the exact accepted epoch and identities. No duplicate allocation. |
 | Peer connection lost, old process alive | Keep unaffected links usable. No inference of death or permission to rebind. |
 | FM exits after native Secondary removal, before the two-voter write | Verify the retained loss, failed Pod, both inventories and original Primary's exact replay. Commit before releasing the Pod. |
+| FM exits during the final Secondary removal callback | Retain the failed pair and outstanding loss. Do not count the Secondary's completed inventory or applied writes as proof of FM acceptance. |
 | Build completes but reply is lost | Require matching replay or observation before admitting that Idle; a new Idle cannot inherit completion. |
 | FM exits while copy is active | Preserve the original build and its reply ownership. Block if the Primary cannot drain the old session. |
 | FM exits during the first replacement's Secondary callback | Require the matching activation flag, both completed Secondary views and the committed Primary's exact pending activation. After promotion also require completed failover history. Otherwise block. |

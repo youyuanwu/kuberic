@@ -19,6 +19,7 @@ pub enum Scenario {
     SecondaryRepairedFmRestart,
     RemovedSecondaryFmRestart,
     PendingRemovalFmRestart,
+    LateRemovalFmRestart,
     PendingPromotionFmRestart,
     ActivePromotionFmRestart,
     LatePromotionFmRestart,
@@ -58,7 +59,14 @@ impl Scenario {
     fn expects_refusal(self) -> bool {
         self == Self::ActiveCopyFmRestart
             || self.promotion_barrier().is_some()
-            || self.late_admission_slots().is_some()
+            || self.final_update_primary().is_some()
+    }
+
+    fn final_update_primary(self) -> Option<usize> {
+        match self {
+            Self::LateRemovalFmRestart => Some(1),
+            _ => self.late_admission_slots().map(|(_, primary)| primary),
+        }
     }
 
     fn late_admission_slots(self) -> Option<(usize, usize)> {
@@ -86,7 +94,9 @@ impl Scenario {
         self.promotion_barrier().is_some()
             || matches!(
                 self,
-                Self::PendingRemovalFmRestart | Self::PendingPromotionFmRestart
+                Self::PendingRemovalFmRestart
+                    | Self::LateRemovalFmRestart
+                    | Self::PendingPromotionFmRestart
             )
     }
 
@@ -101,7 +111,9 @@ impl Scenario {
 
     fn removed_slot(self) -> Option<usize> {
         match self {
-            Self::RemovedSecondaryFmRestart | Self::PendingRemovalFmRestart => Some(0),
+            Self::RemovedSecondaryFmRestart
+            | Self::PendingRemovalFmRestart
+            | Self::LateRemovalFmRestart => Some(0),
             Self::RemovedPrimaryFmRestart
             | Self::PendingPromotionFmRestart
             | Self::ActivePromotionFmRestart
@@ -116,6 +128,7 @@ impl Scenario {
             Self::SecondaryRepairedFmRestart
                 | Self::RemovedSecondaryFmRestart
                 | Self::PendingRemovalFmRestart
+                | Self::LateRemovalFmRestart
                 | Self::ActiveCopyFmRestart
                 | Self::LateAdmissionFmRestart
                 | Self::ActivationFmRestart
@@ -146,6 +159,7 @@ impl Scenario {
             Self::SecondaryRepairedFmRestart => "secondary-repaired-fm-restart",
             Self::RemovedSecondaryFmRestart => "removed-secondary-fm-restart",
             Self::PendingRemovalFmRestart => "pending-removal-fm-restart",
+            Self::LateRemovalFmRestart => "late-removal-fm-restart",
             Self::PendingPromotionFmRestart => "pending-promotion-fm-restart",
             Self::ActivePromotionFmRestart => "active-promotion-fm-restart",
             Self::LatePromotionFmRestart => "late-promotion-fm-restart",

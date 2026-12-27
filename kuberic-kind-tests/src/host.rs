@@ -600,22 +600,27 @@ impl Cluster {
                                 continue;
                             }
                             let cohort = serde_json::from_value(event["cohort"].clone())?;
-                            if let Some((_, primary)) = scenario.late_admission_slots() {
+                            if let Some(primary) = scenario.final_update_primary() {
+                                let removal = scenario == Scenario::LateRemovalFmRestart;
                                 let report = self.repair_barrier(
                                     namespace,
                                     &cohort,
                                     primary,
                                     false,
                                     false,
-                                    Barrier::Admission,
+                                    if removal {
+                                        Barrier::Removal
+                                    } else {
+                                        Barrier::Admission
+                                    },
                                 )?;
                                 if report["held"] != true {
                                     continue;
                                 }
                                 ensure!(
-                                    copy_released
+                                    (removal || copy_released)
                                         && report["status"]["local_configuration_stage"] == "End",
-                                    "missed final admission callback: {report}"
+                                    "missed final configuration callback: {report}"
                                 );
                             }
                             if let Some((fresh, _)) = scenario.activation_slots() {
@@ -684,39 +689,35 @@ impl Cluster {
                                     "rules":kuberic_operator::deploy::role_rules()
                                 }))?;
                             }
-                        } else if event["event"] == "admission_release_ready" && !role_released {
-                            let (_, primary) = scenario
-                                .late_admission_slots()
-                                .context("unexpected admission release")?;
+                        } else if event["event"] == "configuration_release_ready" && !role_released
+                        {
+                            let primary = scenario
+                                .final_update_primary()
+                                .context("unexpected configuration release")?;
+                            let (barrier, reason) = if scenario == Scenario::LateRemovalFmRestart {
+                                (Barrier::Removal, "missing completed configuration")
+                            } else {
+                                (
+                                    Barrier::Admission,
+                                    "not the retained single-Secondary activation",
+                                )
+                            };
                             let cohort = serde_json::from_value(event["cohort"].clone())?;
                             ensure!(
                                 restart.is_some()
                                     && original_operator.as_ref()
                                         == Some(&self.operator_uid(namespace, 1)?),
-                                "admission release preceded operator restart"
+                                "configuration release preceded operator restart"
                             );
                             let report = self.repair_barrier(
-                                namespace,
-                                &cohort,
-                                primary,
-                                false,
-                                false,
-                                Barrier::Admission,
+                                namespace, &cohort, primary, false, false, barrier,
                             )?;
                             if report["status"]["fm_connected"] != false
-                                || report["status"]["control_error"]
-                                    != "not the retained single-Secondary activation"
+                                || report["status"]["control_error"] != reason
                             {
                                 continue;
                             }
-                            self.repair_barrier(
-                                namespace,
-                                &cohort,
-                                primary,
-                                false,
-                                true,
-                                Barrier::Admission,
-                            )?;
+                            self.repair_barrier(namespace, &cohort, primary, false, true, barrier)?;
                             role_released = true;
                         } else if scenario.promotion_barrier().is_some()
                             && event["event"] == "promotion_release_ready"
@@ -858,6 +859,8 @@ impl Cluster {
             let admission = scenario.late_admission_slots().is_some();
             let expected = if promotion {
                 "promotion_restart_blocked"
+            } else if scenario == Scenario::LateRemovalFmRestart {
+                "removal_restart_blocked"
             } else if admission {
                 "admission_restart_blocked"
             } else {
@@ -874,7 +877,7 @@ impl Cluster {
                     && faults.len() == 1
                     && (if admission {
                         role_released && copy_released
-                    } else if promotion {
+                    } else if missing.is_some() {
                         role_released
                     } else {
                         copy_released
@@ -888,19 +891,33 @@ impl Cluster {
             if admission {
                 return Ok(());
             }
-            if promotion {
+            if let Some(slot) = missing {
+                let node = &cohort.allocation.nodes[slot];
+                let binding = &cohort.bindings[slot];
                 let failed: k8s_openapi::api::core::v1::Pod =
                     serde_json::from_str(&self.kubectl(&[
                         "-n",
                         namespace,
                         "get",
                         "pod",
-                        &cohort.allocation.nodes[1].pod_name,
+                        &node.pod_name,
+                        "-o",
+                        "json",
+                    ])?)?;
+                let map: k8s_openapi::api::core::v1::ConfigMap =
+                    serde_json::from_str(&self.kubectl(&[
+                        "-n",
+                        namespace,
+                        "get",
+                        "configmap",
+                        &node.config_map_name,
                         "-o",
                         "json",
                     ])?)?;
                 ensure!(
-                    failed.uid().as_ref() == Some(&cohort.bindings[1].pod_uid)
+                    map.uid().as_ref() == Some(&binding.config_map_uid)
+                        && map.metadata.deletion_timestamp.is_none()
+                        && failed.uid().as_ref() == Some(&binding.pod_uid)
                         && failed.metadata.deletion_timestamp.is_none()
                         && failed
                             .finalizers()
@@ -910,7 +927,7 @@ impl Cluster {
                             .status
                             .as_ref()
                             .is_some_and(|s| s.phase.as_deref() == Some("Failed")),
-                    "failed Primary was released before promotion proof"
+                    "failed Pod or ConfigMap was released before removal proof"
                 );
                 return Ok(());
             }
@@ -1111,11 +1128,15 @@ impl Cluster {
                 "--node-index",
                 &index.to_string(),
             ])?)?;
-            if let Some((fresh, primary)) = scenario.late_admission_slots() {
+            if let Some(primary) = scenario.final_update_primary() {
                 let leader = index == primary;
                 let placement = &cohort.fm_config()?.nodes[index];
+                let fresh = scenario.late_admission_slots().map(|(slot, _)| slot);
+                let members = if fresh.is_some() { 3 } else { 2 };
                 let expected_generation = if leader { 1 } else { generation };
-                let epoch = if primary == 1 {
+                let epoch = if fresh.is_none() {
+                    0x1_0000_0003_i64
+                } else if primary == 1 {
                     0x1_0000_0004_i64
                 } else {
                     0x2_0000_0004_i64
@@ -1125,27 +1146,28 @@ impl Cluster {
                         && status["replica_role"] == if leader { 4 } else { 3 }
                         && status["replica_id"] == placement.replica_id
                         && status["replica_instance"] == placement.replica_instance
-                        && placement.identity.instance == if index == fresh { 2 } else { 1 }
+                        && placement.identity.instance == if Some(index) == fresh { 2 } else { 1 }
                         && status["local_configuration_stage"]
                             == if leader && generation == 1 {
                                 "End"
                             } else {
                                 "Complete"
                             }
-                        && status["configuration_members"] == 3
+                        && status["configuration_members"] == members
                         && status["fm_instance"] == expected_generation
                         && status["generations"]["send"] == expected_generation
                         && status["generations"]["receive"] == expected_generation
                         && status["generations"]["pending_uploads"] == 0
                         && status["fm_connected"] == (generation == 1)
                         && status["host_replacement_count"] == 0
-                        && status["peers_connected"] == 2
+                        && status["peers_connected"] == members - 1
+                        && (fresh.is_some() || status["primary_swap_stage"].is_null())
                         && status["activation_replays"] == 0
                         && status["activate_submissions"].is_u64()
                         && status["get_lsn_submissions"].is_u64()
                         && status["add_replica_submissions"].is_u64()
                         && if leader {
-                            status["activation_acks"] == 2
+                            status["activation_acks"] == members - 1
                                 && status["service_endpoint"]
                                     == format!(
                                         "{}:{}",
@@ -1160,7 +1182,7 @@ impl Cluster {
                         } else {
                             status["last_activate_generation"] == 1
                         },
-                    "unexpected interrupted admission at slot {index}: {status}"
+                    "unexpected interrupted configuration at slot {index}: {status}"
                 );
                 processes.push(json!([
                     status["application_pid"],
@@ -1535,6 +1557,8 @@ impl Cluster {
                 false,
                 Barrier::Activation,
             )?;
+        } else if scenario == Scenario::LateRemovalFmRestart && event["cycle"] == 0 {
+            self.repair_barrier(namespace, &cohort, 1, true, false, Barrier::Removal)?;
         } else if let Some(barrier) = scenario.promotion_barrier().filter(|_| event["cycle"] == 0) {
             self.repair_barrier(namespace, &cohort, 0, true, false, barrier)?;
         } else if scenario == Scenario::ActiveCopyFmRestart && event["cycle"] == 0 {
@@ -1682,6 +1706,7 @@ impl Cluster {
             Barrier::Promotion => arguments.push("--promotion"),
             Barrier::CurrentConfiguration => arguments.push("--current-configuration"),
             Barrier::Admission => arguments.push("--admission"),
+            Barrier::Removal => arguments.push("--removal"),
         }
         let report: Value = serde_json::from_str(&self.kubectl(&arguments)?)?;
         ensure!(
@@ -1939,6 +1964,13 @@ fn scenario_resources(
             "--after-secondary-removal",
             "--pending-removal",
         ],
+        Scenario::LateRemovalFmRestart => vec![
+            "run",
+            "--disposable-pairs",
+            "--after-secondary-removal",
+            "--pending-removal",
+            "--late-removal",
+        ],
         Scenario::PendingPromotionFmRestart => vec![
             "run",
             "--disposable-pairs",
@@ -2112,7 +2144,7 @@ fn scenario_resources(
                         "--experimental-disposable-pairs",
                         "--experimental-healthy-fm-restart",
                         match scenario {
-                            Scenario::PendingRemovalFmRestart =>
+                            Scenario::PendingRemovalFmRestart | Scenario::LateRemovalFmRestart =>
                                 "--experimental-pending-removal-restart",
                             Scenario::PendingPromotionFmRestart
                             | Scenario::LatePromotionFmRestart

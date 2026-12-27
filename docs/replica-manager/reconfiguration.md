@@ -203,6 +203,26 @@ then commits the two voters, clears the loss and sets `removalEpoch`
 together. A retry can accept the identical committed result. Only after
 acceptance does the FM publish `Degraded` and allow predecessor deletion.
 
+### Late Secondary removal with an unsent reply
+
+Before the original FM receives the result, the surviving Secondary
+can already be `Complete` at `0x1_0000_0003`. The Primary has its one
+activation acknowledgement but is at `End`, waiting for the final
+current-configuration update. FM 2 can obtain the Secondary's inventory,
+but the Primary cannot hand over an incomplete configuration.
+
+When the callback returns after disconnect, the Primary finishes the
+two-voter configuration. Its adapter retains one successful
+`DoReconfigurationReply` matching that unit and both active replicas.
+The old session is not quiescent. This is not the lost status write
+above: the successor has neither the Primary's inventory nor its replay.
+
+The original Primary can commit direct writes both **before release**
+and **after the recovery deadline**. The surviving Secondary applies
+them. Keep routing disabled, C at the three original voters and T at
+the accepted loss. Retain the failed Pod, finalizer and ConfigMap. Do
+not allocate a replacement based on data-plane progress.
+
 ### Pending Primary promotion
 
 The [promotion opt-in](../../kuberic-operator/README.md#restart-before-the-promotion-status-commit)

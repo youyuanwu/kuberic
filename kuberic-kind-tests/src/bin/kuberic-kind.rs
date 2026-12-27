@@ -31,6 +31,8 @@ enum Operation {
         after_secondary_removal: bool,
         #[arg(long, requires = "after_secondary_removal")]
         pending_removal: bool,
+        #[arg(long, requires = "pending_removal")]
+        late_removal: bool,
         #[arg(long, requires = "disposable_pairs", conflicts_with_all = ["healthy_fm_restart", "after_secondary_removal"])]
         after_primary_removal: bool,
         #[arg(long, requires = "after_primary_removal")]
@@ -99,6 +101,8 @@ enum Operation {
         node_index: usize,
     },
     CopyBarrier {
+        #[arg(long, conflicts_with_all = ["activation", "promotion", "current_configuration", "admission"])]
+        removal: bool,
         #[arg(long, conflicts_with_all = ["activation", "promotion", "current_configuration"])]
         admission: bool,
         #[arg(long, conflicts_with_all = ["activation", "promotion"])]
@@ -141,6 +145,7 @@ async fn main() -> Result<()> {
             after_repair,
             after_secondary_removal,
             pending_removal,
+            late_removal,
             after_primary_removal,
             pending_promotion,
             active_promotion,
@@ -182,6 +187,8 @@ async fn main() -> Result<()> {
                 Scenario::PendingPromotionFmRestart
             } else if after_primary_removal {
                 Scenario::RemovedPrimaryFmRestart
+            } else if late_removal {
+                Scenario::LateRemovalFmRestart
             } else if pending_removal {
                 Scenario::PendingRemovalFmRestart
             } else if after_secondary_removal {
@@ -236,6 +243,7 @@ async fn main() -> Result<()> {
             );
         }
         Operation::CopyBarrier {
+            removal,
             admission,
             activation,
             promotion,
@@ -252,7 +260,9 @@ async fn main() -> Result<()> {
                     node_index,
                     hold,
                     release,
-                    if admission {
+                    if removal {
+                        driver::Barrier::Removal
+                    } else if admission {
                         driver::Barrier::Admission
                     } else if current_configuration {
                         driver::Barrier::CurrentConfiguration

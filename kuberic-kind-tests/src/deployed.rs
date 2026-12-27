@@ -982,9 +982,10 @@ async fn candidate_access(cohort: &kuberic_operator::FrozenCohort, writable: boo
     Ok(())
 }
 
-async fn admission_access(
+async fn configuration_access(
     cohort: &kuberic_operator::FrozenCohort,
     primary: usize,
+    removed: Option<usize>,
     held: bool,
 ) -> Result<()> {
     let endpoint = format!(
@@ -996,7 +997,9 @@ async fn admission_access(
     } else {
         ("continued", "write-final", "final", 3)
     };
-    let epoch = if primary == 1 {
+    let epoch = if removed.is_some() {
+        0x1_0000_0003_i64
+    } else if primary == 1 {
         0x1_0000_0004_i64
     } else {
         0x2_0000_0004_i64
@@ -1013,9 +1016,9 @@ async fn admission_access(
                 .trim_end()
                 .ends_with(&format!("committed={lsn} value={value}"))
             && after == write,
-        "unexpected direct admission access: {read:?}; {write:?}; {after:?}"
+        "unexpected direct configuration access: {read:?}; {write:?}; {after:?}"
     );
-    // A quorum acknowledgement alone does not prove the replacement applied it.
+    // Check every remaining Secondary, not just the quorum acknowledgement.
     let config = cohort.fm_config()?;
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -1023,14 +1026,14 @@ async fn admission_access(
             serde_json::from_str(&application(&endpoint, "state").await?)?;
         let peers = state["peers"]
             .as_array()
-            .context("missing admission peers")?;
+            .context("missing replication peers")?;
         if state["provider"]["last"] == lsn
-            && peers.len() == 2
+            && peers.len() == 2 - usize::from(removed.is_some())
             && config
                 .nodes
                 .iter()
                 .enumerate()
-                .filter(|(i, _)| *i != primary)
+                .filter(|(i, _)| *i != primary && Some(*i) != removed)
                 .all(|(_, node)| {
                     peers.iter().any(|peer| {
                         peer["replica"] == node.replica_id
@@ -1041,14 +1044,14 @@ async fn admission_access(
         {
             println!(
                 "{}",
-                serde_json::json!({"event":"admission_access", "held":held,
+                serde_json::json!({"event": if removed.is_some() { "removal_access" } else { "admission_access" }, "held":held,
                 "set_uid":cohort.allocation.resource_uid, "write":write, "peers":peers})
             );
             return Ok(());
         }
         ensure!(
             Instant::now() < deadline,
-            "admission write not applied by both Secondaries: {state}"
+            "configuration write not applied by the expected Secondaries: {state}"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -1062,6 +1065,8 @@ async fn interrupted_repair(
     scenario: Scenario,
 ) -> Result<()> {
     let promotion = scenario.promotion_barrier().is_some();
+    let removal = scenario == Scenario::LateRemovalFmRestart;
+    let loss = promotion || removal;
     let late = scenario == Scenario::LatePromotionFmRestart;
     let admission = scenario.late_admission_slots();
     let mut bound = None;
@@ -1096,7 +1101,7 @@ async fn interrupted_repair(
                     && native.accepted == old.accepted
                     && native.repair == old.repair
                     && status.pair_retirement == baseline.pair_retirement
-                    && (!promotion || status.service_endpoint.is_none()),
+                    && (!loss || status.service_endpoint.is_none()),
                 "interruption changed membership or the original intent: {status:?}"
             );
             if native.owner != old.owner {
@@ -1125,9 +1130,10 @@ async fn interrupted_repair(
                                 "candidate {} did not connect for promotion replay; native write access may still be granted",
                                 original.allocation.nodes[0].node_id
                             )
-                        } else if let Some((_, primary)) = admission {
+                        } else if let Some(primary) = scenario.final_update_primary() {
+                            let operation = if removal { "removal" } else { "admission" };
                             format!(
-                                "Primary {} did not connect for admission replay; native write access may still be granted",
+                                "Primary {} did not connect for {operation} replay; native write access may still be granted",
                                 original.allocation.nodes[primary].node_id
                             )
                         } else {
@@ -1146,11 +1152,14 @@ async fn interrupted_repair(
                         );
                         if promotion {
                             candidate_access(&cohort, late).await?;
-                        } else if let Some((_, primary)) = admission {
-                            admission_access(&cohort, primary, false).await?;
+                        } else if let Some(primary) = scenario.final_update_primary() {
+                            configuration_access(&cohort, primary, scenario.removed_slot(), false)
+                                .await?;
                         }
                         let event = if promotion {
                             "promotion_restart_blocked"
+                        } else if removal {
+                            "removal_restart_blocked"
                         } else if admission.is_some() {
                             "admission_restart_blocked"
                         } else {
@@ -1166,9 +1175,10 @@ async fn interrupted_repair(
                         if late {
                             candidate_access(&cohort, false).await?;
                         }
-                        let event = if let Some((_, primary)) = admission {
-                            admission_access(&cohort, primary, true).await?;
-                            "admission_release_ready"
+                        let event = if let Some(primary) = scenario.final_update_primary() {
+                            configuration_access(&cohort, primary, scenario.removed_slot(), true)
+                                .await?;
+                            "configuration_release_ready"
                         } else if promotion {
                             "promotion_release_ready"
                         } else {
@@ -1234,11 +1244,18 @@ async fn interrupted_repair(
                     bound = Some(cohort);
                 }
             }
-        } else if (promotion && status.phase == ControllerPhase::Reconfiguring)
-            || (!promotion && cohort.bindings[0] != original.bindings[0])
+        } else if (loss && status.phase == ControllerPhase::Reconfiguring)
+            || (!loss && cohort.bindings[0] != original.bindings[0])
         {
             let recovery = kuberic_api::restart_recovery(&current)?;
-            if promotion {
+            if loss {
+                let victim = scenario.removed_slot().context("missing failed slot")?;
+                let config = original.fm_config()?;
+                let primary = if promotion {
+                    0
+                } else {
+                    config.primary_index()?
+                };
                 let initial = started.status.as_ref().context("initial status")?;
                 let voters = initial
                     .native_authority
@@ -1252,9 +1269,12 @@ async fn interrupted_repair(
                         && status.primary_node_id == initial.primary_node_id
                         && status.service_endpoint.is_none()
                         && recovery.pending_removal.is_some()
-                        && recovery.primary_removed()
-                        && recovery.expected.primary_node_id
-                            == original.allocation.nodes[0].node_id
+                        && recovery.primary_removed() == promotion
+                        && recovery.expected.primary_node_id == config.nodes[primary].identity.id
+                        && recovery
+                            .removed
+                            .as_ref()
+                            .is_some_and(|r| r.termination.placement == config.nodes[victim])
                         && services
                             .get(&resources::write_service_name(&name))
                             .await?
@@ -1262,7 +1282,7 @@ async fn interrupted_repair(
                             .context("client Service")?
                             .selector
                             == Some(resources::disabled_selector(&current)?),
-                    "promotion did not preserve the original fenced loss: {status:?}"
+                    "interruption did not preserve the original fenced loss: {status:?}"
                 );
             } else {
                 ensure!(

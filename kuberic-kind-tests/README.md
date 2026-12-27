@@ -27,7 +27,8 @@ when an explicit target directory is set, separate from the outer test
 runner's lock. Image staging uses that same target root. Only staged executables and sample manifests enter Docker's
 build context. Each scenario gets its own namespace, service account, Role,
 RoleBinding and non-restarting driver Job. Successful lifecycle namespaces
-are deleted. The [active-copy](#restart-during-active-copy),
+are deleted. The [late removal](#restart-during-the-final-secondary-removal-callback),
+[active-copy](#restart-during-active-copy),
 [role change](#restart-during-primary-role-change),
 [late promotion](#restart-during-the-final-promotion-callback) and
 [late admission](#restart-during-the-final-admission-callback) refusal tests
@@ -115,6 +116,20 @@ three-voter loss intent until the successor commits the two voters with
 the same retained predecessor and no replacement. Normal repair must then
 preserve the Primary endpoint and writes, and the rebuilt member must
 take over after a subsequent Primary crash.
+
+## Restart during the final Secondary removal callback
+
+`late_removal_fm_restart` holds the original Primary's current-configuration
+update at `End` after the surviving Secondary has acknowledged activation.
+Unlike the status-commit case, neither status writes nor Pod deletion are
+restricted. Kill the operator before the native reply. Verify direct writes
+at the two-voter epoch while the callback is held and after recovery blocks.
+Only the surviving Secondary must apply both writes and join generation two.
+
+The Primary completes with one matching successful reply still queued on
+generation one. Require disabled routing, the original three-voter parent
+and accepted loss, the failed Pod and ConfigMap with their original UIDs,
+and no replacement, new election or repeated activation.
 
 ## Restart during the promotion status commit
 

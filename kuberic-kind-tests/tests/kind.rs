@@ -130,6 +130,15 @@ fn pending_promotion_fm_restart_commits_the_original_winner_without_another_elec
 
 #[test]
 #[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn late_removal_fm_restart_retains_the_failed_secondary_and_unsent_reply() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::LateRemovalFmRestart)
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
 fn pending_removal_fm_restart_commits_secondary_loss_before_replacement() {
     Cluster::from_env()
         .unwrap()

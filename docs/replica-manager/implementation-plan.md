@@ -260,11 +260,17 @@ writes before and after the [final admission callback](reconfiguration.md#late-a
 returns. Both Secondaries can reconnect. The Primary retains one unsent
 result, so the parent keeps the two voters, intent and binding.
 
-**Next: late Secondary removal.** Interrupt the final current-configuration
-update after the surviving Secondary activates but before the two-voter
-reply. Verify the failed Pod stays retained and no replacement is allocated.
-Check whether the native quorum can commit direct writes across this
-boundary before proposing changes to reply retirement.
+**Late Secondary removal: control refusal with a live writer.** The
+[original Primary](reconfiguration.md#late-secondary-removal-with-an-unsent-reply)
+commits direct writes while the last update is held and after refusal.
+Only the surviving Secondary reconnects. The parent retains the failed
+Pod, its ConfigMap and the three-voter loss; no replacement is allocated.
+
+**Next: review reply retirement.** Compare the separate proposals for
+[build](validation.md#unsent-build-reply-at-handover) and
+[configuration](validation.md#unsent-configuration-reply-at-handover)
+results. Qualify the exact session and completion guards before changing
+the adapter or relaxing any Kuberic refusal.
 
 ## Later phases
 
