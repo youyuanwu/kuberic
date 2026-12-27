@@ -21,6 +21,7 @@ pub enum Scenario {
     PendingRemovalFmRestart,
     PendingPromotionFmRestart,
     ActivePromotionFmRestart,
+    LatePromotionFmRestart,
     RemovedPrimaryFmRestart,
     BuildFmRestart,
     ActiveCopyFmRestart,
@@ -53,19 +54,23 @@ impl Scenario {
     }
 
     fn expects_refusal(self) -> bool {
-        matches!(
-            self,
-            Self::ActiveCopyFmRestart | Self::ActivePromotionFmRestart
-        )
+        self == Self::ActiveCopyFmRestart || self.promotion_barrier().is_some()
+    }
+
+    fn promotion_barrier(self) -> Option<driver::Barrier> {
+        match self {
+            Self::ActivePromotionFmRestart => Some(driver::Barrier::Promotion),
+            Self::LatePromotionFmRestart => Some(driver::Barrier::CurrentConfiguration),
+            _ => None,
+        }
     }
 
     fn pending_removal(self) -> bool {
-        matches!(
-            self,
-            Self::PendingRemovalFmRestart
-                | Self::PendingPromotionFmRestart
-                | Self::ActivePromotionFmRestart
-        )
+        self.promotion_barrier().is_some()
+            || matches!(
+                self,
+                Self::PendingRemovalFmRestart | Self::PendingPromotionFmRestart
+            )
     }
 
     /// Replacement and committed Primary after the first loss.
@@ -82,7 +87,8 @@ impl Scenario {
             Self::RemovedSecondaryFmRestart | Self::PendingRemovalFmRestart => Some(0),
             Self::RemovedPrimaryFmRestart
             | Self::PendingPromotionFmRestart
-            | Self::ActivePromotionFmRestart => Some(1),
+            | Self::ActivePromotionFmRestart
+            | Self::LatePromotionFmRestart => Some(1),
             _ => None,
         }
     }
@@ -124,6 +130,7 @@ impl Scenario {
             Self::PendingRemovalFmRestart => "pending-removal-fm-restart",
             Self::PendingPromotionFmRestart => "pending-promotion-fm-restart",
             Self::ActivePromotionFmRestart => "active-promotion-fm-restart",
+            Self::LatePromotionFmRestart => "late-promotion-fm-restart",
             Self::RemovedPrimaryFmRestart => "removed-primary-fm-restart",
             Self::BuildFmRestart => "build-fm-restart",
             Self::ActiveCopyFmRestart => "active-copy-fm-restart",

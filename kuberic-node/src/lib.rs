@@ -325,6 +325,20 @@ impl Host {
                 status["activation_acks"] = configuration.activated.len().into();
             }
             status["fm_quiescent"] = self.adapter.fm_quiescent(node).into();
+            if let Some(swap) = state.swap.as_ref().filter(|s| s.failover) {
+                status["failover_activation_acks"] = swap.activated.len().into();
+                status["queued_failover_replies"] = self
+                    .adapter
+                    .replies()
+                    .iter()
+                    .filter(|item| {
+                        matches!(&item.effect, ra::Effect::DoReconfigurationReply(reply)
+                        if reply.error == 0 && reply.unit == swap.body.unit
+                            && reply.replicas == swap.body.replicas)
+                    })
+                    .count()
+                    .into();
+            }
             status["add_replica_submissions"] = self.add_replica_submissions.into();
             status["activate_submissions"] = self.activate_submissions.into();
             status["last_activate_generation"] = self.last_activate_generation.into();

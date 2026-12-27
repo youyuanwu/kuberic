@@ -249,11 +249,16 @@ before changing fube. Do not relax quiescence in Kuberic.
 can report Primary and later open a listener without completing the swap.
 See [direct access versus FM authority](reconfiguration.md#unfinished-primary-role-change).
 
-**Next: late promotion before the native reply.** Hold the candidate's
-current-configuration callback after peer activation. Check both native
-stages, reply ownership and direct access across restart. Distinguish
-native write access from Service publication; do not infer a completed
-swap or a stopped writer from routing alone.
+**Late promotion: control refusal with a live writer.** The final callback
+can complete after FM disconnect. The [unsent promotion reply](reconfiguration.md#late-promotion-with-an-unsent-reply)
+prevents takeover even though direct writes commit. The build-only adapter
+proposal above does not cover this result.
+
+**Next: late repair admission.** Hold the Primary's current-configuration
+update after the replacement's activation, before the final three-voter
+reply. Check which replicas can hand over, which result remains queued
+and whether the bound replacement participates in direct writes. Keep
+the two-voter baseline, admission intent and allocation until exact proof.
 
 ## Later phases
 

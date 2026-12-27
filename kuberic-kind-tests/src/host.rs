@@ -622,22 +622,12 @@ impl Cluster {
                                     "replacement missed Secondary activation: {report}"
                                 );
                             }
-                            if scenario == Scenario::ActivePromotionFmRestart {
-                                let report = self.repair_barrier(
-                                    namespace,
-                                    &cohort,
-                                    0,
-                                    false,
-                                    false,
-                                    Barrier::Promotion,
-                                )?;
+                            if let Some(barrier) = scenario.promotion_barrier() {
+                                let report = self
+                                    .repair_barrier(namespace, &cohort, 0, false, false, barrier)?;
                                 if report["held"] != true {
                                     continue;
                                 }
-                                ensure!(
-                                    report["status"]["primary_swap_stage"] == "Catchup",
-                                    "candidate missed Primary callback: {report}"
-                                );
                             }
                             if scenario == Scenario::ActiveCopyFmRestart {
                                 let report =
@@ -679,39 +669,28 @@ impl Cluster {
                                     "rules":kuberic_operator::deploy::role_rules()
                                 }))?;
                             }
-                        } else if scenario == Scenario::ActivePromotionFmRestart
+                        } else if scenario.promotion_barrier().is_some()
                             && event["event"] == "promotion_release_ready"
                             && !role_released
                         {
                             let cohort = serde_json::from_value(event["cohort"].clone())?;
+                            let barrier =
+                                scenario.promotion_barrier().context("promotion barrier")?;
                             ensure!(
                                 restart.is_some()
                                     && original_operator.as_ref()
                                         == Some(&self.operator_uid(namespace, 1)?),
                                 "promotion release preceded operator restart"
                             );
-                            let report = self.repair_barrier(
-                                namespace,
-                                &cohort,
-                                0,
-                                false,
-                                false,
-                                Barrier::Promotion,
-                            )?;
+                            let report =
+                                self.repair_barrier(namespace, &cohort, 0, false, false, barrier)?;
                             if report["status"]["fm_connected"] != false
                                 || report["status"]["control_error"]
                                     != "unresolved or conflicting Primary transition"
                             {
                                 continue;
                             }
-                            self.repair_barrier(
-                                namespace,
-                                &cohort,
-                                0,
-                                false,
-                                true,
-                                Barrier::Promotion,
-                            )?;
+                            self.repair_barrier(namespace, &cohort, 0, false, true, barrier)?;
                             role_released = true;
                         } else if scenario == Scenario::ActiveCopyFmRestart
                             && event["event"] == "copy_release_ready"
@@ -826,7 +805,7 @@ impl Cluster {
             .map(serde_json::from_str)
             .collect::<std::result::Result<_, _>>()?;
         if scenario.expects_refusal() {
-            let promotion = scenario == Scenario::ActivePromotionFmRestart;
+            let promotion = scenario.promotion_barrier().is_some();
             let expected = if promotion {
                 "promotion_restart_blocked"
             } else {
@@ -1075,12 +1054,14 @@ impl Cluster {
                 "--node-index",
                 &index.to_string(),
             ])?)?;
-            if scenario == Scenario::ActivePromotionFmRestart {
+            if let Some(barrier) = scenario.promotion_barrier() {
                 let candidate = index == 0;
+                let late = barrier == Barrier::CurrentConfiguration;
+                let expected_generation = if late && !candidate { generation } else { 1 };
                 ensure!(
-                    status["fm_instance"] == 1
-                        && status["generations"]["send"] == 1
-                        && status["generations"]["receive"] == 1
+                    status["fm_instance"] == expected_generation
+                        && status["generations"]["send"] == expected_generation
+                        && status["generations"]["receive"] == expected_generation
                         && status["generations"]["pending_uploads"] == 0
                         && status["fm_connected"] == (generation == 1)
                         && status["host_replacement_count"] == 0
@@ -1099,7 +1080,19 @@ impl Cluster {
                                     .is_some_and(|lsns| {
                                         lsns.len() == 1 && lsns[0].as_i64().is_some_and(|n| n >= 0)
                                     })
-                                && if generation == 1 {
+                                && if late {
+                                    status["primary_swap_stage"]
+                                        == if generation == 1 { "End" } else { "Complete" }
+                                        && status["failover_activation_acks"] == 1
+                                        && status["queued_failover_replies"] == generation - 1
+                                        && (generation == 1 || status["fm_quiescent"] == false)
+                                        && status["service_endpoint"]
+                                            == format!(
+                                                "{}:{}",
+                                                cohort.bindings[index].ip,
+                                                cohort.allocation.spec.client_port
+                                            )
+                                } else if generation == 1 {
                                     status["primary_swap_stage"] == "Catchup"
                                         && status["service_endpoint"] == ""
                                 } else {
@@ -1115,9 +1108,15 @@ impl Cluster {
                                 }
                         } else {
                             status["replica_role"] == 3
-                                && status["primary_swap_stage"].is_null()
-                                && (generation == 1
-                                    || status["control_error"] == "stale completed configuration")
+                                && if late {
+                                    status["primary_swap_stage"] == "Complete"
+                                        && status["last_activate_generation"] == 1
+                                } else {
+                                    status["primary_swap_stage"].is_null()
+                                        && (generation == 1
+                                            || status["control_error"]
+                                                == "stale completed configuration")
+                                }
                                 && status["get_lsn_submissions"]
                                     .as_u64()
                                     .is_some_and(|n| n > 0)
@@ -1414,8 +1413,8 @@ impl Cluster {
                 false,
                 Barrier::Activation,
             )?;
-        } else if scenario == Scenario::ActivePromotionFmRestart && event["cycle"] == 0 {
-            self.repair_barrier(namespace, &cohort, 0, true, false, Barrier::Promotion)?;
+        } else if let Some(barrier) = scenario.promotion_barrier().filter(|_| event["cycle"] == 0) {
+            self.repair_barrier(namespace, &cohort, 0, true, false, barrier)?;
         } else if scenario == Scenario::ActiveCopyFmRestart && event["cycle"] == 0 {
             self.copy_barrier(
                 namespace,
@@ -1559,6 +1558,7 @@ impl Cluster {
             Barrier::Copy => {}
             Barrier::Activation => arguments.push("--activation"),
             Barrier::Promotion => arguments.push("--promotion"),
+            Barrier::CurrentConfiguration => arguments.push("--current-configuration"),
         }
         let report: Value = serde_json::from_str(&self.kubectl(&arguments)?)?;
         ensure!(
@@ -1829,6 +1829,13 @@ fn scenario_resources(
             "--pending-promotion",
             "--active-promotion",
         ],
+        Scenario::LatePromotionFmRestart => vec![
+            "run",
+            "--disposable-pairs",
+            "--after-primary-removal",
+            "--pending-promotion",
+            "--late-promotion",
+        ],
         Scenario::RemovedPrimaryFmRestart => {
             vec!["run", "--disposable-pairs", "--after-primary-removal"]
         }
@@ -1974,6 +1981,7 @@ fn scenario_resources(
                             Scenario::PendingRemovalFmRestart =>
                                 "--experimental-pending-removal-restart",
                             Scenario::PendingPromotionFmRestart
+                            | Scenario::LatePromotionFmRestart
                             | Scenario::ActivePromotionFmRestart =>
                                 "--experimental-pending-promotion-restart",
                             Scenario::AdmissionFmRestart => "--experimental-admission-restart",

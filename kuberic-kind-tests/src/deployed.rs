@@ -931,6 +931,57 @@ pub async fn run(scenario: Scenario) -> Result<()> {
     Ok(())
 }
 
+async fn candidate_access(cohort: &kuberic_operator::FrozenCohort, writable: bool) -> Result<()> {
+    // Bypass the disabled Service. Native access can change without an FM reply.
+    let candidate = format!(
+        "{}:{}",
+        cohort.bindings[0].ip, cohort.allocation.spec.client_port
+    );
+    let read = application(&candidate, "read").await?;
+    let write = application(&candidate, "write-more").await?;
+    let after = application(&candidate, "read").await?;
+    ensure!(
+        read.starts_with("OK role=Primary epoch=1:8589934595 read=Granted ")
+            && read.trim_end().ends_with("value=acknowledged")
+            && if writable {
+                read.contains("write=Granted ")
+                    && write.starts_with(
+                        "OK role=Primary epoch=1:8589934595 read=Granted write=Granted ",
+                    )
+                    && write.trim_end().ends_with("committed=2 value=continued")
+                    && after == write
+            } else {
+                read.contains("write=ReconfigurationPending ")
+                    && write.trim() == "ERR NotPrimary"
+                    && after == read
+            },
+        "unexpected candidate access: {read:?}; {write:?}; {after:?}"
+    );
+    if writable {
+        let state: serde_json::Value =
+            serde_json::from_str(&application(&candidate, "state").await?)?;
+        let peers = state["peers"]
+            .as_array()
+            .context("missing promoted peers")?;
+        ensure!(
+            state["provider"]["last"] == 2
+                && peers.len() == 1
+                && peers[0]["replica"] == cohort.fm_config()?.nodes[2].replica_id
+                && peers[0]["configured"] == true
+                && peers[0]["applied"] == 2,
+            "direct write not applied by the original surviving Secondary: {state}"
+        );
+    }
+    println!(
+        "{}",
+        serde_json::json!({
+            "event":"candidate_access", "set_uid":cohort.allocation.resource_uid,
+            "read":read, "write":write, "after":after,
+        })
+    );
+    Ok(())
+}
+
 async fn interrupted_repair(
     sets: &Api<KubericSet>,
     services: &Api<Service>,
@@ -938,7 +989,8 @@ async fn interrupted_repair(
     original: &kuberic_operator::FrozenCohort,
     scenario: Scenario,
 ) -> Result<()> {
-    let promotion = scenario == Scenario::ActivePromotionFmRestart;
+    let promotion = scenario.promotion_barrier().is_some();
+    let late = scenario == Scenario::LatePromotionFmRestart;
     let uid = &original.allocation.resource_uid;
     let name = started.name_any();
     let deadline = Instant::now() + Duration::from_secs(180);
@@ -996,7 +1048,7 @@ async fn interrupted_repair(
                     if status.phase == ControllerPhase::Blocked {
                         let expected = if promotion {
                             format!(
-                                "candidate {} did not connect for promotion replay",
+                                "candidate {} did not connect for promotion replay; native write access may still be granted",
                                 original.allocation.nodes[0].node_id
                             )
                         } else {
@@ -1014,28 +1066,7 @@ async fn interrupted_repair(
                             "unexpected recovery refusal: {status:?}"
                         );
                         if promotion {
-                            // RAP grants reads while writes are still pending.
-                            // Check the actual listener, bypassing the Service.
-                            let candidate = format!(
-                                "{}:{}",
-                                cohort.bindings[0].ip, cohort.allocation.spec.client_port
-                            );
-                            let read = application(&candidate, "read").await?;
-                            let write = application(&candidate, "write-more").await?;
-                            let after = application(&candidate, "read").await?;
-                            ensure!(
-                                read.starts_with("OK role=Primary epoch=1:8589934595 read=Granted write=ReconfigurationPending ")
-                                    && read.trim_end().ends_with("value=acknowledged")
-                                    && write.trim() == "ERR NotPrimary"
-                                    && after == read,
-                                "unexpected candidate access: {read:?}; {write:?}; {after:?}"
-                            );
-                            println!(
-                                "{}",
-                                serde_json::json!({
-                                    "event":"candidate_access", "set_uid":uid, "read":read, "write":write,
-                                })
-                            );
+                            candidate_access(&cohort, late).await?;
                         }
                         println!(
                             "{}",
@@ -1044,6 +1075,9 @@ async fn interrupted_repair(
                         return Ok(());
                     }
                     if !recovering {
+                        if late {
+                            candidate_access(&cohort, false).await?;
+                        }
                         println!(
                             "{}",
                             serde_json::json!({"event":if promotion { "promotion_release_ready" } else { "copy_release_ready" },"set_uid":uid,"cohort":cohort})

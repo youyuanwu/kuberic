@@ -244,6 +244,30 @@ grants reads but reports `ReconfigurationPending` for writes. The old
 Primary is verifiably dead. Reading the last acknowledged value here
 does not establish read safety during a partition or after supersession.
 
+### Late promotion with an unsent reply
+
+At `End` the surviving Secondary has finished activation. The candidate
+has its acknowledgement but is still waiting for the replicator's
+current-configuration update. On takeover the Secondary can upload its
+stable inventory to FM 2. The candidate rejects handover because its
+swap is not complete. While the callback is held, a direct read succeeds
+and a write is refused.
+
+Returning from the callback completes the swap and grants native write
+access. The [adapter](../../fube/crates/libs/fube-node/src/control/mod.rs)
+holds one successful `DoReconfigurationReply` matching the completed
+swap's unit and replicas on the disconnected generation-one session.
+The candidate is no longer quiescent. This differs from a
+[lost status write](#pending-primary-promotion), where the original FM
+received the reply before exiting.
+
+FM 2 cannot prove the result from one inventory. It times out and leaves
+the original three voters, accepted loss and failed Pod intact. **A direct
+client can still commit writes** on the native two-voter configuration.
+Neither the disabled Service nor the missing reply proves that the writer
+stopped. Do not start a second election, retire the result or discard
+either survivor's state on that basis.
+
 ### Completed build before admission
 
 The [build opt-in](../../kuberic-operator/README.md#restart-after-copy-before-admission)

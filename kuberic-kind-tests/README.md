@@ -27,8 +27,9 @@ when an explicit target directory is set, separate from the outer test
 runner's lock. Image staging uses that same target root. Only staged executables and sample manifests enter Docker's
 build context. Each scenario gets its own namespace, service account, Role,
 RoleBinding and non-restarting driver Job. Successful lifecycle namespaces
-are deleted. The [active-copy](#restart-during-active-copy) and
-[unfinished promotion](#restart-during-primary-role-change) refusal tests
+are deleted. The [active-copy](#restart-during-active-copy),
+[role change](#restart-during-primary-role-change) and
+[late promotion](#restart-during-the-final-promotion-callback) refusal tests
 retain their blocked sets until the owned cluster is deleted.
 The default kubeconfig, existing clusters and mismatched ownership receipts
 are rejected; Kubernetes commands always specify kubeconfig and context.
@@ -142,6 +143,21 @@ retained. Once the candidate reaches `Deactivate`, a direct Pod read must
 return the acknowledged value with `write=ReconfigurationPending`. A
 direct write must return `ERR NotPrimary` and leave the next read unchanged.
 Do not remove finalizers to simulate successful teardown.
+
+## Restart during the final promotion callback
+
+`late_promotion_fm_restart` holds the candidate's actual current-configuration
+update at `End`. The other survivor must have completed activation, and the
+candidate must have received its acknowledgement. After takeover starts,
+the candidate still permits direct reads but must reject a write while the
+callback is held.
+
+After release, require both native swaps to be `Complete`, one matching
+successful `DoReconfigurationReply` queued at the generation-one candidate,
+and generation two only on the Secondary. Check that `Blocked` retains the
+original loss and failed Pod with routing disabled. A direct write to the
+new Primary must now commit, read back and reach the surviving Secondary.
+This qualifies a **control-plane refusal with a live writer**, not recovery.
 
 ## Restart during active copy
 

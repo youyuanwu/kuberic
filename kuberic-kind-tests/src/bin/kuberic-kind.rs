@@ -37,6 +37,12 @@ enum Operation {
         pending_promotion: bool,
         #[arg(long, requires = "pending_promotion")]
         active_promotion: bool,
+        #[arg(
+            long,
+            requires = "pending_promotion",
+            conflicts_with = "active_promotion"
+        )]
+        late_promotion: bool,
         #[arg(long, requires = "disposable_pairs", conflicts_with_all = ["healthy_fm_restart", "after_secondary_removal", "after_primary_removal"])]
         admission_restart: bool,
         #[arg(long, requires = "admission_restart")]
@@ -91,6 +97,8 @@ enum Operation {
         node_index: usize,
     },
     CopyBarrier {
+        #[arg(long, conflicts_with_all = ["activation", "promotion"])]
+        current_configuration: bool,
         #[arg(long, conflicts_with = "activation")]
         promotion: bool,
         #[arg(long)]
@@ -132,6 +140,7 @@ async fn main() -> Result<()> {
             after_primary_removal,
             pending_promotion,
             active_promotion,
+            late_promotion,
             admission_restart,
             activation_restart,
             after_promotion,
@@ -156,6 +165,8 @@ async fn main() -> Result<()> {
                 Scenario::BuildFmRestart
             } else if admission_restart {
                 Scenario::AdmissionFmRestart
+            } else if late_promotion {
+                Scenario::LatePromotionFmRestart
             } else if active_promotion {
                 Scenario::ActivePromotionFmRestart
             } else if pending_promotion {
@@ -218,6 +229,7 @@ async fn main() -> Result<()> {
         Operation::CopyBarrier {
             activation,
             promotion,
+            current_configuration,
             cohort,
             node_index,
             hold,
@@ -230,7 +242,9 @@ async fn main() -> Result<()> {
                     node_index,
                     hold,
                     release,
-                    if promotion {
+                    if current_configuration {
+                        driver::Barrier::CurrentConfiguration
+                    } else if promotion {
                         driver::Barrier::Promotion
                     } else if activation {
                         driver::Barrier::Activation

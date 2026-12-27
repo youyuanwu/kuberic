@@ -124,6 +124,7 @@ pub enum Barrier {
     Copy,
     Activation,
     Promotion,
+    CurrentConfiguration,
 }
 
 pub fn copy_barrier(
@@ -151,12 +152,17 @@ pub fn copy_barrier(
         cohort.allocation.spec.service.application_number,
     ));
     let activation = barrier == Barrier::Activation;
-    let promotion = barrier == Barrier::Promotion;
+    let promotion = matches!(barrier, Barrier::Promotion | Barrier::CurrentConfiguration);
     if promotion || (activation && config.node.identity.instance == 2) {
-        let role = if promotion { "primary" } else { "secondary" };
-        let gate = work.join(format!("local-{role}-role.block"));
-        let held = work.join(format!("local-{role}-role.held"));
-        let released = work.join(format!("local-{role}-role.release"));
+        let (name, stage) = match barrier {
+            Barrier::Promotion => ("local-primary-role", "Catchup"),
+            Barrier::CurrentConfiguration => ("local-current-configuration", "End"),
+            Barrier::Activation => ("local-secondary-role", "Secondary"),
+            Barrier::Copy => unreachable!(),
+        };
+        let gate = work.join(format!("{name}.block"));
+        let held = work.join(format!("{name}.held"));
+        let released = work.join(format!("{name}.release"));
         ensure!(
             cohort.allocation.spec.disposable_pairs
                 && if promotion {
@@ -185,9 +191,9 @@ pub fn copy_barrier(
                     && status["fm_connected"] == false
                     && status["fm_instance"] == 1
                     && if promotion {
-                        status["primary_swap_stage"] == "Catchup" && status["replica_role"] == 4
+                        status["primary_swap_stage"] == stage && status["replica_role"] == 4
                     } else {
-                        status["local_configuration_stage"] == "Secondary"
+                        status["local_configuration_stage"] == stage
                     },
                 "role change did not span the original FM disconnect: {status}"
             );

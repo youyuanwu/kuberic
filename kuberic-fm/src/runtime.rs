@@ -323,7 +323,7 @@ async fn drive(
             });
             if missing_primary && recovery.pending_removal.is_some() && recovery.primary_removed() {
                 format!(
-                    "FM recovery deadline: candidate {} did not connect for promotion replay",
+                    "FM recovery deadline: candidate {} did not connect for promotion replay; native write access may still be granted",
                     recovery.expected.primary_node_id
                 )
             } else if missing_primary && recovery.pending_build.is_some() {

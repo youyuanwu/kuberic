@@ -148,6 +148,12 @@ in the current fixed-Node profile or evidence that an RA store is required.
   The candidate serves the acknowledged value directly but rejects a
   write. The Service stays disabled and the parent retains the original
   loss, three voters and failed Pod.
+- [x] **FM exit during the final promotion callback (refusal only):**
+  [KinD](../../kuberic-kind-tests/README.md#restart-during-the-final-promotion-callback)
+  holds `End` after peer activation. The candidate refuses writes until
+  release. Its completed reply remains queued on generation one while
+  the Secondary joins generation two. Verify native writes independently
+  of the disabled Service and blocked parent.
 - [x] **FM exit during active copy (refusal only):** [KinD](../../kuberic-kind-tests/README.md#restart-during-active-copy)
   holds the Primary's copy-state enumeration across restart. Completion
   leaves an unsent reply on the fenced session. No additional `AddReplica`
@@ -242,6 +248,7 @@ a successful availability test.
 | B.1 loses volatile state after A.1+B.1 acknowledge X; A.1 then disappears | B.2+C.1 must not elect a Primary or claim X survived. |
 | FM dies after promotion, before C is committed | Recover the exact result from original participants or block. A role label alone is insufficient. |
 | FM dies during the candidate's Primary callback | Block without a completed swap. Check direct access separately from Service routing; a successful read is not write authority. |
+| FM dies after peer activation, during the final configuration callback | Keep the unsent swap result and original loss. A blocked FM can coexist with a writable native Primary. |
 | One pair dies and FM restarts before repair | Fence old FM sessions, account for the absent binding and resume with original survivors or block. No dependency on a dead RA's ACK. |
 | Coordinator dies during demotion, GetLSN, catch-up, deactivation, activation or final reply | Test each stage separately, then with FM restart. No rollback to C, blind epoch advance or reuse of a lost vote. |
 | Lagging Secondary is force-closed during handoff | No all-up completion is invented. Retire the pair only under a validated down-member result. |

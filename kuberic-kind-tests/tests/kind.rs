@@ -85,6 +85,15 @@ fn removed_primary_fm_restart_replays_promotion_before_replacement() {
 
 #[test]
 #[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn late_promotion_fm_restart_retains_the_original_reply_after_peer_activation() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::LatePromotionFmRestart)
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
 fn active_promotion_fm_restart_refuses_an_unfinished_primary_role_change() {
     Cluster::from_env()
         .unwrap()
