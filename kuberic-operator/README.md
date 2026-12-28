@@ -23,8 +23,10 @@ evidence and an incarnation-bound supervisor crash report. A missing Pod,
 EOF, signal request or timeout does not suffice. The normal teardown report
 is not used as a crash receipt.
 
-After survivor removal, the operator replaces the Pod and ConfigMap at
-the same names with new UIDs. The new Pod may have a different IP. Nodes
+After survivor removal, the replacement Pod keeps its slot name but gets
+a new UID and may have a different IP. Its immutable ConfigMap gets a
+new UID and an incarnation-specific name (for example, `sample-node-1-i2`)
+so kubelet cannot project the predecessor's cached `node.json`. Nodes
 watch and directly read their named parent to validate assignment changes;
 the replacement registers empty and joins through native copy and admission.
 See the [authority protocol](../docs/replica-manager/authority.md). This

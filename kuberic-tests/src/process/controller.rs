@@ -162,7 +162,18 @@ impl Supervisor {
             if self.nodes.contains_key(&uid) {
                 continue;
             }
-            let map = maps.get(&pod.name_any()).await.unwrap();
+            let config = pod
+                .spec
+                .as_ref()
+                .unwrap()
+                .volumes
+                .as_ref()
+                .unwrap()
+                .iter()
+                .find(|volume| volume.name == "config")
+                .and_then(|volume| volume.config_map.as_ref())
+                .unwrap();
+            let map = maps.get(&config.name).await.unwrap();
             let Some(json) = map.data.as_ref().and_then(|data| data.get("node.json")) else {
                 continue;
             };
