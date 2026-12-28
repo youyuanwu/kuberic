@@ -135,11 +135,14 @@ after native mutation is terminal. Never resume with mixed bindings.
 
 Keep [Kuberic's recovery policy](../../kuberic-node/src/handover.rs) and
 [authority implementation](../../kuberic-node/src/authority.rs). The
-[observer](../../kuberic-node/src/observer/pairs.rs) currently sends a
-one-time owner update. Add a way to revalidate the parent UID, Pod binding,
-owner, assignment and accepted intent after waits. A cached notification
-or `RebindPermit` is not a renewable grant. Never perform Kubernetes I/O
-inside `with_generation_state` or `FmAuthority::admit`.
+[pair observer](../../kuberic-node/src/observer/pairs.rs) attaches a scoped
+parent check to each owner and replacement update. The current host reads
+the parent again after the initial drain and after connecting, before
+authorizing the successor. Peer replacement checks before native mutation
+and before routing the accepted link. Preserve these checks when migrating:
+neither a cached notification nor a `RebindPermit` renews the grant.
+Never perform Kubernetes I/O inside `with_generation_state` or
+`FmAuthority::admit`.
 
 1. **Drain or revoke.** While the predecessor is authorized, use
    `begin_fm_drain(old_id, until)` to stop new intent and allow completion

@@ -4,7 +4,7 @@ use fube_node::control::wire::{self, Target};
 use kuberic_fm::PairReplacement;
 use tokio::{net::TcpListener, sync::mpsc, time::Instant};
 
-use crate::{err, ra, Host, Peer, Placement, Result};
+use crate::{err, observer::pairs::Grant, ra, Host, Peer, Placement, Result};
 
 pub(super) enum Events {
     Supervisor(mpsc::Receiver<anyhow::Result<PairReplacement>>),
@@ -15,8 +15,8 @@ pub(super) enum Events {
 }
 
 pub(super) enum ParentUpdate {
-    Peer(Update),
-    Owner(crate::Fm, Box<kuberic_fm::Recovery>),
+    Peer(Update, Grant),
+    Owner(crate::Fm, Box<kuberic_fm::Recovery>, Grant),
 }
 
 pub(super) struct Update {
@@ -31,6 +31,8 @@ pub(super) struct Updates {
     pub events: Option<Events>,
     pending: Option<(Update, Instant)>,
     listener: Option<(usize, TcpListener, Instant)>,
+    grant: Option<Grant>,
+    pub candidate: Option<wire::Link>,
 }
 
 impl Updates {
@@ -38,6 +40,14 @@ impl Updates {
         Self {
             events,
             ..Default::default()
+        }
+    }
+
+    fn authorized(&mut self) -> Result<bool> {
+        match (&self.events, &mut self.grant) {
+            (Some(Events::Parent { .. }), Some(grant)) => grant.ready(),
+            (Some(Events::Supervisor(_)), None) => Ok(true),
+            _ => Err("missing replacement authority".into()),
         }
     }
 }
@@ -48,25 +58,36 @@ impl Host {
             if Instant::now() >= *deadline {
                 return Err("replacement peer connection timed out".into());
             }
-            let Ok(accepted) =
-                tokio::time::timeout(Duration::from_millis(1), listener.accept()).await
-            else {
-                return Ok(());
-            };
-            let (stream, address) = accepted.map_err(err)?;
-            let peer = &mut self.peers[*slot];
-            if address.ip() != *peer.placement.address.ip() {
+            let slot = *slot;
+            if self.replacement.candidate.is_none() {
+                let Ok(accepted) =
+                    tokio::time::timeout(Duration::from_millis(1), listener.accept()).await
+                else {
+                    return Ok(());
+                };
+                let (stream, address) = accepted.map_err(err)?;
+                let peer = &self.peers[slot];
+                if address.ip() != *peer.placement.address.ip() {
+                    return Ok(());
+                }
+                self.replacement.candidate = Some(
+                    self.targets
+                        .accept(
+                            &peer.placement.identity.native()?,
+                            stream,
+                            (*deadline).min(wire::deadline()),
+                        )
+                        .await?,
+                );
+            }
+            if self.control_error().is_some() {
+                return Err("control lost during peer replacement".into());
+            }
+            if !self.replacement.authorized()? {
                 return Ok(());
             }
-            peer.link = Some(
-                self.targets
-                    .accept(
-                        &peer.placement.identity.native()?,
-                        stream,
-                        (*deadline).min(wire::deadline()),
-                    )
-                    .await?,
-            );
+            self.peers[slot].link = self.replacement.candidate.take();
+            self.replacement.grant = None;
             self.replacement.listener = None;
             return Ok(());
         }
@@ -95,9 +116,12 @@ impl Host {
                             return Ok(());
                         };
                         match event {
-                            ParentUpdate::Peer(update) => update,
-                            ParentUpdate::Owner(fm, recovery) => {
-                                self.handover.request(fm, recovery);
+                            ParentUpdate::Peer(update, grant) => {
+                                self.replacement.grant = Some(grant);
+                                update
+                            }
+                            ParentUpdate::Owner(fm, recovery, grant) => {
+                                self.handover.request(fm, recovery, grant);
                                 return Ok(());
                             }
                         }
@@ -110,6 +134,7 @@ impl Host {
             return Err("peer replacement did not drain before deadline".into());
         }
         if self.control_error().is_some() {
+            self.replacement.grant = None;
             return Ok(());
         }
         let old = &assignment.previous;
@@ -117,6 +142,7 @@ impl Host {
             peer.placement.identity.id == old.identity.id
                 && peer.placement.identity.instance > old.identity.instance
         }) {
+            self.replacement.grant = None;
             return Ok(());
         }
         let slot = self
@@ -141,6 +167,19 @@ impl Host {
         }
         let previous = old.identity.native()?;
         let successor = assignment.replacement.identity.native()?;
+        match self.replacement.authorized() {
+            Ok(true) => {}
+            Ok(false) => {
+                self.replacement.pending = Some((assignment, deadline));
+                return Ok(());
+            }
+            Err(error) => {
+                // No native mutation yet: refuse the grant, not the surviving process.
+                self.replacement.grant = None;
+                eprintln!("peer replacement refused: {error}");
+                return Ok(());
+            }
+        }
         self.adapter.capture(node);
         match node.replace_peer_after_fencing(&previous, successor.clone()) {
             Ok(()) => {}

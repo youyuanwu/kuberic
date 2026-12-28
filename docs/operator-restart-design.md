@@ -467,6 +467,19 @@ Derive the permitted mode from the same validated authority: receipt-complete
 cleanup-only ownership does not authorize a new native FM session merely
 because its Kubernetes owner term changed.
 
+For disposable pairs, the [observer](../kuberic-node/src/observer/pairs.rs)
+captures the validated assignment, retirement evidence and native authority
+with each update. The Node checks a fresh parent read before connecting to a
+successor FM and again after connection, before granting negotiation. It
+also rechecks the local recovery state. A retained native frame does not
+advance negotiation or complete replay. Peer replacement checks the parent
+before fencing the predecessor and again before routing the new link.
+Revision and diagnostic text alone do not invalidate the assignment. During
+`Restoring`, the operator can republish the surviving Primary without
+changing the peer assignment. `Recovering` still requires the endpoint to
+be withdrawn. These reads are not on the ordinary replica or application
+write path.
+
 API failure, ambiguous authority, a different UID, regressive observations or
 unexplained higher native authority prevents new authorization. Keep retries
 bounded and surface the wait/failure. Do not reset the native fence, erase C/T

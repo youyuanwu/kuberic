@@ -1,5 +1,92 @@
 use super::*;
 use crate::replacement::{Events, ParentUpdate, Update};
+use futures_util::{future::BoxFuture, FutureExt};
+use kuberic_api::{ControllerPhase, KubericSetStatus};
+use std::sync::Arc;
+
+/// One checked parent transition. Each effect needs a new read; a successful
+/// read is consumed, not cached across a connection or native capacity wait.
+pub(crate) struct Grant {
+    sets: Arc<Api<KubericSet>>,
+    expected: Arc<KubericSetStatus>,
+    reading: Option<BoxFuture<'static, crate::Result<()>>>,
+}
+
+impl Grant {
+    fn new(sets: &Api<KubericSet>, set: &KubericSet) -> Self {
+        Self {
+            sets: Arc::new(sets.clone()),
+            expected: Arc::new(set.status.clone().expect("checked pair status")),
+            reading: None,
+        }
+    }
+
+    pub(crate) fn read(&self) -> BoxFuture<'static, crate::Result<()>> {
+        let sets = self.sets.clone();
+        let expected = self.expected.clone();
+        async move {
+            let name = &expected
+                .allocation
+                .as_ref()
+                .expect("checked allocation")
+                .resource_name;
+            let set = tokio::time::timeout(Duration::from_secs(2), sets.get(name))
+                .await
+                .map_err(|_| "pair authority revalidation timed out".to_string())?
+                .map_err(crate::err)?;
+            revalidate(&expected, set).map_err(crate::err)
+        }
+        .boxed()
+    }
+
+    pub(crate) fn ready(&mut self) -> crate::Result<bool> {
+        if self.reading.is_none() {
+            self.reading = Some(self.read());
+        }
+        let Some(result) = self.reading.as_mut().unwrap().now_or_never() else {
+            return Ok(false);
+        };
+        self.reading = None;
+        result.map(|()| true)
+    }
+}
+
+fn revalidate(expected: &KubericSetStatus, set: KubericSet) -> Result<()> {
+    validate_authority(&set)?;
+    let allocation = expected
+        .allocation
+        .as_ref()
+        .context("missing pair allocation")?;
+    let current = set.status.as_ref().context("missing pair status")?;
+    ensure!(
+        set.metadata.deletion_timestamp.is_none()
+            && set.metadata.generation == Some(allocation.generation)
+            && set.spec == allocation.spec
+            && current.teardown.is_none()
+            && current.allocation == expected.allocation
+            && current.bindings == expected.bindings
+            && current.native_authority == expected.native_authority
+            && current.pair_retirement == expected.pair_retirement
+            && current.primary_node_id == expected.primary_node_id
+            && current.target_primary_node_id == expected.target_primary_node_id
+            && current.configuration_epoch == expected.configuration_epoch
+            && current.switchover == expected.switchover,
+        "pair authority changed while waiting for native control"
+    );
+    // Restoring can republish the surviving Primary while a peer connects.
+    ensure!(
+        current.phase == expected.phase
+            && match current.phase {
+                ControllerPhase::Recovering => current.service_endpoint.is_none(),
+                ControllerPhase::Restoring => true,
+                _ => false,
+            },
+        "pair control no longer permitted: {:?} -> {:?}",
+        expected.phase,
+        current.phase
+    );
+    Ok(())
+}
 
 fn checked(
     set: &KubericSet,
@@ -159,7 +246,11 @@ pub(super) async fn run(
                     fm.identity.instance = observed.instance;
                     fm.generation = observed.generation;
                     if tx
-                        .send(ParentUpdate::Owner(fm, Box::new(recovery)))
+                        .send(ParentUpdate::Owner(
+                            fm,
+                            Box::new(recovery),
+                            Grant::new(&sets, &set),
+                        ))
                         .await
                         .is_err()
                     {
@@ -174,7 +265,11 @@ pub(super) async fn run(
             }
             match peer_update(&set, &previous, &current) {
                 Ok(update) => {
-                    if tx.send(ParentUpdate::Peer(update)).await.is_err() {
+                    if tx
+                        .send(ParentUpdate::Peer(update, Grant::new(&sets, &set)))
+                        .await
+                        .is_err()
+                    {
                         return;
                     }
                     previous = current;
@@ -186,5 +281,206 @@ pub(super) async fn run(
     tokio::select! {
         result = &mut native => result.map_err(anyhow::Error::msg),
         () = observe => native.await.map_err(anyhow::Error::msg),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn recovering() -> KubericSet {
+        let spec = json!({
+            "disposablePairs": true, "replicas": 3, "image": "sample", "packagePath": "/app",
+            "clientPort": 8080, "service": {
+                "application": "fabric:/App", "applicationType": "App", "applicationNumber": 1,
+                "package": "Service", "serviceType": "Service", "name": "fabric:/App/Service",
+                "packageVersionInstance": 1
+            }
+        });
+        let mut set: KubericSet = serde_json::from_value(json!({
+            "metadata": {"name":"sample","namespace":"test","uid":"parent","generation":1,"resourceVersion":"10"},
+            "spec": spec,
+            "status": {
+                "phase":"recovering", "configurationEpoch":0x1_0000_0002_i64,
+                "primaryNodeId":"2", "targetPrimaryNodeId":"2",
+                "allocation": {
+                    "resourceUid":"parent", "resourceName":"sample", "namespace":"test",
+                    "generation":1, "spec":spec, "deployment":uuid::Uuid::new_v4().to_string(),
+                    "partition":uuid::Uuid::new_v4().to_string(),
+                    "fm":{"id":"f","instance":1,"generation":1,"address":"10.0.0.1:19000","serviceUid":"fm"},
+                    "nodes": (1..=3).map(|i| json!({
+                        "nodeId":i.to_string(), "replicaId":i*10, "podName":format!("node-{i}"),
+                        "configMapName":format!("config-{i}")
+                    })).collect::<Vec<_>>()
+                },
+                "bindings": (1..=3).map(|i| json!({
+                    "podUid":format!("pod-{i}"), "configMapUid":format!("map-{i}"),
+                    "ip":format!("10.0.1.{i}"), "controlPort":19002,
+                    "pair":{"nodeInstance":1,"replica":{"replicaId":i*10,"replicaInstance":1}}
+                })).collect::<Vec<_>>()
+            }
+        })).unwrap();
+        let status = set.status.as_mut().unwrap();
+        let mut authority = kuberic_api::NativeAuthorityV1::initial(
+            uuid::Uuid::new_v4().to_string(),
+            status.allocation.as_ref().unwrap(),
+        );
+        authority.owner.instance += 1;
+        authority.owner.generation += 1;
+        authority.accepted = None;
+        for (i, binding) in status.bindings.as_ref().unwrap().iter().enumerate() {
+            authority.members.insert(
+                (i + 1).to_string(),
+                binding.pair.as_ref().unwrap().replica.clone(),
+            );
+        }
+        status.native_authority = Some(authority);
+        kuberic_api::restart_recovery(&set).unwrap();
+        set
+    }
+
+    #[tokio::test]
+    async fn a_successful_read_cannot_be_reused_after_a_wait_or_api_failure() {
+        use kube::client::Body;
+        let original = recovering();
+        let mut changed = original.clone();
+        changed
+            .status
+            .as_mut()
+            .unwrap()
+            .native_authority
+            .as_mut()
+            .unwrap()
+            .owner
+            .holder_id = uuid::Uuid::new_v4().to_string();
+        let mut replies = [Some(original.clone()), None, Some(changed)].into_iter();
+        let client = Client::new(
+            tower::service_fn(move |request: http::Request<Body>| {
+                assert_eq!(request.method(), http::Method::GET);
+                assert_eq!(
+                    request.uri().path(),
+                    "/apis/operator.kuberic.io/v1alpha2/namespaces/test/kubericsets/sample"
+                );
+                let response = replies.next().unwrap();
+                async move {
+                    let set = response.ok_or(std::io::ErrorKind::ConnectionReset)?;
+                    Ok::<_, std::io::Error>(http::Response::new(Body::from(
+                        serde_json::to_vec(&set).unwrap(),
+                    )))
+                }
+            }),
+            "test",
+        );
+        let mut grant = Grant::new(&Api::namespaced(client, "test"), &original);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !grant.ready().unwrap() {
+                tokio::task::yield_now().await;
+            }
+            while let Ok(ready) = grant.ready() {
+                assert!(!ready, "reused the first read");
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(grant
+            .read()
+            .await
+            .unwrap_err()
+            .contains("authority changed"));
+    }
+
+    #[test]
+    fn recheck_requires_the_observed_owner_assignment_and_intent_not_revision() {
+        let mut current = recovering();
+        let expected = current.status.clone().unwrap();
+        current.metadata.resource_version = Some("11".into());
+        current.status.as_mut().unwrap().reason = Some("still negotiating".into());
+        revalidate(&expected, current.clone()).unwrap();
+        for fault in 0..8 {
+            let mut changed = current.clone();
+            let status = changed.status.as_mut().unwrap();
+            match fault {
+                0 => {
+                    status.native_authority.as_mut().unwrap().owner.holder_id =
+                        uuid::Uuid::new_v4().to_string()
+                }
+                1 => status.bindings.as_mut().unwrap()[0].pod_uid = "new-pod".into(),
+                2 => status.bindings.as_mut().unwrap()[2].config_map_uid = "new-map".into(),
+                3 => status.configuration_epoch = Some(0x1_0000_0003),
+                4 => changed.metadata.generation = Some(2),
+                5 => status.phase = ControllerPhase::Blocked,
+                6 => status.service_endpoint = Some("published".into()),
+                _ => changed.metadata.uid = Some("recreated".into()),
+            }
+            assert!(revalidate(&expected, changed).is_err(), "fault {fault}");
+        }
+    }
+
+    #[test]
+    fn peer_recheck_allows_routing_but_not_a_different_repair_or_new_intent() {
+        let mut set = recovering();
+        let status = set.status.as_mut().unwrap();
+        status.phase = ControllerPhase::Restoring;
+        status.configuration_epoch = Some(0x1_0000_0003);
+        let binding = &mut status.bindings.as_mut().unwrap()[0];
+        status.pair_retirement = Some(Box::new(kuberic_api::PairRetirement {
+            node_id: "1".into(),
+            predecessor: binding.clone(),
+            removal_epoch: status.configuration_epoch,
+            container_id: Some("old-container".into()),
+            removal_replay: None,
+            vacated: true,
+        }));
+        let successor = kuberic_api::NativeReplicaIdentity {
+            replica_id: 31,
+            replica_instance: 31,
+        };
+        binding.pod_uid = "replacement".into();
+        binding.config_map_uid = "replacement-map".into();
+        binding.pair = Some(kuberic_api::PairIdentity {
+            node_instance: 2,
+            replica: successor.clone(),
+        });
+        let authority = status.native_authority.as_mut().unwrap();
+        authority.members.remove("1");
+        authority.repair = Some(kuberic_api::NativeRepairIntent {
+            node_id: "1".into(),
+            predecessor: kuberic_api::NativePredecessor {
+                replica_id: 10,
+                replica_instance: 1,
+                configuration_epoch: 0x1_0000_0002,
+            },
+            successor: Some(successor),
+            predecessor_deleted: false,
+        });
+        let expected = status.clone();
+        status.service_endpoint = Some("surviving-primary".into());
+        revalidate(&expected, set.clone()).unwrap();
+
+        let mut changed = set.clone();
+        changed
+            .status
+            .as_mut()
+            .unwrap()
+            .pair_retirement
+            .as_mut()
+            .unwrap()
+            .container_id = Some("another-container".into());
+        validate_authority(&changed).unwrap();
+        assert!(revalidate(&expected, changed).is_err());
+
+        set.status
+            .as_mut()
+            .unwrap()
+            .native_authority
+            .as_mut()
+            .unwrap()
+            .accepted = Some(kuberic_api::AcceptedNativeIntent::AdmitRepair {
+            configuration_epoch: 0x1_0000_0004,
+        });
+        validate_authority(&set).unwrap();
+        assert!(revalidate(&expected, set).is_err());
     }
 }

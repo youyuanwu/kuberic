@@ -1235,6 +1235,7 @@ dependencies = [
  "fubst",
  "furpc",
  "futures-util",
+ "http",
  "k8s-openapi",
  "kube",
  "kube-runtime",
@@ -1245,6 +1246,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tower",
  "uuid",
 ]
 

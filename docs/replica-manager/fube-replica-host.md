@@ -221,8 +221,9 @@ authority, promotion or Pod replacement. The following work is downstream:
    [owner-driven loop](fube-node-api.md#drive-loop). Never run both owners.
 2. **Routing and replacement.** Register exact bindings, preserve retained
    input and test stale identities, capacity refusal and partial rebinds.
-3. **FM recovery.** Revalidate the parent after waits, preserve Kuberic's
-   recovery probe and exact replay checks, and test grant revocation.
+3. **FM recovery.** Carry the existing parent rechecks across the new drain
+   and rebind boundaries. Preserve Kuberic's recovery probe, exact replay
+   checks and retained-input semantics, and test grant revocation.
 4. **Diagnostics and shutdown.** Resolve the [observation gaps](fube-node-api.md#diagnostics-and-shutdown)
    without weakening result matching or physical cleanup evidence.
 5. **Qualification.** Run [process and KinD journeys](validation.md) for
