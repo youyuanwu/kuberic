@@ -57,8 +57,22 @@ just kind-diagnostics
 ```
 
 `just kind-images` and `just kind-install` expose image preparation and CRD
-installation separately for debugging. CI runs the real-cluster journeys and
-always attempts owned-cluster deletion.
+installation separately for debugging.
+
+## CI shards
+
+[CI](../.github/workflows/CI.yml) builds the `kind` integration test archive
+with cargo-nextest and runs `kuberic-kind build-image` without a cluster.
+It uploads the archive, the host CLI and the exported Docker image together.
+Three parallel jobs each create a dedicated cluster, load that image, install
+the CRD and run one `slice:N/3` partition with two test workers. Nextest
+distributes the ignored journeys round-robin; no scenario list is needed.
+Each job collects diagnostics on failure and deletes its own cluster.
+
+Nextest launches a separate process per test. CI sets `KUBERIC_KIND_IMAGE`
+to the tag emitted by `build-image` so these processes skip local Cargo builds,
+image loading and CRD installation. Cluster ownership checks still run for
+each journey. Leave this variable unset for the normal `just kind-test` flow.
 
 ## Disposable pair qualification
 
