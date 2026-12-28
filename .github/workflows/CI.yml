@@ -16,6 +16,7 @@ concurrency:
 env:
   CARGO_BUILD_JOBS: 2
   CARGO_INCREMENTAL: 0
+  NEXTEST_VERSION: "0.9.146"
 
 jobs:
   check-test:
@@ -45,14 +46,15 @@ jobs:
       - name: Test workspace including process journeys
         run: cargo test --locked --workspace
 
-  kind:
-    name: KinD lifecycle
+  kind-build:
+    name: Build KinD artifacts
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      KIND_CLUSTER_NAME: kuberic-fube-${{ github.run_id }}-${{ github.run_attempt }}
-      KUBE_CONTEXT: kind-kuberic-fube-${{ github.run_id }}-${{ github.run_attempt }}
-      KUBECONFIG: ${{ github.workspace }}/target/kind/test.kubeconfig
+      CARGO_PROFILE_DEV_DEBUG: 0
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+      image: ${{ steps.build.outputs.image }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -62,10 +64,66 @@ jobs:
         with:
           build-warnings: ""
 
-      - uses: taiki-e/install-action@just
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
+          fallback: none
+
+      - name: Archive KinD tests and build the qualification image
+        id: build
+        run: |
+          # The standalone CLI's nested Cargo builds must not switch to fube's toolchain.
+          RUSTUP_TOOLCHAIN=$(rustup show active-toolchain | cut -d' ' -f1)
+          export RUSTUP_TOOLCHAIN
+          inputs="$RUNNER_TEMP/kind-inputs"
+          mkdir -p "$inputs"
+          CARGO_TARGET_DIR="$PWD/target/kind-fixtures" cargo nextest archive \
+            --locked -p kuberic-kind-tests --test kind --archive-file "$inputs/kind.tar.zst"
+          cp target/kind-fixtures/debug/kuberic-kind "$inputs/"
+          image=$("$inputs/kuberic-kind" build-image)
+          docker save --output "$inputs/image.tar" "$image"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v7
+        id: upload
+        with:
+          name: kind-inputs-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/kind-inputs/
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 7
+
+  kind:
+    name: KinD lifecycle (${{ matrix.shard }}/3)
+    needs: kind-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    env:
+      KIND_CLUSTER_NAME: kuberic-fube-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}
+      KUBE_CONTEXT: kind-kuberic-fube-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}
+      KUBECONFIG: ${{ github.workspace }}/target/kind/test.kubeconfig
+      KUBERIC_KIND_IMAGE: ${{ needs.kind-build.outputs.image }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
+          fallback: none
+
+      - uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.kind-build.outputs.artifact }}
+          path: ${{ runner.temp }}/kind-inputs
+          merge-multiple: true
 
       - name: Prepare dedicated kubeconfig directory
-        run: mkdir -p "$(dirname "$KUBECONFIG")"
+        run: |
+          chmod +x "$RUNNER_TEMP/kind-inputs/kuberic-kind"
+          mkdir -p "$(dirname "$KUBECONFIG")"
 
       - name: Create isolated KinD cluster
         uses: helm/kind-action@v1
@@ -77,19 +135,28 @@ jobs:
           kubeconfig: ${{ env.KUBECONFIG }}
 
       - name: Record dedicated cluster ownership
+        id: ownership
         run: |
           printf 'cluster=%s\ncontext=%s\nkubeconfig=%s\n' \
             "$KIND_CLUSTER_NAME" "$KUBE_CONTEXT" "$KUBECONFIG" \
             | install -m 600 /dev/stdin "${KUBECONFIG}.kuberic-owner"
-          just verify-kind-context
+          "$RUNNER_TEMP/kind-inputs/kuberic-kind" verify
+
+      - name: Load the shared image and install the CRD
+        run: |
+          kind load image-archive "$RUNNER_TEMP/kind-inputs/image.tar" --name "$KIND_CLUSTER_NAME"
+          "$RUNNER_TEMP/kind-inputs/kuberic-kind" install
 
       - name: Run real-cluster journeys
-        run: just kind-test
+        run: |
+          cargo-nextest nextest run --archive-file "$RUNNER_TEMP/kind-inputs/kind.tar.zst" \
+            --workspace-remap "$GITHUB_WORKSPACE" --run-ignored only \
+            --partition "slice:${{ matrix.shard }}/3" --test-threads 2 --no-fail-fast
 
       - name: Collect diagnostics
-        if: failure()
-        run: just kind-diagnostics
+        if: failure() && steps.ownership.outcome == 'success'
+        run: '"$RUNNER_TEMP/kind-inputs/kuberic-kind" diagnostics'
 
       - name: Delete owned cluster
-        if: always()
-        run: just delete-kind-cluster
+        if: always() && steps.ownership.outcome != 'skipped'
+        run: '"$RUNNER_TEMP/kind-inputs/kuberic-kind" delete'

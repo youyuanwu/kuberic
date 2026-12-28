@@ -14,6 +14,7 @@ enum Operation {
     Create,
     Verify,
     Delete,
+    BuildImage,
     Images,
     Install,
     Diagnostics,
@@ -128,6 +129,7 @@ async fn main() -> Result<()> {
         Operation::Create => Cluster::requested()?.create()?,
         Operation::Verify => Cluster::from_env()?.verify()?,
         Operation::Delete => Cluster::from_env()?.delete()?,
+        Operation::BuildImage => println!("{}", kuberic_kind_tests::host::build_image()?),
         Operation::Images => {
             println!(
                 "{}",

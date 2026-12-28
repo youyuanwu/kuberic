@@ -312,9 +312,11 @@ impl Cluster {
         static IMAGE: OnceLock<Result<String, String>> = OnceLock::new();
         let image = IMAGE
             .get_or_init(|| {
-                self.install()
-                    .and_then(|()| prepare_image(self))
-                    .map_err(|error| format!("{error:#}"))
+                scenario_image(std::env::var_os("KUBERIC_KIND_IMAGE"), || {
+                    self.install()?;
+                    prepare_image(self)
+                })
+                .map_err(|error| format!("{error:#}"))
             })
             .as_ref()
             .map_err(|error| anyhow::anyhow!("{error}"))?;
@@ -2271,8 +2273,33 @@ fn verify_operator_cleanup(completed: &Value, events: &[Value]) -> Result<()> {
     Ok(())
 }
 
+fn scenario_image(
+    preloaded: Option<std::ffi::OsString>,
+    prepare: impl FnOnce() -> Result<String>,
+) -> Result<String> {
+    let Some(image) = preloaded else {
+        return prepare();
+    };
+    let image = image
+        .into_string()
+        .map_err(|_| anyhow::anyhow!("KUBERIC_KIND_IMAGE is not UTF-8"))?;
+    ensure!(
+        image
+            .strip_prefix("localhost/kuberic-kind:")
+            .is_some_and(|tag| tag.len() == 32 && tag.bytes().all(|b| b.is_ascii_hexdigit())),
+        "KUBERIC_KIND_IMAGE must be the image tag emitted by build-image"
+    );
+    Ok(image)
+}
+
 pub fn prepare_image(cluster: &Cluster) -> Result<String> {
     cluster.verify()?;
+    let image = build_image()?;
+    checked(Command::new("kind").args(["load", "docker-image", &image, "--name", &cluster.name]))?;
+    Ok(image)
+}
+
+pub fn build_image() -> Result<String> {
     let mut artifacts = build(
         "Cargo.toml",
         &[
@@ -2364,7 +2391,6 @@ pub fn prepare_image(cluster: &Cluster) -> Result<String> {
             .arg(context.path()),
     )?;
     eprintln!("KinD qualification images: {base}, {image}");
-    checked(Command::new("kind").args(["load", "docker-image", &image, "--name", &cluster.name]))?;
     Ok(image)
 }
 
@@ -2415,6 +2441,20 @@ fn build(manifest: &str, targets: &[(&str, &str)]) -> Result<BTreeMap<String, Pa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preloaded_image_skips_local_setup_and_never_falls_back_on_invalid_input() {
+        let image = "localhost/kuberic-kind:0123456789abcdef0123456789abcdef";
+        let unexpected = || panic!("shard attempted local setup");
+        assert_eq!(
+            scenario_image(Some(image.into()), unexpected).unwrap(),
+            image
+        );
+        for invalid in ["", "localhost/kuberic-kind:latest", "other/image:tag"] {
+            assert!(scenario_image(Some(invalid.into()), unexpected).is_err());
+        }
+        assert_eq!(scenario_image(None, || Ok(image.into())).unwrap(), image);
+    }
 
     #[test]
     fn refuses_shared_or_ambiguous_cluster_targets() {
