@@ -72,17 +72,22 @@ pub(crate) fn metadata(
             .context("child creation requires a committed owner fence")?
             .owner,
     );
+    Ok(metadata)
+}
+
+fn node_metadata(
+    set: &KubericSet,
+    allocation: &Allocation,
+    node: usize,
+    name: &str,
+) -> Result<ObjectMeta> {
+    let mut metadata = metadata(set, allocation, name)?;
     if let Some(retired) = set
         .status
         .as_ref()
         .and_then(|status| status.pair_retirement.as_ref())
     {
-        if retired.vacated
-            && allocation
-                .nodes
-                .iter()
-                .any(|slot| slot.node_id == retired.node_id && slot.pod_name == name)
-        {
+        if retired.vacated && allocation.nodes[node].node_id == retired.node_id {
             metadata
                 .annotations
                 .get_or_insert_default()
@@ -92,9 +97,40 @@ pub(crate) fn metadata(
     Ok(metadata)
 }
 
+// Kubelet can still have the immutable predecessor cached by namespace/name.
+// The successor map is created before its Pod binding is committed.
+pub(crate) fn config_map_name(set: &KubericSet, node: usize, base: &str) -> Result<String> {
+    let Some(status) = &set.status else {
+        return Ok(base.into());
+    };
+    let Some(binding) = status.bindings.as_ref().and_then(|b| b.get(node)) else {
+        return Ok(base.into());
+    };
+    let Some(pair) = &binding.pair else {
+        return Ok(base.into());
+    };
+    let instance = if status
+        .pair_retirement
+        .as_ref()
+        .is_some_and(|r| r.vacated && r.predecessor == *binding)
+    {
+        pair.node_instance
+            .checked_add(1)
+            .context("Node instance exhausted")?
+    } else {
+        pair.node_instance
+    };
+    Ok(if instance == 1 {
+        base.into()
+    } else {
+        format!("{base}-i{instance}")
+    })
+}
+
 pub fn config_map(set: &KubericSet, allocation: &Allocation, node: usize) -> Result<ConfigMap> {
+    let name = config_map_name(set, node, &allocation.nodes[node].config_map_name)?;
     Ok(ConfigMap {
-        metadata: metadata(set, allocation, &allocation.nodes[node].config_map_name)?,
+        metadata: node_metadata(set, allocation, node, &name)?,
         data: Some(BTreeMap::new()),
         ..ConfigMap::default()
     })
@@ -102,7 +138,7 @@ pub fn config_map(set: &KubericSet, allocation: &Allocation, node: usize) -> Res
 
 pub fn pod(set: &KubericSet, allocation: &Allocation, node: usize) -> Result<Pod> {
     let assigned = &allocation.nodes[node];
-    let mut metadata = metadata(set, allocation, &assigned.pod_name)?;
+    let mut metadata = node_metadata(set, allocation, node, &assigned.pod_name)?;
     metadata
         .labels
         .get_or_insert_default()
@@ -149,7 +185,7 @@ pub fn pod(set: &KubericSet, allocation: &Allocation, node: usize) -> Result<Pod
                 Volume {
                     name: "config".into(),
                     config_map: Some(ConfigMapVolumeSource {
-                        name: assigned.config_map_name.clone(),
+                        name: config_map_name(set, node, &assigned.config_map_name)?,
                         ..ConfigMapVolumeSource::default()
                     }),
                     ..Volume::default()

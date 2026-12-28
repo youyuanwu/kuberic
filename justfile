@@ -21,7 +21,7 @@ kind-install:
 
 # Run real-cluster journeys; binary/image preparation happens once per test executable.
 kind-test:
-    cargo test --locked -p kuberic-kind-tests --test kind -- --ignored --nocapture
+    cargo test --locked -p kuberic-kind-tests --test kind -- --ignored --nocapture --test-threads=2
 
 # Gather owned namespaces, workload state, events and container logs.
 kind-diagnostics:

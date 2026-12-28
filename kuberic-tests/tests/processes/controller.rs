@@ -242,6 +242,11 @@ async fn run_lifecycle(delete_during_bootstrap: bool, fault: Fault) {
                     let new = status.cohort().unwrap();
                     assert_ne!(old.pod_uid, new.bindings[victim].pod_uid);
                     assert_ne!(old.config_map_uid, new.bindings[victim].config_map_uid);
+                    // An immutable ConfigMap may remain cached by name after deletion.
+                    assert_ne!(
+                        previous.config_maps[victim].as_ref().unwrap().name_any(),
+                        observation.config_maps[victim].as_ref().unwrap().name_any()
+                    );
                     assert_eq!(new.bindings[victim].pair.as_ref().unwrap().node_instance, 2);
                     for index in (0..3).filter(|i| *i != victim) {
                         assert_eq!(cohort.bindings[index], new.bindings[index]);

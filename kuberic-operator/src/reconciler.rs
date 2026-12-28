@@ -265,10 +265,11 @@ impl Reconciler {
         };
         let mut pods = Vec::new();
         let mut config_maps = Vec::new();
-        for index in 1..=3 {
-            let name = format!("{name}-node-{index}");
-            pods.push(self.pods.get_opt(&name).await?);
-            config_maps.push(self.maps.get_opt(&name).await?);
+        for index in 0..3 {
+            let pod_name = format!("{name}-node-{}", index + 1);
+            let map_name = resources::config_map_name(&set, index, &pod_name)?;
+            pods.push(self.pods.get_opt(&pod_name).await?);
+            config_maps.push(self.maps.get_opt(&map_name).await?);
         }
         let processes = if let Some(cohort) = set.status.as_ref().and_then(KubericSetStatus::cohort)
         {

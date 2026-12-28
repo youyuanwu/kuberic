@@ -22,6 +22,10 @@ just delete-kind-cluster
 
 `kind-test` installs the generated current CRD, builds fresh binaries and loads
 the image once per test executable. No manual application prebuild is required.
+It runs at most two journeys at a time. All namespaces share one control
+plane. During active copy the host must inspect Pods, restart the operator
+and release the stream within the data engine's eight-second callback
+budget, even though the fixture's outer guard allows 30 seconds.
 Nested Cargo builds use `target/kind-fixtures`, or `$CARGO_TARGET_DIR/kind-fixtures`
 when an explicit target directory is set, separate from the outer test
 runner's lock. Image staging uses that same target root. Only staged executables and sample manifests enter Docker's

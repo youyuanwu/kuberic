@@ -845,7 +845,16 @@ impl Cluster {
                 "KinD driver deadline: {}",
                 job["status"]
             );
-            std::thread::sleep(Duration::from_secs(2));
+            // The data engine bounds copy callbacks at eight seconds. Poll
+            // promptly while the host must detect a hold or release it.
+            let waiting_for_barrier = !faults.is_empty()
+                && ((scenario == Scenario::ActiveCopyFmRestart && !copy_released)
+                    || (scenario.held_copy_slots().is_some() && !role_released));
+            std::thread::sleep(if waiting_for_barrier {
+                Duration::from_millis(200)
+            } else {
+                Duration::from_secs(2)
+            });
         }
         let logs = self.kubectl(&["-n", namespace, "logs", "job/driver"])?;
         eprintln!("{logs}");
