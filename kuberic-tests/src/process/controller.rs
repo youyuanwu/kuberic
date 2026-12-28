@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    net::Ipv4Addr,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -25,6 +26,7 @@ use support::{NAME, NAMESPACE};
 
 pub struct Supervisor {
     client: Client,
+    fm_ip: Ipv4Addr,
     executable: PathBuf,
     package: PathBuf,
     pub nodes: BTreeMap<String, OwnedApp>,
@@ -41,12 +43,14 @@ impl Supervisor {
         client: Client,
         api: support::api::MockApi,
         evidence: Arc<support::ProcessEvidence>,
+        fm_ip: Ipv4Addr,
     ) -> Self {
         let binaries = binaries();
         let root = tempfile::tempdir().unwrap();
         let package = stage_package(root.path(), &binaries.app);
         Self {
             client,
+            fm_ip,
             executable: binaries.node.clone(),
             package,
             nodes: BTreeMap::new(),
@@ -155,8 +159,10 @@ impl Supervisor {
                 .is_none()
             {
                 let slot: u8 = pod.name_any().rsplit('-').next().unwrap().parse().unwrap();
-                support::publish_ip(&self.client, &pod, &format!("127.0.0.{}", slot + 11), true)
-                    .await;
+                // The bound discovery address (127.99.x.y) isolates concurrent lifecycles.
+                let [_, _, x, y] = self.fm_ip.octets();
+                let ip = Ipv4Addr::new(127, 100 + slot, x, y);
+                support::publish_ip(&self.client, &pod, &ip.to_string(), true).await;
                 continue;
             }
             if self.nodes.contains_key(&uid) {

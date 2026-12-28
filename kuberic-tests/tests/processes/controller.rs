@@ -1,4 +1,4 @@
-use std::{fs, net::Ipv4Addr, path::Path, sync::Arc, time::Duration};
+use std::{fs, path::Path, sync::Arc, time::Duration};
 
 use k8s_openapi::api::core::v1::Service;
 use kube::{
@@ -12,7 +12,7 @@ use kuberic_tests::{
     controller as support,
     process::{
         application, assert_application_stopped, controller::Supervisor, crash_application,
-        reconcile, reserve, wait_replicated,
+        reconcile, wait_replicated,
     },
 };
 use serde_json::Value;
@@ -86,19 +86,22 @@ async fn run_lifecycle(delete_during_bootstrap: bool, fault: Fault) {
     let api = support::api::MockApi::default();
     let client = api.client(NAMESPACE);
     let evidence = Arc::new(support::ProcessEvidence::new());
-    let mut supervisor = Supervisor::new(client.clone(), api.clone(), evidence.clone());
-    let mut settings = support::settings();
+    let settings = support::settings();
     let replacement = matches!(fault, Fault::Pair(_));
     let pairs = replacement || fault == Fault::PairDelete;
     let (listener, advertised, proxy) =
         kuberic_tests::fm::discovery_listener_for(3 + usize::from(replacement)).await;
+    let mut supervisor = Supervisor::new(
+        client.clone(),
+        api.clone(),
+        evidence.clone(),
+        *advertised.ip(),
+    );
     api.set_fm_service_ip(advertised.ip().to_string());
     let fm = Arc::new(ProcessFm::with_listener(listener));
-    settings.node_port = reserve(Ipv4Addr::new(127, 0, 0, 12)).port();
     let operation_budget = Duration::from_millis(settings.teardown_timeout_ms);
-    let client_port = reserve(Ipv4Addr::new(127, 0, 0, 12)).port();
     let sets: Api<KubericSet> = Api::namespaced(client.clone(), NAMESPACE);
-    let mut spec = support::spec("/opt/fube/package".into(), client_port);
+    let mut spec = support::spec("/opt/fube/package".into(), 19003);
     spec.disposable_pairs = pairs;
     let set = sets
         .create(&PostParams::default(), &KubericSet::new(NAME, spec))
