@@ -72,6 +72,9 @@ jobs:
       - name: Archive KinD tests and build the qualification image
         id: build
         run: |
+          # The standalone CLI's nested Cargo builds must not switch to fube's toolchain.
+          RUSTUP_TOOLCHAIN=$(rustup show active-toolchain | cut -d' ' -f1)
+          export RUSTUP_TOOLCHAIN
           inputs="$RUNNER_TEMP/kind-inputs"
           mkdir -p "$inputs"
           CARGO_TARGET_DIR="$PWD/target/kind-fixtures" cargo nextest archive \
