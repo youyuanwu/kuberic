@@ -396,7 +396,7 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                         "cycle": cycle, "victim": victim, "primary_endpoint": previous_endpoint
                     })
                 );
-                if scenario.expects_refusal() {
+                if scenario.expects_refusal() || scenario == Scenario::ReplacementLoss {
                     return interrupted_repair(&sets, &services, &started, &cohort, scenario).await;
                 }
                 if fixed_secondary {
@@ -1111,6 +1111,38 @@ async fn interrupted_repair(
                     && (!loss || status.service_endpoint.is_none()),
                 "interruption changed membership or the original intent: {status:?}"
             );
+            if scenario == Scenario::ReplacementLoss {
+                ensure!(
+                    native == old
+                        && matches!(
+                            status.phase,
+                            ControllerPhase::Restoring | ControllerPhase::Blocked
+                        ),
+                    "failed Idle changed authority or resumed repair: {status:?}"
+                );
+                if status.phase == ControllerPhase::Blocked {
+                    let idle = &cohort.fm_config()?.nodes[0];
+                    let target = format!(
+                        "replacement replica {}/{} on {}",
+                        idle.replica_id, idle.replica_instance, idle.identity.id
+                    );
+                    let service = services.get(&resources::write_service_name(&name)).await?;
+                    ensure!(
+                        status.service_endpoint.is_none()
+                            && status.reason.as_ref().is_some_and(|r| r.contains(&target))
+                            && service.spec.context("client Service")?.selector
+                                == Some(resources::disabled_selector(&current)?),
+                        "missing failed replacement or client routing fence: {status:?}"
+                    );
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "event":"replacement_loss_blocked", "set_uid":uid, "cohort":cohort, "reason":status.reason
+                        })
+                    );
+                    return Ok(());
+                }
+            }
             if native.owner != old.owner {
                 ensure!(
                     native.owner.holder_id != old.owner.holder_id
@@ -1296,6 +1328,16 @@ async fn interrupted_repair(
                     status.phase == ControllerPhase::Restoring
                         && status.configuration_epoch == Some(0x1_0000_0003)
                         && native.members.len() == 2
+                        && !native
+                            .members
+                            .contains_key(&original.allocation.nodes[0].node_id)
+                        && cohort.bindings[1..] == original.bindings[1..]
+                        && cohort.bindings[0].pod_uid != original.bindings[0].pod_uid
+                        && started
+                            .status
+                            .as_ref()
+                            .and_then(|s| s.native_authority.as_ref())
+                            .is_some_and(|a| a.owner == native.owner)
                         && native.accepted.is_none()
                         && status.primary_node_id.as_deref()
                             == Some(&original.allocation.nodes[1].node_id)
@@ -1304,9 +1346,14 @@ async fn interrupted_repair(
                 );
             }
             before = Some(status.clone());
+            let event = if scenario == Scenario::ReplacementLoss {
+                "idle_bound"
+            } else {
+                "restart_ready"
+            };
             println!(
                 "{}",
-                serde_json::json!({"event":"restart_ready","set_uid":uid,"cohort":cohort})
+                serde_json::json!({"event":event,"set_uid":uid,"cohort":cohort})
             );
         }
         ensure!(

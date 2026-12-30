@@ -128,6 +128,11 @@ in the current fixed-Node profile or evidence that an RA store is required.
   exercises application and RA host loss, kubelet termination, changed
   Pod IPs, scoped Node API access, two rebuilds and live ClusterIP routing.
   It requires an intact supervisor, a running operator and healthy workers.
+- [x] **Replacement host loss during copy (refusal only):** [KinD](../../kuberic-kind-tests/README.md#replacement-loss-during-copy)
+  kills the bound Idle's RA host after Secondary loss. Retain the two voters,
+  assignment and failed resources with routing disabled. Check the original
+  survivors after the copy callback deadline. The [FM state test](../../kuberic-tests/tests/reconciliation.rs)
+  also rejects staged build and admission replies after a disconnect.
 - [x] **Healthy FM restart:** the [KinD restart journeys](../../kuberic-kind-tests/README.md#healthy-fm-restart)
   restart once after initial admission, first Primary repair or first
   Secondary repair. They preserve all three current replicas, the Primary

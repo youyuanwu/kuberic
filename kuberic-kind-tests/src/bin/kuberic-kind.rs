@@ -64,6 +64,8 @@ enum Operation {
         lost_configuration_reply: Option<ConfigurationCut>,
         #[arg(long, conflicts_with_all = ["early_delete", "staggered_shutdown", "primary_app_failover", "secondary_app_repair", "hold_copy", "switchover", "node_authority"])]
         disposable_pairs: bool,
+        #[arg(long, requires = "disposable_pairs", conflicts_with_all = ["healthy_fm_restart", "after_secondary_removal", "after_primary_removal", "admission_restart", "build_restart", "lost_configuration_reply"])]
+        replacement_loss: bool,
         #[arg(long, conflicts_with_all = ["staggered_shutdown", "primary_app_failover", "secondary_app_repair"])]
         early_delete: bool,
         #[arg(long, conflicts_with_all = ["primary_app_failover", "secondary_app_repair"])]
@@ -88,6 +90,12 @@ enum Operation {
         node_index: usize,
     },
     CrashSecondaryApp {
+        #[arg(long)]
+        cohort: String,
+        #[arg(long)]
+        node_index: usize,
+    },
+    CrashIdleHost {
         #[arg(long)]
         cohort: String,
         #[arg(long)]
@@ -169,6 +177,7 @@ async fn main() -> Result<()> {
             lost_build_reply,
             lost_configuration_reply,
             disposable_pairs,
+            replacement_loss,
             early_delete,
             staggered_shutdown,
             primary_app_failover,
@@ -215,6 +224,8 @@ async fn main() -> Result<()> {
                 Scenario::RepairedFmRestart
             } else if healthy_fm_restart {
                 Scenario::HealthyFmRestart
+            } else if replacement_loss {
+                Scenario::ReplacementLoss
             } else if disposable_pairs {
                 Scenario::DisposablePairs
             } else if node_authority {
@@ -245,6 +256,9 @@ async fn main() -> Result<()> {
         }
         Operation::CrashSecondaryApp { cohort, node_index } => {
             driver::crash_secondary_app(&serde_json::from_str(&cohort)?, node_index)?;
+        }
+        Operation::CrashIdleHost { cohort, node_index } => {
+            driver::crash_idle_host(&serde_json::from_str(&cohort)?, node_index)?;
         }
         Operation::InspectNode { cohort, node_index } => {
             println!(

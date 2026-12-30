@@ -576,15 +576,37 @@ fn disposable_pair_repair_requires_exact_removal_fresh_inventory_and_final_admis
     assert!(state.accept_observation(delayed).is_err());
     assert!(state.reconcile(Duration::ZERO).unwrap().is_empty());
     state.observe(0, &inventory).unwrap();
+    // A valid reply from the surviving Primary can already be staged when
+    // the replacement disconnects. It must not discharge the repair later.
+    let lose_replacement = |state: &State, work: &kuberic_fm::Outbound| {
+        let mut failed = state.clone();
+        let reply = failed
+            .propose_observation(work.node, &completion(&work.message))
+            .unwrap();
+        let error = failed.disconnected(0).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("unavailable before admission was confirmed"));
+        assert!(failed.accept_observation(reply).is_err());
+        assert!(failed.reconcile(Duration::ZERO).is_err());
+        assert_eq!(failed.phase(), Phase::ControlUnknown);
+        assert_eq!(failed.authority_projection(), state.authority_projection());
+        assert_eq!(
+            failed.status().pair_replacement,
+            state.status().pair_replacement
+        );
+    };
     let build = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
     assert_eq!(wire::action(&build.message).unwrap(), "AddReplica");
     let replica = decode_add_replica(&build.message).unwrap().0.replica;
     assert_eq!(replica.node, config.nodes[0].identity.native().unwrap());
     assert_eq!(replica.current_role, NativeReplicaRole::Idle);
+    lose_replacement(&state, &build);
     state
         .observe(build.node, &completion(&build.message))
         .unwrap();
     let admission = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
+    lose_replacement(&state, &admission);
     assert_eq!(state.status().completed_configuration, Some(survivors));
     assert_eq!(state.phase(), Phase::Restoring);
     state

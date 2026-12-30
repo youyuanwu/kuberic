@@ -44,6 +44,7 @@ pub enum Scenario {
     StaggeredShutdown,
     PrimaryAppFailover,
     DisposablePairs,
+    ReplacementLoss,
     HealthyFmRestart,
     RepairedFmRestart,
     SecondaryRepairedFmRestart,
@@ -180,6 +181,7 @@ impl Scenario {
             || matches!(
                 self,
                 Self::SecondaryRepairedFmRestart
+                    | Self::ReplacementLoss
                     | Self::RemovedSecondaryFmRestart
                     | Self::PendingRemovalFmRestart
                     | Self::LateRemovalFmRestart
@@ -198,7 +200,7 @@ impl Scenario {
     }
 
     fn disposable_pairs(self) -> bool {
-        self == Self::DisposablePairs || self.restarts_fm()
+        matches!(self, Self::DisposablePairs | Self::ReplacementLoss) || self.restarts_fm()
     }
 
     pub fn name(self) -> &'static str {
@@ -209,6 +211,7 @@ impl Scenario {
             Self::StaggeredShutdown => "staggered-shutdown",
             Self::PrimaryAppFailover => "primary-app-failover",
             Self::DisposablePairs => "disposable-pairs",
+            Self::ReplacementLoss => "replacement-loss",
             Self::HealthyFmRestart => "healthy-fm-restart",
             Self::RepairedFmRestart => "repaired-fm-restart",
             Self::SecondaryRepairedFmRestart => "secondary-repaired-fm-restart",

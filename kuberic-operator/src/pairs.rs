@@ -76,10 +76,11 @@ pub(crate) fn plan(observation: &Observation, settings: &Settings) -> Result<Opt
                 .context("blocked pair status has no reason")?,
         )));
     }
-    if status.phase == crate::ControllerPhase::Recovering {
-        if let Some(error) = &report.status.error {
+    if let Some(error) = &report.status.error {
+        if status.phase == crate::ControllerPhase::Recovering {
             anyhow::bail!("pair FM recovery failed: {error}");
         }
+        anyhow::bail!("pair FM failed: {error}");
     }
     ensure!(
         set.finalizers().iter().any(|v| v == resources::FINALIZER)
@@ -87,7 +88,6 @@ pub(crate) fn plan(observation: &Observation, settings: &Settings) -> Result<Opt
                 .native_authority
                 .as_ref()
                 .is_some_and(|a| a.owner.holder_id == observation.fm_holder_id)
-            && report.status.error.is_none()
             && !report.joined,
         "pair recovery lost its admitted owner or healthy FM"
     );
@@ -129,7 +129,18 @@ pub(crate) fn plan(observation: &Observation, settings: &Settings) -> Result<Opt
             validate_rebind(&report.cohort, &cohort, pair)?;
             return Ok(Some(Plan::BindPair(Box::new(pair.clone()))));
         }
-        ensure!(exit.is_none(), "second pair exited during build");
+        if let Some(exit) = exit {
+            if exit.pod_uid == binding.pod_uid && exit.placement == cohort.fm_config()?.nodes[index]
+            {
+                anyhow::bail!(
+                    "replacement replica {}/{} on {} exited during repair",
+                    exit.placement.replica_id,
+                    exit.placement.replica_instance,
+                    exit.placement.identity.id
+                );
+            }
+            anyhow::bail!("second pair exited during build");
+        }
         return Ok(None);
     }
     ensure!(

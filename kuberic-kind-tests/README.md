@@ -31,7 +31,8 @@ when an explicit target directory is set, separate from the outer test
 runner's lock. Image staging uses that same target root. Only staged executables and sample manifests enter Docker's
 build context. Each scenario gets its own namespace, service account, Role,
 RoleBinding and non-restarting driver Job. Successful lifecycle namespaces
-are deleted. The [late removal](#restart-during-the-final-secondary-removal-callback),
+are deleted. The [replacement loss](#replacement-loss-during-copy),
+[late removal](#restart-during-the-final-secondary-removal-callback),
 [active-copy](#restart-during-active-copy),
 [role change](#restart-during-primary-role-change),
 [late promotion](#restart-during-the-final-promotion-callback) and
@@ -91,6 +92,22 @@ and continuing writes through the client ClusterIP. The rebuilt replica
 becomes Primary on the second cycle. Final cleanup is matched to the last
 cohort, not the original Pod names. Only the host injects faults; the driver
 has no workload mutation privileges.
+
+## Replacement loss during copy
+
+`replacement_loss_during_copy` crashes a Secondary application, then
+holds the original Primary's copy stream for the newly bound Idle. With
+the build still pending, the host kills that Idle's RA host. Release the
+copy stream after FM disconnect unless it was already cancelled, then
+check both survivors beyond the eight-second callback deadline. The
+operator stays up. The parent must enter `Blocked`, disable the
+client Service and retain the same two voters, removal epoch, retirement
+record and replacement binding without accepting `admitRepair`.
+
+The host checks the supervisor crash report against the targeted application
+and placement, and verifies the failed Pod, its finalizer and its mounted
+ConfigMap are retained. This is a refusal, not a second repair or a normal
+teardown. The owned cluster's deletion removes the blocked namespace.
 
 ## Healthy FM restart
 

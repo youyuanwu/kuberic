@@ -347,6 +347,10 @@ pub fn crash_secondary_app(cohort: &FrozenCohort, node_index: usize) -> Result<(
     crash_application(cohort, node_index, 3, "secondary_app_crashed", false)
 }
 
+pub fn crash_idle_host(cohort: &FrozenCohort, node_index: usize) -> Result<()> {
+    crash_application(cohort, node_index, 2, "idle_host_crashed", true)
+}
+
 fn crash_application(
     cohort: &FrozenCohort,
     node_index: usize,
@@ -360,6 +364,16 @@ fn crash_application(
         "fault target does not have the expected native role"
     );
     let config = resources::runner_config(cohort, node_index)?;
+    if role == 2 {
+        ensure!(
+            config.node.identity.instance == 2
+                && status["replica_id"] == config.node.replica_id
+                && status["replica_instance"] == config.node.replica_instance
+                && status["local_configuration_stage"].is_null()
+                && status["fm_connected"] == true,
+            "fault target is not the opened replacement Idle: {status}"
+        );
+    }
     let pid = status["application_pid"]
         .as_u64()
         .context("original application PID")?;

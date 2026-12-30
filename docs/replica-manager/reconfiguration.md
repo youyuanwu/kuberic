@@ -306,6 +306,20 @@ Neither the disabled Service nor the missing reply proves that the writer
 stopped. Do not start a second election, retire the result or discard
 either survivor's state on that basis.
 
+### Replacement loss during copy
+
+After the original Secondary is removed, its bound replacement is an
+Idle, not a third voter. If its control link fails during copy, the FM
+cannot treat that as another loss from a stable three-member configuration.
+It retains the two-member result and the assignment and reports control
+uncertainty. A disconnect is not proof of physical exit.
+
+Even a verified supervisor exit does not authorize reusing the slot. The
+operator blocks, withdraws routing and retains the repair, failed Pod and
+ConfigMap. A new allocation would require a separate retirement decision
+for this successor. The [KinD case](../../kuberic-kind-tests/README.md#replacement-loss-during-copy)
+keeps the original FM owner and interrupts copy before `admitRepair`.
+
 ### Completed build before admission
 
 The [build opt-in](../../kuberic-operator/README.md#restart-after-copy-before-admission)

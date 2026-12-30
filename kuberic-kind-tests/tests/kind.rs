@@ -31,6 +31,15 @@ fn secondary_repaired_fm_restart_preserves_primary_then_promotes_the_replacement
 
 #[test]
 #[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn replacement_loss_during_copy_blocks_without_a_vote_or_another_allocation() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::ReplacementLoss)
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
 fn active_copy_fm_restart_retains_unsent_reply_and_blocks_admission() {
     Cluster::from_env()
         .unwrap()

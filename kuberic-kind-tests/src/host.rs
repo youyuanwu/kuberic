@@ -351,7 +351,7 @@ impl Cluster {
             }
             bail!("{error:#}; failed namespace retained: {namespace}");
         }
-        if scenario.expects_refusal() {
+        if scenario.expects_refusal() || scenario == Scenario::ReplacementLoss {
             // A blocked set cannot certify teardown. Keep its finalizers intact
             // until the owner deletes this disposable qualification cluster.
             eprintln!("Blocked repair namespace retained until cluster deletion: {namespace}");
@@ -488,6 +488,7 @@ impl Cluster {
         let mut faults = BTreeMap::<u64, Value>::new();
         let mut restored = std::collections::BTreeSet::new();
         let mut copy_released = false;
+        let mut idle_crash = None;
         let mut role_released = false;
         let mut node_access_verified = false;
         let mut restart = None;
@@ -530,7 +531,63 @@ impl Cluster {
                     let logs = self.kubectl(&["-n", namespace, "logs", "job/driver"])?;
                     for line in logs.lines().filter(|line| line.starts_with('{')) {
                         let event: Value = serde_json::from_str(line)?;
-                        if event["event"] == "activation_bound" && !copy_released {
+                        if scenario == Scenario::ReplacementLoss
+                            && event["event"] == "idle_bound"
+                            && idle_crash.is_none()
+                        {
+                            let cohort: kuberic_operator::FrozenCohort =
+                                serde_json::from_value(event["cohort"].clone())?;
+                            let report = self.copy_barrier(namespace, &cohort, 1, false, false)?;
+                            if report["held"] != true {
+                                continue;
+                            }
+                            check_copy_build(&cohort, &report, CopyStage::Held)?;
+                            self.original_pod(namespace, &cohort, 0)?;
+                            let crash: Value = serde_json::from_str(&self.kubectl(&[
+                                "-n",
+                                namespace,
+                                "exec",
+                                &cohort.allocation.nodes[0].pod_name,
+                                "-c",
+                                "node",
+                                "--",
+                                "/opt/fube/kuberic-kind",
+                                "crash-idle-host",
+                                "--cohort",
+                                &serde_json::to_string(&cohort)?,
+                                "--node-index",
+                                "0",
+                            ])?)?;
+                            ensure!(
+                                crash["event"] == "idle_host_crashed"
+                                    && crash["host_fault"] == true
+                                    && crash["set_uid"] == cohort.allocation.resource_uid
+                                    && crash["pod_uid"] == cohort.bindings[0].pod_uid,
+                                "missed the bound replacement: {crash}"
+                            );
+                            // Do not turn the injected Idle loss into a second
+                            // failure by timing out the Primary's copy callback.
+                            let until = Instant::now() + Duration::from_secs(5);
+                            loop {
+                                let current =
+                                    self.copy_barrier(namespace, &cohort, 1, false, false)?;
+                                if current["retired"] == "cancelled" {
+                                    break;
+                                }
+                                if current["status"]["fm_connected"] == false {
+                                    self.copy_barrier(namespace, &cohort, 1, false, true)?;
+                                    break;
+                                }
+                                ensure!(
+                                    Instant::now() < until,
+                                    "FM did not close after Idle loss: {current}"
+                                );
+                                std::thread::sleep(Duration::from_millis(20));
+                            }
+                            copy_released = true;
+                            idle_crash =
+                                Some((cohort, crash, report["status"]["application_pid"].clone()));
+                        } else if event["event"] == "activation_bound" && !copy_released {
                             let (fresh, primary) =
                                 scenario.held_copy_slots().context("unexpected held copy")?;
                             let cohort = serde_json::from_value(event["cohort"].clone())?;
@@ -964,7 +1021,9 @@ impl Cluster {
             let waiting_for_barrier = !faults.is_empty()
                 && ((matches!(
                     scenario,
-                    Scenario::ActiveCopyFmRestart | Scenario::LostBuildReplyFmRestart
+                    Scenario::ActiveCopyFmRestart
+                        | Scenario::LostBuildReplyFmRestart
+                        | Scenario::ReplacementLoss
                 ) && !copy_released)
                     || ((scenario.held_copy_slots().is_some()
                         || scenario.lost_configuration().is_some())
@@ -982,6 +1041,85 @@ impl Cluster {
             .filter(|line| line.starts_with('{'))
             .map(serde_json::from_str)
             .collect::<std::result::Result<_, _>>()?;
+        if scenario == Scenario::ReplacementLoss {
+            let (cohort, crash, primary_pid) = idle_crash.context("missing Idle crash")?;
+            let encoded = serde_json::to_value(&cohort)?;
+            ensure!(
+                node_access_verified
+                    && faults.len() == 1
+                    && copy_released
+                    && original_operator.as_ref() == Some(&self.operator_uid(namespace, 0)?)
+                    && events
+                        .iter()
+                        .any(|e| e["event"] == "replacement_loss_blocked"
+                            && e["set_uid"] == cohort.allocation.resource_uid
+                            && e["cohort"] == encoded),
+                "replacement loss skipped the original fault or changed ownership"
+            );
+            let pod = &cohort.allocation.nodes[0].pod_name;
+            self.kubectl(&[
+                "-n",
+                namespace,
+                "wait",
+                "--for=jsonpath={.status.phase}=Failed",
+                "pod",
+                pod,
+                "--timeout=30s",
+            ])?;
+            let failed = self.retained_pair(namespace, &cohort, 0)?;
+            let termination = failed
+                .status
+                .as_ref()
+                .and_then(|s| s.container_statuses.as_ref())
+                .and_then(|cs| cs.first())
+                .filter(|c| c.restart_count == 0)
+                .and_then(|c| c.state.as_ref()?.terminated.as_ref())
+                .context("missing replacement termination")?;
+            let proof: Value = serde_json::from_str(
+                termination
+                    .message
+                    .as_deref()
+                    .context("missing crash report")?,
+            )?;
+            ensure!(
+                termination.exit_code == 1
+                    && proof["pod_uid"] == crash["pod_uid"]
+                    && proof["resource_uid"] == crash["set_uid"]
+                    && proof["application_pid"] == crash["application_pid"]
+                    && proof["placement"] == serde_json::to_value(&cohort.fm_config()?.nodes[0])?,
+                "wrong replacement crash evidence: {proof}"
+            );
+            // Observe beyond the data engine's eight-second callback budget.
+            std::thread::sleep(Duration::from_secs(9));
+            let report = self.copy_barrier(namespace, &cohort, 1, false, false)?;
+            ensure!(
+                report["retired"].is_string()
+                    && report["status"]["application_pid"] == primary_pid
+                    && report["status"]["replica_epoch"]["configuration"] == 0x1_0000_0003_i64,
+                "original Primary did not survive the interrupted copy: {report}"
+            );
+            self.original_pod(namespace, &cohort, 2)?;
+            let set: kuberic_operator::KubericSet = serde_json::from_str(&self.kubectl(&[
+                "-n",
+                namespace,
+                "get",
+                "kubericset",
+                &cohort.allocation.resource_name,
+                "-o",
+                "json",
+            ])?)?;
+            ensure!(
+                set.status.as_ref().is_some_and(|s| s.phase
+                    == kuberic_operator::ControllerPhase::Blocked
+                    && s.cohort().as_ref() == Some(&cohort)
+                    && s.service_endpoint.is_none()
+                    && s.native_authority
+                        .as_ref()
+                        .is_some_and(|a| a.accepted.is_none() && a.members.len() == 2)),
+                "repair advanced after the replacement exit"
+            );
+            return Ok(());
+        }
         if scenario.expects_refusal() {
             let promotion = scenario.promotion_barrier().is_some();
             let admission = scenario.late_admission_slots().is_some();
@@ -1020,43 +1158,7 @@ impl Cluster {
                 return Ok(());
             }
             if let Some(slot) = missing {
-                let node = &cohort.allocation.nodes[slot];
-                let binding = &cohort.bindings[slot];
-                let failed: k8s_openapi::api::core::v1::Pod =
-                    serde_json::from_str(&self.kubectl(&[
-                        "-n",
-                        namespace,
-                        "get",
-                        "pod",
-                        &node.pod_name,
-                        "-o",
-                        "json",
-                    ])?)?;
-                let map: k8s_openapi::api::core::v1::ConfigMap =
-                    serde_json::from_str(&self.kubectl(&[
-                        "-n",
-                        namespace,
-                        "get",
-                        "configmap",
-                        &node.config_map_name,
-                        "-o",
-                        "json",
-                    ])?)?;
-                ensure!(
-                    map.uid().as_ref() == Some(&binding.config_map_uid)
-                        && map.metadata.deletion_timestamp.is_none()
-                        && failed.uid().as_ref() == Some(&binding.pod_uid)
-                        && failed.metadata.deletion_timestamp.is_none()
-                        && failed
-                            .finalizers()
-                            .iter()
-                            .any(|f| f == kuberic_operator::processes::FINALIZER)
-                        && failed
-                            .status
-                            .as_ref()
-                            .is_some_and(|s| s.phase.as_deref() == Some("Failed")),
-                    "failed Pod or ConfigMap was released before removal proof"
-                );
+                self.retained_pair(namespace, &cohort, slot)?;
                 return Ok(());
             }
             let report = self.copy_barrier(namespace, &cohort, 1, false, false)?;
@@ -1809,7 +1911,9 @@ impl Cluster {
             self.repair_barrier(namespace, &cohort, 0, true, false, barrier)?;
         } else if matches!(
             scenario,
-            Scenario::ActiveCopyFmRestart | Scenario::LostBuildReplyFmRestart
+            Scenario::ActiveCopyFmRestart
+                | Scenario::LostBuildReplyFmRestart
+                | Scenario::ReplacementLoss
         ) && event["cycle"] == 0
         {
             self.copy_barrier(
@@ -1866,6 +1970,58 @@ impl Cluster {
         );
         eprintln!("{logs}");
         Ok((operator, report))
+    }
+
+    fn retained_pair(
+        &self,
+        namespace: &str,
+        cohort: &kuberic_operator::FrozenCohort,
+        slot: usize,
+    ) -> Result<k8s_openapi::api::core::v1::Pod> {
+        let node = &cohort.allocation.nodes[slot];
+        let binding = &cohort.bindings[slot];
+        let failed: k8s_openapi::api::core::v1::Pod = serde_json::from_str(&self.kubectl(&[
+            "-n",
+            namespace,
+            "get",
+            "pod",
+            &node.pod_name,
+            "-o",
+            "json",
+        ])?)?;
+        // Replacement ConfigMaps are versioned even though the Pod name is reused.
+        let name = failed
+            .spec
+            .as_ref()
+            .and_then(|s| s.volumes.as_ref())
+            .and_then(|volumes| volumes.iter().find_map(|v| v.config_map.as_ref()))
+            .context("missing mounted Node ConfigMap")?;
+        let map: k8s_openapi::api::core::v1::ConfigMap =
+            serde_json::from_str(&self.kubectl(&[
+                "-n",
+                namespace,
+                "get",
+                "configmap",
+                &name.name,
+                "-o",
+                "json",
+            ])?)?;
+        ensure!(
+            map.uid().as_ref() == Some(&binding.config_map_uid)
+                && map.metadata.deletion_timestamp.is_none()
+                && failed.uid().as_ref() == Some(&binding.pod_uid)
+                && failed.metadata.deletion_timestamp.is_none()
+                && failed
+                    .finalizers()
+                    .iter()
+                    .any(|f| f == kuberic_operator::processes::FINALIZER)
+                && failed
+                    .status
+                    .as_ref()
+                    .is_some_and(|s| s.phase.as_deref() == Some("Failed")),
+            "failed Pod or ConfigMap was released before removal proof"
+        );
+        Ok(failed)
     }
 
     fn original_pod(
@@ -2306,6 +2462,7 @@ fn scenario_resources(
         Scenario::StaggeredShutdown => vec!["run", "--staggered-shutdown"],
         Scenario::PrimaryAppFailover => vec!["run", "--primary-app-failover"],
         Scenario::DisposablePairs => vec!["run", "--disposable-pairs"],
+        Scenario::ReplacementLoss => vec!["run", "--disposable-pairs", "--replacement-loss"],
         Scenario::HealthyFmRestart => vec!["run", "--disposable-pairs", "--healthy-fm-restart"],
         Scenario::RemovedSecondaryFmRestart => {
             vec!["run", "--disposable-pairs", "--after-secondary-removal"]
