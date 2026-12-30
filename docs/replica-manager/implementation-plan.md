@@ -279,7 +279,7 @@ checks that this replay does not repeat copy. It separately covers a
 reply processed before the admission intent commits. Neither case needs
 a `fube-ra` change.
 An [unsent reply](validation.md#unsent-build-reply-at-handover) still
-belongs to the predecessor. Exact replay does not authorize retirement.
+blocks the configured transport. Exact replay does not authorize retirement.
 
 **Lost configuration replies.** After a [completed write](reconfiguration.md#configuration-reply-written-but-not-processed),
 the successor can replay the retained removal, promotion or admission

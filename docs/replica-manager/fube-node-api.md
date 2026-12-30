@@ -42,7 +42,7 @@ peer. After attachment the owner cannot be detached. Retain it for cleanup
 even if registration or startup fails. Keep the store handle, process
 supervision, addresses, link readers and host-held input in Kuberic.
 Do not also run `Adapter`, process raw receipts or create a second
-`LfumUploadState`. Both transport profiles share fube's dispatch core.
+`LfumUploadState`. `Adapter` and `ControlledNode` share fube's dispatch core.
 
 ## Drive loop
 

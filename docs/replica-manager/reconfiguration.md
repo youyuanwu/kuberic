@@ -407,8 +407,8 @@ continues while disconnected.
 
 If copy finishes after disconnect, the Primary's RA records success but
 the [controlled owner](../../fube/crates/libs/fube-node/src/control/controlled.rs) queues
-`AddReplicaReply` for the original FM. Without that link it cannot send
-the reply. `fm_quiescent` rejects the nonempty queue. The other two Nodes
+`AddReplicaReply`. Without an active FM route it cannot send the reply.
+`fm_quiescent` rejects the nonempty queue. The other two Nodes
 can negotiate the successor generation, but they cannot authorize the
 missing Primary's replay. The FM times out and the operator keeps routing
 disabled, the Idle nonvoting and C and repair unchanged. Do not clear the
