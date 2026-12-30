@@ -138,10 +138,13 @@ take over after a subsequent Primary crash.
 ## Offline reply checks
 
 The active-copy, late-removal, late-promotion and both late-admission
-journeys require a single [offline reply observation](../docs/replica-manager/validation.md#reply-retirement-review)
-on the original Primary session after the callback returns. Check the
-kind, old FM instance and generation, current replica epoch and operation.
-No other Node may report one. The unfinished Primary role change is the
+journeys require one exact collected result on the original Primary session
+after the callback returns, with no in-flight or uncertain write. When both
+receipt counts are zero, require the [offline reply observation](../docs/replica-manager/validation.md#reply-retirement-review)
+with the kind, old FM instance and generation, replica epoch and operation.
+When receipts are buffered behind that head, require the observation to be
+absent; the typed result and refusal checks still apply. No other Node may
+report one. The unfinished Primary role change is the
 negative control: no successful result exists even after callback release.
 All of these journeys still require refusal, not a new delivery.
 

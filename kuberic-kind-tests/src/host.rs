@@ -1148,17 +1148,46 @@ impl Cluster {
                 };
                 let reply = &status["offline_reply"];
                 if let Some(kind) = expected.filter(|_| generation == 2) {
+                    let pending = &status["control_pending"];
+                    let effects = pending["effect_receipts"]
+                        .as_u64()
+                        .context("missing effect receipt count")?;
+                    let commands = pending["command_receipts"]
+                        .as_u64()
+                        .context("missing command receipt count")?;
                     ensure!(
-                        reply["kind"] == kind
-                            && reply["fm_instance"] == cohort.allocation.fm.instance
-                            && reply["generation"] == cohort.allocation.fm.generation
-                            && reply["epoch"] == status["replica_epoch"]
-                            && reply["operation"].is_u64()
+                        pending["fm_replies"] == 1
+                            && pending["in_flight"] == false
+                            && pending["uncertain"] == 0
+                            && status["fm_instance"] == cohort.allocation.fm.instance
+                            && status["generations"]["send"] == cohort.allocation.fm.generation
+                            && status["generations"]["receive"] == cohort.allocation.fm.generation
                             && status["fm_connected"] == false
                             && status["fm_quiescent"] == false,
-                        "missing matching offline {kind} result: {status}"
+                        "missing blocked predecessor {kind} reply: {status}"
                     );
-                    eprintln!("{}: {reply}", scenario.name());
+                    // The exact typed result is checked independently below (or by
+                    // check_copy_build). A blocked FIFO can hide further receipts.
+                    if effects != 0 || commands != 0 {
+                        ensure!(
+                            reply.is_null(),
+                            "ambiguous offline {kind} evidence: {status}"
+                        );
+                        eprintln!(
+                            "{}: suppressed offline {kind} evidence: {pending}",
+                            scenario.name()
+                        );
+                    } else {
+                        ensure!(
+                            reply["kind"] == kind
+                                && reply["fm_instance"] == cohort.allocation.fm.instance
+                                && reply["generation"] == cohort.allocation.fm.generation
+                                && reply["epoch"] == status["replica_epoch"]
+                                && reply["operation"].is_u64(),
+                            "missing matching offline {kind} result: {status}"
+                        );
+                        eprintln!("{}: {reply}", scenario.name());
+                    }
                 } else {
                     ensure!(
                         reply.is_null(),

@@ -182,10 +182,8 @@ the final reply to the failed pair.
 
 Allocate fresh identities once. After completed survivor removal, rebind
 the exact predecessor in RA, transport targets and ingress. Follow
-[fube's peer replacement ordering](../../fube/crates/tools/fube-cluster/src/node/peers.rs)
-using [Node](../../fube/crates/libs/fube-node/src/local.rs),
-[Targets](../../fube/crates/libs/fube-node/src/control/wire/targets.rs) and
-[adapter](../../fube/crates/libs/fube-node/src/control/mod.rs) APIs. Start
+[peer replacement ordering](fube-node-api.md#peer-replacement) using
+`ControlledNode` and [Targets](../../fube/crates/libs/fube-node/src/control/wire/targets.rs). Start
 the replacement with empty inventory and drive the existing
 [Idle build and admission protocol](reconstruction.md#cold-start-and-admission).
 
@@ -272,15 +270,14 @@ local observations only. `ControlledNode` tracks attempts and buffered
 receipts but does not establish the originating session of delayed RA
 results. Do not discard or retarget the queue.
 
-**Next: integrate `ControlledNode` in Kuberic.** The pin is now
+**Configured-link dispatch.** Both Node lifetimes use `ControlledNode` at
 `691f1c308477750d0589c497587e455464fe698c` ([youyuanwu/fube#138](https://github.com/youyuanwu/fube/pull/138)).
 The [compatibility audit](fube-node-compatibility.md) maps the current
-host to the merged APIs and identifies the remaining downstream work.
+host to the merged APIs and identifies the downstream acceptance gate.
 The [dispatch decisions](fube-replica-host.md#dispatch-decisions) are
 settled for configured links. Follow the [migration sequence](fube-replica-host.md#migration-and-acceptance)
 and [API guide](fube-node-api.md). Qualify the existing three-Node
-recovery and refusal cases before extending them. The pin alone does not
-switch Kuberic from `Adapter` or qualify the new host loop.
+recovery and refusal cases before extending them.
 
 **First recovery review: lost build replies.** Compare
 [native FM routing and retry](fube-replica-host.md#native-sf-semantics-come-first)
@@ -308,7 +305,7 @@ the initial volatile proof.
 
 Keep deployment policy, failure evidence, identity allocation and CRD writes
 in Kuberic. A missing integration test is not by itself a defect in fube.
-For example, the [control adapter](../../fube/crates/libs/fube-node/src/control/mod.rs)
+For example, the [controlled owner](../../fube/crates/libs/fube-node/src/control/controlled/bindings.rs)
 currently retains up to 64 retired peer identities. Qualify bounded cycles
 only; do not drop stale-message fences to claim unlimited replacement.
 

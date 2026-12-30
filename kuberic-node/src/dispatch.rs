@@ -1,0 +1,433 @@
+use super::{channel_loss, handover, wire, Binding, Host, Instant, Lifetime, Link, Result};
+use fube_node::control::{
+    controlled::{Admission, BindingId, ControlEvent},
+    dispatch::{Destination, ManagerId},
+};
+use fube_ra::protocol::decode_activate;
+use futures_util::FutureExt;
+use std::time::Duration;
+
+impl Host {
+    pub(super) fn held_input(&self) -> usize {
+        usize::from(self.fm_incoming.is_some())
+            + self.peers.iter().filter(|p| p.incoming.is_some()).count()
+    }
+
+    pub(super) fn revoke_fm(&mut self, until: Instant) -> Result<()> {
+        if let Binding::Open(id) = self.fm_binding {
+            self.node
+                .as_mut()
+                .expect("attached FM")
+                .revoke_fm(id, until)?;
+            self.fm_binding = Binding::Closing(id);
+            self.activation_drain = None;
+        }
+        Ok(())
+    }
+
+    pub(super) fn lose_fm(&mut self, stopping: bool) -> Result<()> {
+        let Binding::Open(id) = self.fm_binding else {
+            return Ok(());
+        };
+        if stopping {
+            return self.revoke_fm(wire::deadline());
+        }
+        if let Some(drain) = &self.activation_drain {
+            return if Instant::now() >= drain.until {
+                self.revoke_fm(wire::deadline())
+            } else {
+                Ok(())
+            };
+        }
+        let node = self.node.as_mut().expect("attached Node");
+        if matches!(
+            self.handover,
+            handover::Handover::Original | handover::Handover::Requested(..)
+        ) {
+            if let Some(drain) = handover::ActivationDrain::new(node, &self.config) {
+                self.fm.as_ref().expect("registered FM").retire();
+                node.begin_fm_drain(id, drain.until + Duration::from_secs(3))?;
+                self.activation_drain = Some(drain);
+                return Ok(());
+            }
+        }
+        self.revoke_fm(wire::deadline())
+    }
+
+    pub(super) async fn finish_activation_drain(&mut self) -> Result<()> {
+        // Join the already retired transport in this drained turn. Another
+        // local drive could regenerate Activate before permit preparation.
+        let deadline = wire::deadline();
+        self.revoke_fm(deadline)?;
+        let node = self.node.as_mut().expect("attached Node");
+        let event = tokio::time::timeout_at(deadline, node.next_event())
+            .await
+            .map_err(super::err)??;
+        self.event(event)?;
+        if !matches!(self.fm_binding, Binding::Closed(_)) {
+            return Err("activation drain did not join the predecessor".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn observe_channels(&mut self, stopping: bool) -> Result<()> {
+        if let Binding::Open(_) = self.fm_binding {
+            if let Some(error) = self.fm.as_ref().and_then(Link::terminal_error) {
+                self.lose_fm(stopping)?;
+                channel_loss(&mut self.fm_loss, "FM", error, stopping)?;
+            }
+        }
+        for peer in &mut self.peers {
+            if let Binding::Open(id) = peer.binding {
+                if let Some(error) = peer.link.as_ref().and_then(Link::terminal_error) {
+                    self.node
+                        .as_mut()
+                        .expect("attached peer")
+                        .retire_peer_link(id, wire::deadline())?;
+                    peer.binding = Binding::Closing(id);
+                    channel_loss(
+                        &mut peer.loss,
+                        &format!("peer {}", peer.placement.identity.id),
+                        error,
+                        stopping,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn closed(&mut self, id: BindingId) -> Result<()> {
+        let binding = std::iter::once(&mut self.fm_binding)
+            .chain(self.peers.iter_mut().map(|p| &mut p.binding))
+            .find(|b| **b == Binding::Closing(id))
+            .ok_or("unexpected control channel closure")?;
+        *binding = Binding::Closed(id);
+        Ok(())
+    }
+
+    fn event(&mut self, event: ControlEvent) -> Result<()> {
+        match event {
+            ControlEvent::Closed(id) => self.closed(id)?,
+            ControlEvent::WriteFailed {
+                action,
+                binding,
+                error,
+            } => {
+                let reason = format!("uncertain write {action:?} on {binding:?}: {error}");
+                if self.fm_binding.matches(binding) {
+                    self.fm_loss = Some(reason.clone());
+                    self.revoke_fm(wire::deadline())?;
+                    return Err(reason);
+                }
+                let peer = self
+                    .peers
+                    .iter_mut()
+                    .find(|p| p.binding.matches(binding))
+                    .ok_or("unknown peer write binding")?;
+                peer.loss = Some(reason);
+                if let Binding::Open(id) = peer.binding {
+                    self.node
+                        .as_mut()
+                        .expect("attached peer")
+                        .retire_peer_link(id, wire::deadline())?;
+                    peer.binding = Binding::Closing(id);
+                }
+            }
+            // The owner settles the attempt. Neither outcome is a semantic ACK.
+            ControlEvent::NotSubmitted(_) | ControlEvent::Written(_) => {}
+            ControlEvent::ProposalApplied
+            | ControlEvent::GenerationReply
+            | ControlEvent::Upload(_) => {
+                // The handover gate checks the resulting session and outstanding exchanges.
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn poll_events(&mut self) -> Result<()> {
+        let node = self.node.as_mut().expect("attached Node");
+        if let Some(result) = node.next_event().now_or_never() {
+            self.event(result?)?;
+        }
+        Ok(())
+    }
+
+    fn dispatch(&mut self) -> Result<()> {
+        let node = self.node.as_mut().expect("attached Node");
+        let offers = node.offers();
+        for offset in 0..offers.len() {
+            let index = (self.next_offer + offset) % offers.len();
+            let offer = &offers[index];
+            if self
+                .activation_drain
+                .as_ref()
+                .is_some_and(|drain| !drain.permits(offer))
+            {
+                continue;
+            }
+            let binding = match &offer.destination {
+                Destination::Manager(ManagerId::Fm) => self.fm_binding,
+                Destination::Manager(ManagerId::Fmm) => continue,
+                Destination::Peer(target) => {
+                    let Some(peer) = self.peers.iter().find(|p| {
+                        p.link
+                            .as_ref()
+                            .is_some_and(|l| l.remote() == target && l.is_live())
+                    }) else {
+                        continue;
+                    };
+                    peer.binding
+                }
+            };
+            if let Binding::Open(id) = binding {
+                if binding == self.fm_binding {
+                    self.offline_reply = None;
+                }
+                node.start_send(offer.id, id, wire::deadline())?;
+                self.next_offer = index + 1;
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn step(&mut self, stopping: bool) -> Result<()> {
+        self.drive_node(stopping)?;
+        self.observe_channels(stopping)?;
+        let node = self.node.as_mut().expect("attached Node");
+        let empty = node.pending_fm_replies().next().is_none();
+        // collect can consume command receipts even with a blocked response.
+        if self.offline_reply.is_some() {
+            let pending = node.pending();
+            if pending.command_receipts != 0 || pending.effect_receipts != 0 {
+                self.offline_reply = None;
+            }
+        }
+        node.collect(Instant::now())?;
+        if self.lifetime == Lifetime::DisposablePair {
+            handover::OfflineReply::observe(
+                &mut self.offline_reply,
+                empty,
+                matches!(self.fm_binding, Binding::Open(_)),
+                node,
+                &self.config,
+            );
+        }
+        self.poll_events()?;
+        if !stopping && self.replacement.events.is_some() {
+            self.advance_replacement().await?;
+            self.advance_handover().await?;
+        }
+        // A loss observed during an authority check must fence the owner before
+        // advance can retire an obsolete predecessor response.
+        self.observe_channels(stopping)?;
+        if self.error.is_some() {
+            return Ok(());
+        }
+        // Never run native obsolescence or timers on the lost FM binding.
+        if self.activation_drain.is_none() {
+            self.node
+                .as_mut()
+                .expect("attached Node")
+                .advance(Instant::now())?;
+        }
+        self.dispatch()?;
+        self.poll_events()?;
+        self.receive_peers(stopping).await?;
+        self.receive_fm(stopping).await
+    }
+
+    async fn receive_peers(&mut self, stopping: bool) -> Result<()> {
+        let ordinary = matches!(self.fm_binding, Binding::Open(_))
+            && !self.handover.negotiating()
+            && self.control_error().is_none();
+        if !ordinary && self.lifetime == Lifetime::FixedNode {
+            return Ok(());
+        }
+        let node = self.node.as_mut().expect("attached Node");
+        for peer in &mut self.peers {
+            let Binding::Open(id) = peer.binding else {
+                continue;
+            };
+            let link = peer.link.as_ref().expect("registered peer");
+            if peer.incoming.is_none() {
+                match link
+                    .receive_checked(Instant::now() + Duration::from_millis(1))
+                    .await
+                {
+                    Ok(incoming) => peer.incoming = incoming,
+                    Err(wire::ReceiveError::Transport(error)) => {
+                        node.retire_peer_link(id, wire::deadline())?;
+                        peer.binding = Binding::Closing(id);
+                        channel_loss(
+                            &mut peer.loss,
+                            &format!("peer {}", peer.placement.identity.id),
+                            error,
+                            stopping,
+                        )?;
+                        if self.lifetime == Lifetime::FixedNode {
+                            break;
+                        }
+                        continue;
+                    }
+                    Err(wire::ReceiveError::Invalid(error))
+                        if self.lifetime == Lifetime::DisposablePair
+                            && kuberic_fm::closed_one_way(link, &error) =>
+                    {
+                        continue
+                    }
+                    Err(wire::ReceiveError::Invalid(error)) => return Err(error),
+                }
+            }
+            // Service the bounded wire handoff even while RA admission is paused.
+            if !ordinary
+                && !self.handover.waiting_for_activation_replay()
+                && !self.activation_drain.as_ref().is_some_and(|drain| {
+                    peer.incoming
+                        .as_ref()
+                        .is_some_and(|frame| drain.retry(node, link, frame))
+                })
+            {
+                continue;
+            }
+            let Some(frame) = peer.incoming.take() else {
+                continue;
+            };
+            let action = frame.action()?;
+            let generation = (action == "Activate").then(|| {
+                decode_activate(&frame.message)
+                    .ok()
+                    .map(|(_, header)| header.number.generation)
+            });
+            match node.admit_peer(id, frame)? {
+                Admission::Retained(frame) => peer.incoming = Some(*frame),
+                Admission::Accepted => {
+                    if let Some(generation) = generation {
+                        self.activate_submissions = self.activate_submissions.saturating_add(1);
+                        self.last_activate_generation = generation;
+                    } else if action == "GetLSN" {
+                        self.get_lsn_submissions = self.get_lsn_submissions.saturating_add(1);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn receive_fm(&mut self, stopping: bool) -> Result<()> {
+        let Binding::Open(id) = self.fm_binding else {
+            return Ok(());
+        };
+        if self.control_error().is_some() || stopping && self.handover.negotiating() {
+            return Ok(());
+        }
+        let link = self.fm.as_ref().expect("registered FM");
+        if self.fm_incoming.is_none() {
+            match link
+                .receive_checked(Instant::now() + Duration::from_millis(1))
+                .await
+            {
+                Ok(incoming) => self.fm_incoming = incoming,
+                Err(wire::ReceiveError::Transport(error)) => {
+                    self.lose_fm(stopping)?;
+                    return channel_loss(&mut self.fm_loss, "FM", error, stopping);
+                }
+                Err(wire::ReceiveError::Invalid(error)) => return Err(error),
+            }
+        }
+        let node = self.node.as_mut().expect("attached Node");
+        if self.handover.negotiating() {
+            let pending = node.pending();
+            if pending.generation_exchanges != 0
+                || pending.uploads != 0
+                || node.generation_state().upload_pending
+                || self.handover.probing()
+            {
+                return Ok(());
+            }
+        }
+        let Some(frame) = self.fm_incoming.take() else {
+            return Ok(());
+        };
+        let action = frame.action()?;
+        let transition = if self.handover.negotiating() {
+            match self.handover.transition(node, &frame, &self.config) {
+                Ok(next) => Some(next),
+                Err(reason) => return self.block_handover(reason),
+            }
+        } else {
+            None
+        };
+        match node.admit_fm(id, frame)? {
+            Admission::Retained(frame) => self.fm_incoming = Some(*frame),
+            Admission::Accepted => {
+                if action == "AddReplica" {
+                    self.add_replica_submissions = self.add_replica_submissions.saturating_add(1);
+                }
+                if let Some(next) = transition {
+                    self.submitted(id, next)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn close_channels(&mut self, deadline: Instant) -> Result<()> {
+        if let Err(error) = self.observe_channels(true) {
+            self.fail(error);
+        }
+        self.revoke_fm(deadline)?;
+        for peer in &mut self.peers {
+            if let Binding::Open(id) = peer.binding {
+                self.node
+                    .as_mut()
+                    .expect("attached peer")
+                    .retire_peer_link(id, deadline)?;
+                peer.binding = Binding::Closing(id);
+            }
+        }
+        let mut failure = None;
+        for link in self
+            .fm
+            .iter()
+            .filter(|_| self.fm_binding == Binding::Unregistered)
+            .chain(
+                self.peers
+                    .iter()
+                    .filter(|p| p.binding == Binding::Unregistered)
+                    .filter_map(|p| p.link.as_ref()),
+            )
+            .chain(self.replacement.candidate.iter())
+            .chain(self.fm_candidate.iter())
+        {
+            link.retire();
+            if let Err(error) = link.closed(deadline).await {
+                failure = Some(error);
+            }
+        }
+        while let Some(node) = &mut self.node {
+            let p = node.pending();
+            if p.closing == 0 && p.in_flight.is_none() && p.generation_exchanges == 0 {
+                break;
+            }
+            let event = tokio::time::timeout_at(deadline, node.next_event())
+                .await
+                .map_err(super::err)?;
+            if let Err(error) = event.and_then(|event| self.event(event)) {
+                // A failed write or exchange is not a failed link join. Only
+                // Closed can move a registered binding out of Closing.
+                self.fail(error);
+            }
+        }
+        if matches!(self.fm_binding, Binding::Closing(_))
+            || self
+                .peers
+                .iter()
+                .any(|peer| matches!(peer.binding, Binding::Closing(_)))
+        {
+            return Err("original control Channel cleanup incomplete".into());
+        }
+        failure.map_or(Ok(()), Err)
+    }
+}

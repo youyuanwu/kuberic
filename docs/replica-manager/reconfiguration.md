@@ -110,9 +110,9 @@ without changing C. `configuring` covers the child writer barriers; only
 after the Service is disabled and discovery points to the successor does
 `recovering` allow the Nodes to negotiate.
 
-1. Each [Node](../../kuberic-node/src/handover.rs) waits for drained adapter
-   work and a completed local configuration, authorizes the exact successor
-   under RA's generation lock, retires its old link and dials the same FM
+1. Each [Node](../../kuberic-node/src/handover.rs) retires its old FM link,
+   requires a drained owner and a completed local configuration, authorizes
+   the exact successor under RA's generation lock and dials the same FM
    Service. The application and RA stay alive.
 2. The [new FM](../../kuberic-fm/src/recovery.rs) negotiates a native generation
    proposal and update. It checks each correlated LFUM upload against the
@@ -212,7 +212,7 @@ current-configuration update. FM 2 can obtain the Secondary's inventory,
 but the Primary cannot hand over an incomplete configuration.
 
 When the callback returns after disconnect, the Primary finishes the
-two-voter configuration. Its adapter retains one successful
+two-voter configuration. Its controlled owner retains one collected successful
 `DoReconfigurationReply` matching that unit and both active replicas.
 The old session is not quiescent. This is not the lost status write
 above: the successor has neither the Primary's inventory nor its replay.
@@ -274,7 +274,7 @@ swap is not complete. While the callback is held, a direct read succeeds
 and a write is refused.
 
 Returning from the callback completes the swap and grants native write
-access. The [adapter](../../fube/crates/libs/fube-node/src/control/mod.rs)
+access. The [controlled owner](../../fube/crates/libs/fube-node/src/control/controlled.rs)
 holds one successful `DoReconfigurationReply` matching the completed
 swap's unit and replicas on the disconnected generation-one session.
 The candidate is no longer quiescent. This differs from a
@@ -297,7 +297,7 @@ The parent retains the predecessor, removal epoch and exact successor, not
 the reply or an RA snapshot.
 
 1. Withdraw routing and negotiate a new generation on all three current
-   Nodes. The [control adapter](../../fube/crates/libs/fube-node/src/control/mod.rs)
+   Nodes. The [controlled owner](../../fube/crates/libs/fube-node/src/control/controlled.rs)
    must be quiescent. The survivors must retain the completed removal, and
    the replacement must still own its original opened Idle.
 2. Check LFUM at C's epoch with no intermediate configuration. Both voters
@@ -324,19 +324,19 @@ owns the reply.
 
 The Primary must retain a successful, replayable build before it can
 negotiate the successor session. The [Node](../../kuberic-node/src/handover.rs)
-captures receipts produced by the latest drive before testing adapter
+collects receipts produced by the latest drive before testing owner
 quiescence. Otherwise a just-completed reply could be invisible to the
 check and subsequently enter the wrong session. The normal local drive
 continues while disconnected.
 
 If copy finishes after disconnect, the Primary's RA records success but
-the [adapter](../../fube/crates/libs/fube-node/src/control/mod.rs) queues
+the [controlled owner](../../fube/crates/libs/fube-node/src/control/controlled.rs) queues
 `AddReplicaReply` for the original FM. Without that link it cannot send
 the reply. `fm_quiescent` rejects the nonempty queue. The other two Nodes
 can negotiate the successor generation, but they cannot authorize the
 missing Primary's replay. The FM times out and the operator keeps routing
 disabled, the Idle nonvoting and C and repair unchanged. Do not clear the
-queue, recreate the adapter, forward the reply to a new FM or retry
+queue, recreate the owner, forward the reply to a new FM or retry
 `AddReplica` while the original build is unresolved.
 
 See the [reproduction and proposed adapter contract](validation.md#unsent-build-reply-at-handover).
@@ -400,11 +400,12 @@ Kubernetes record is allocated.
    and only the surviving Secondary in both its deactivated and activated
    sets. The replacement's `ActivateReply` is the only missing reply.
    Its local role can already say Secondary while its application callback
-   is pending. Neither that label nor adapter quiescence proves completion.
+   is pending. Neither that label nor transport quiescence proves completion.
 2. Keep client routing disabled. The [Node](../../kuberic-node/src/handover.rs)
    waits for the replacement's original callback and peer obligations to
-   drain before handover. The Primary can negotiate generation two while
-   still at `Activate`, but holds incoming peer work and outgoing retries
+   [drain before handover](fube-node-api.md#fm-handover). The Primary can
+   negotiate generation two while still at `Activate`. After preparing the
+   successor it holds incoming activation replies and outgoing retries
    until submission of the exact successor replay. Delayed traffic remains
    subject to native generation checks; old replies are not relabelled
    for the successor.

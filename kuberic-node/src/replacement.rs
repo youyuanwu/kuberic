@@ -1,10 +1,13 @@
 use std::time::Duration;
 
-use fube_node::control::wire::{self, Target};
+use fube_node::control::{
+    controlled::PeerReplacementError,
+    wire::{self, Target},
+};
 use kuberic_fm::PairReplacement;
 use tokio::{net::TcpListener, sync::mpsc, time::Instant};
 
-use crate::{err, observer::pairs::Grant, ra, Host, Peer, Placement, Result};
+use crate::{err, observer::pairs::Grant, Binding, Host, Peer, Placement, Result};
 
 pub(super) enum Events {
     Supervisor(mpsc::Receiver<anyhow::Result<PairReplacement>>),
@@ -86,6 +89,17 @@ impl Host {
             if !self.replacement.authorized()? {
                 return Ok(());
             }
+            let link = self
+                .replacement
+                .candidate
+                .as_ref()
+                .expect("accepted replacement");
+            let id = self
+                .node
+                .as_mut()
+                .expect("attached Node")
+                .register_peer(&self.peers[slot].placement.identity.native()?, link.clone())?;
+            self.peers[slot].binding = Binding::Open(id);
             self.peers[slot].link = self.replacement.candidate.take();
             self.replacement.grant = None;
             self.replacement.listener = None;
@@ -159,7 +173,7 @@ impl Host {
         }
         let node = self.node.as_mut().expect("started Node");
         let state = node
-            .snapshot(self.config.partition_id()?.guid.0)
+            .snapshot()
             .committed
             .ok_or("replacement requires a surviving replica")?;
         if state.body.unit.current.configuration != assignment.removal_epoch {
@@ -180,15 +194,28 @@ impl Host {
                 return Ok(());
             }
         }
-        self.adapter.capture(node);
-        match node.replace_peer_after_fencing(&previous, successor.clone()) {
+        let peer = &mut self.peers[slot];
+        if let Binding::Open(id) = peer.binding {
+            node.retire_peer_link(id, deadline.min(wire::deadline()))?;
+            peer.binding = Binding::Closing(id);
+        }
+        if !matches!(peer.binding, Binding::Closed(_)) {
+            self.replacement.pending = Some((assignment, deadline));
+            return Ok(());
+        }
+        match node.replace_peer_after_fencing(
+            &previous,
+            crate::config::control_placement(&assignment.replacement)?,
+        ) {
             Ok(()) => {}
-            Err(fube_node::local::Error::Ra(ra::Failure::Capacity)) => {
+            Err(PeerReplacementError::Busy) => {
                 self.replacement.pending = Some((assignment, deadline));
                 return Ok(());
             }
             Err(error) => return Err(err(error)),
         }
+        // Only the exact incarnation fence can discard its unadmitted frame.
+        peer.incoming = None;
         // Once the RA advances, a partial transport/ingress rebind is fatal.
         self.targets
             .replace_after_fencing(
@@ -197,15 +224,14 @@ impl Host {
                 deadline.min(wire::deadline()),
             )
             .await?;
-        self.adapter.retire_peer(&previous)?;
         self.peers[slot] = Peer {
             placement: assignment.replacement.clone(),
             link: None,
+            binding: Binding::Unregistered,
             incoming: None,
             loss: None,
         };
         self.config.peers[slot] = assignment.replacement;
-        self.ingress = self.config.ingress()?;
         let listener = TcpListener::bind(self.config.node.address)
             .await
             .map_err(err)?;

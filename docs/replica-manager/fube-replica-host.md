@@ -2,14 +2,13 @@
 
 [Dispatch decisions](#dispatch-decisions) | [Node integration guide](fube-node-api.md) | [Migration](#migration-and-acceptance)
 
-**Status: upstream APIs available; Kuberic migration and qualification pending.**
+**Status: both Node lifetimes use `ControlledNode`.**
 [youyuanwu/fube#135](https://github.com/youyuanwu/fube/pull/135) introduced
 `fube_node::control::ControlledNode`. [youyuanwu/fube#138](https://github.com/youyuanwu/fube/pull/138),
 pinned at `691f1c308477750d0589c497587e455464fe698c`, added the
 [lifecycle, reply and failure-fencing APIs](fube-node-compatibility.md#what-the-new-pin-covers).
-Kuberic still uses
-[`Adapter`](../../kuberic-node/src/lib.rs#L557-L627). Updating the pin
-does not switch dispatchers or enable additional recovery cases.
+The [Kuberic dispatch loop](../../kuberic-node/src/dispatch.rs) uses one
+owner after fresh NodeUp. This does not enable additional recovery cases.
 
 **Decision:** keep the drive loop in `kuberic-node-host`. Kuberic discovers
 the Failover Manager (FM) and peers, validates Kubernetes authority and
@@ -91,7 +90,7 @@ separately from migration.
 Kuberic has neither native Federation nor the replicated FM service. It
 must still establish [authority and current intent](../background/operator-restart-research.md#service-fabric-fm-state-and-recovery)
 before accepting results. Native loss tolerance is not permission to drop
-or redirect queued work in the current adapter. Keep the existing refusal
+or redirect queued work in the controlled owner. Keep the existing refusal
 until a replacement path proves safe under loss, duplication and stale
 delivery.
 
@@ -216,7 +215,7 @@ or unsupported evidence must block recovery, not trigger a fresh bootstrap.
 
 The [upstream two-Node fixture](../../fube/docs/cluster/ExternalRaDispatch.md#implementation-and-acceptance)
 exercises real applications, not Kuberic's three-Node topology, Kubernetes
-authority, promotion or Pod replacement. The following work is downstream:
+authority, promotion or Pod replacement. These are downstream requirements:
 
 1. **Drive loop.** Attach `ControlledNode` at fresh bootstrap. Replace
    manual receipt handling, `Adapter` and `LfumUploadState` with the

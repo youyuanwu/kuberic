@@ -99,10 +99,10 @@ in the current fixed-Node profile or evidence that an RA store is required.
 - [x] **ControlledNode API availability:** [fube `691f1c3`](fube-node-compatibility.md#what-the-new-pin-covers)
   provides lifecycle observations, typed executor close, exact FM reply
   matching and an irreversible local failure fence.
-- [ ] **ControlledNode adoption:** replace `Adapter` and run the
-  [downstream acceptance gate](fube-node-compatibility.md#downstream-acceptance-gate).
-  Neither the upstream fixtures nor the `Adapter` results below establish
-  three-Node parity with the new owner.
+- [x] **ControlledNode adoption:** [both Node lifetimes](../../kuberic-node/src/dispatch.rs)
+  use a single owner after fresh NodeUp. Run the
+  [downstream acceptance gate](fube-node-compatibility.md#downstream-acceptance-gate)
+  for changes to dispatch, recovery or cleanup.
 - [x] **Standalone FM:** isolate loss to one pair from stable membership.
   [State tests](../../kuberic-tests/tests/reconciliation.rs) permute report,
   EOF and termination. [Wire tests](../../kuberic-tests/tests/wire.rs) lose
@@ -306,8 +306,8 @@ Never fabricate an ACK or move an old attempt onto a new link.
 **Local qualification, not an authorization API.** The
 [Node](../../kuberic-node/src/handover.rs) records `offline_reply` only
 when a previously empty FM queue gains a single result and the drive
-loop offers no FM link. Offering a link invalidates the observation
-before the adapter runs. Validate the observed session against the
+loop offers no FM link. A route, attempted send or buffered receipt
+invalidates the observation. Validate the observed session against the
 configured incarnation and proposed, receive and send generations, and
 the dispatch against the exact partition and live Primary. For a build
 check `RemoteIdle` and the retained successful build. For configuration
@@ -318,10 +318,14 @@ do not add those counts. This does **not** prove the
 original request's transport provenance, an empty hidden backlog, or
 current parent authority. It is never read by the recovery decision.
 
-**Controlled migration gate.** Withhold the first FM reply while another
+**Controlled owner gate.** Withhold the first FM reply while another
 arrives. The second can remain in the Node even when only one action is
 visible. Suppress the stamp if either receipt count is nonzero, including
-when a backlog appears after capture. Revoke a lost FM binding before
+when a backlog appears after capture. Late promotion and removal can
+leave additional receipts behind an exact successful configuration reply.
+[KinD](../../kuberic-kind-tests/src/host.rs) checks that the collected
+reply still matches the committed result, the original generation remains
+blocked, and the stamp is absent in that case. Revoke a lost FM binding before
 `advance` and verify that valid offline build, promotion and configuration
 results keep their original action IDs through refusal. Test an obsolete
 head separately; its retirement while active is not a delivery receipt.

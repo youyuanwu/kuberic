@@ -1,11 +1,16 @@
-use std::{collections::VecDeque, time::Duration};
+use std::time::Duration;
 
-use fube_node::control::wire::{self, Link, Target, Targets};
+use fube_node::control::{
+    controlled::{BindingId, PendingWork, RebindPermit},
+    dispatch::{ActionId, ActionKind, ActionScope, Destination, PendingAction},
+    wire::{self, Link, Target, Targets},
+    ControlledNode,
+};
 use fube_ra::protocol::*;
 use kuberic_fm::Recovery;
 use tokio::time::Instant;
 
-use crate::{err, observer::pairs::Grant, ra, Config, Fm, Host, Incoming, Node, Result};
+use crate::{err, observer::pairs::Grant, ra, Binding, Config, Fm, Host, Incoming, Result};
 
 // A completed failover keeps the earlier admission in `reconfiguration`.
 // Only the swap intent can replay that epoch without starting new work.
@@ -322,63 +327,105 @@ fn completed_build(remote: &ra::RemoteIdle, body: &AddReplica) -> bool {
         })
 }
 
-// Diagnostic only. The adapter exposes neither a per-dispatch FM session nor
-// send history. Never infer "unsent" from a matching queue entry after a send.
+pub(super) fn success(body: &Configuration) -> ConfigurationReply {
+    ConfigurationReply {
+        unit: body.unit.clone(),
+        replicas: body.replicas.clone(),
+        error: 0,
+    }
+}
+
+// Diagnostic only. A matching response after a send is not evidence of non-delivery.
+#[derive(PartialEq)]
 pub(super) struct OfflineReply {
     session: ra::FmSession,
+    id: ActionId,
     operation: u64,
     entity: ra::EntityId,
+}
+
+fn update_observation<T: PartialEq>(
+    observation: &mut Option<T>,
+    previously_empty: bool,
+    candidate: Option<T>,
+    effect_receipts: usize,
+    command_receipts: usize,
+) {
+    if effect_receipts != 0 || command_receipts != 0 {
+        *observation = None;
+    } else if previously_empty {
+        *observation = candidate;
+    } else if *observation != candidate {
+        *observation = None;
+    }
 }
 
 impl OfflineReply {
     pub(super) fn observe(
         observation: &mut Option<Self>,
         previously_empty: bool,
-        offered_link: bool,
-        replies: &VecDeque<ra::Dispatched>,
-        session: impl FnOnce() -> ra::FmSession,
+        live: bool,
+        node: &ControlledNode,
+        config: &Config,
     ) {
-        if offered_link || replies.len() != 1 {
+        if live || (!previously_empty && observation.is_none()) {
             *observation = None;
-        } else if previously_empty {
-            *observation = Some(Self {
-                session: session(),
-                operation: replies[0].operation,
-                entity: replies[0].entity,
-            });
-        } else if observation.as_ref().is_some_and(|old| {
-            old.operation != replies[0].operation || old.entity != replies[0].entity
-        }) {
-            *observation = None;
+            return;
         }
+        let pending = node.pending();
+        let candidate = node.pending_fm_replies().next().and_then(|reply| {
+            let action = reply.action();
+            let stamp = Self {
+                session: node.fm_session(),
+                id: action.id,
+                operation: action.operation,
+                entity: reply.entity(),
+            };
+            let snapshot = node.snapshot();
+            if snapshot.fenced {
+                return None;
+            }
+            stamp.kind(node, config, snapshot.committed.as_deref()?, &pending)?;
+            Some(stamp)
+        });
+        update_observation(
+            observation,
+            previously_empty,
+            candidate,
+            pending.effect_receipts,
+            pending.command_receipts,
+        );
     }
 
-    fn matches_session(&self, expected: &ra::FmSession, generations: &ra::GenerationState) -> bool {
-        self.session == *expected
-            && generations.proposed == expected.generation
-            && generations.receive == expected.generation
-            && generations.send == expected.generation
-            && !generations.upload_pending
-    }
-
-    pub(super) fn evidence(
+    fn kind(
         &self,
-        node: &Node,
+        node: &ControlledNode,
         config: &Config,
         state: &ra::EntityState,
-        replies: &VecDeque<ra::Dispatched>,
-    ) -> Option<serde_json::Value> {
-        let session = node.fm_session();
+        pending: &PendingWork,
+    ) -> Option<&'static str> {
+        let mut replies = node.pending_fm_replies();
+        let dispatch = replies.next()?;
+        let action = dispatch.action();
         let partition = config.partition_id().ok()?;
-        let dispatch = replies.front()?;
-        if replies.len() != 1
-            || dispatch.operation != self.operation
-            || dispatch.entity != self.entity
+        let generations = node.generation_state();
+        if replies.next().is_some()
+            || action.id != self.id
+            || action.operation != self.operation
+            || dispatch.entity() != self.entity
             || self.entity != partition.guid.0
-            || session.source != config.fm.identity.native().ok()?
-            || session.generation != config.generation().ok()?.number
-            || !self.matches_session(&session, &node.generation_state())
-            || node.pending_lfum_uploads() != 0
+            || pending.command_receipts != 0
+            || pending.effect_receipts != 0
+            || pending.in_flight == Some(self.id)
+            || pending.uncertain.contains(&self.id)
+            || node.fm_session() != self.session
+            || self.session.source != config.fm.identity.native().ok()?
+            || self.session.generation != config.generation().ok()?.number
+            || generations.proposed != self.session.generation
+            || generations.receive != self.session.generation
+            || generations.send != self.session.generation
+            || generations.upload_pending
+            || pending.uploads != 0
             || !state.fm_primary
             || state.phase != ra::Phase::Ready
             || state.runtime.is_none()
@@ -391,49 +438,55 @@ impl OfflineReply {
         {
             return None;
         }
-        let kind = match &dispatch.effect {
-            ra::Effect::AddReplicaReply(reply) => {
-                let remote = state.remote_idle(&reply.replica.node)?;
-                let request = remote.fm_request.as_deref()?;
-                if request.unit != state.body.unit
-                    || request.service != state.body.service
-                    || !config.peers.iter().any(|peer| {
-                        peer.identity.native().is_ok_and(|n| n == remote.target)
-                            && peer.replica_id == reply.replica.id
-                            && peer.replica_instance == reply.replica.instance
-                    })
-                    || !completed_build(remote, request)
-                    || remote.add_reply().as_ref() != Some(reply)
-                {
-                    return None;
-                }
-                "build"
+        for remote in &state.remote_idles {
+            let Some(reply) = remote.add_reply() else {
+                continue;
+            };
+            if !dispatch.matches_add_replica(&reply) {
+                continue;
             }
-            ra::Effect::DoReconfigurationReply(reply) => {
-                let request = retained_request(state).ok()?;
-                let swap = state
-                    .swap
-                    .as_ref()
-                    .filter(|s| s.body.unit.current == state.body.unit.current);
-                let result = state.configuration.as_ref()?;
-                if request.service != state.body.service
-                    || result.service != state.body.service
-                    || result.unit != state.body.unit
-                    || reply.error != 0
-                    || reply.unit != result.unit
-                    || reply.replicas != result.replicas
-                    || swap.is_some_and(|s| &s.body != result)
-                {
-                    return None;
-                }
-                if swap.is_some() {
-                    "promotion"
-                } else {
-                    "configuration"
-                }
+            let request = remote.fm_request.as_deref()?;
+            if request.unit == state.body.unit
+                && request.service == state.body.service
+                && config.peers.iter().any(|peer| {
+                    peer.identity.native().is_ok_and(|n| n == remote.target)
+                        && peer.replica_id == reply.replica.id
+                        && peer.replica_instance == reply.replica.instance
+                })
+                && completed_build(remote, request)
+            {
+                return Some("build");
             }
-            _ => return None,
-        };
+            return None;
+        }
+        let request = retained_request(state).ok()?;
+        let swap = state
+            .swap
+            .as_ref()
+            .filter(|s| s.body.unit.current == state.body.unit.current);
+        let result = state.configuration.as_ref()?;
+        if request.service != state.body.service
+            || result.service != state.body.service
+            || result.unit != state.body.unit
+            || !dispatch.matches_reconfiguration(&success(result))
+            || swap.is_some_and(|s| &s.body != result)
+        {
+            return None;
+        }
+        Some(if swap.is_some() {
+            "promotion"
+        } else {
+            "configuration"
+        })
+    }
+
+    pub(super) fn evidence(
+        &self,
+        node: &ControlledNode,
+        config: &Config,
+        state: &ra::EntityState,
+    ) -> Option<serde_json::Value> {
+        let kind = self.kind(node, config, state, &node.pending())?;
         Some(serde_json::json!({
             "kind": kind,
             "operation": self.operation,
@@ -444,58 +497,29 @@ impl OfflineReply {
     }
 }
 
-#[cfg(test)]
 #[test]
-fn offline_observation_cannot_reclassify_a_send_or_a_mixed_batch() {
-    let session = || ra::FmSession {
-        source: NodeInstance {
-            id: [1; 16],
-            instance: 1,
-        },
-        generation: GenerationNumber {
-            owner: [1; 16],
-            generation: 1,
-        },
-    };
-    let reply = ra::Dispatched {
-        operation: 7,
-        entity: [2; 16],
-        effect: ra::Effect::AddReplicaReply(Default::default()),
-    };
-    let mut queue = VecDeque::from([reply.clone()]);
-    let mut observed = None;
-    OfflineReply::observe(&mut observed, true, false, &queue, session);
-    let original = session();
-    let mut generations = ra::GenerationState {
-        proposed: original.generation.clone(),
-        receive: original.generation.clone(),
-        send: original.generation.clone(),
-        upload_pending: false,
-    };
-    let stamp = observed.as_ref().unwrap();
-    assert!(stamp.matches_session(&original, &generations));
-    let mut changed = original.clone();
-    changed.source.instance += 1;
-    assert!(!stamp.matches_session(&changed, &generations));
-    generations.send.generation += 1;
-    assert!(!stamp.matches_session(&original, &generations));
-
-    // A failed or cancelled send can leave the same dispatch at the front.
-    OfflineReply::observe(&mut observed, false, true, &queue, session);
-    OfflineReply::observe(&mut observed, false, false, &queue, session);
-    assert!(observed.is_none());
-    queue.push_back(reply);
-    OfflineReply::observe(&mut observed, true, false, &queue, session);
-    queue.pop_front();
-    OfflineReply::observe(&mut observed, false, false, &queue, session);
-    assert!(observed.is_none());
-    OfflineReply::observe(&mut observed, true, false, &queue, session);
-    queue[0].operation += 1;
-    OfflineReply::observe(&mut observed, false, false, &queue, session);
-    assert!(observed.is_none());
+fn offline_stamp_requires_a_new_sole_reply_and_no_buffered_receipts() {
+    for (effects, commands) in [(1, 0), (0, 1)] {
+        let mut stamp = None;
+        update_observation(&mut stamp, true, Some(7), effects, commands);
+        assert_eq!(stamp, None);
+        update_observation(&mut stamp, false, Some(7), 0, 0);
+        assert_eq!(stamp, None);
+        update_observation(&mut stamp, true, Some(7), 0, 0);
+        assert_eq!(stamp, Some(7));
+        update_observation(&mut stamp, false, Some(7), effects, commands);
+        assert_eq!(stamp, None);
+        update_observation(&mut stamp, false, Some(7), 0, 0);
+        assert_eq!(stamp, None);
+    }
+    for changed in [None, Some(8)] {
+        let mut stamp = Some(7);
+        update_observation(&mut stamp, false, changed, 0, 0);
+        update_observation(&mut stamp, false, Some(7), 0, 0);
+        assert_eq!(stamp, None);
+    }
 }
 
-#[cfg(test)]
 #[test]
 fn build_replay_needs_the_exact_terminal_success_even_for_an_opened_idle() {
     let mut request = AddReplica::default();
@@ -537,6 +561,90 @@ fn build_replay_needs_the_exact_terminal_success_even_for_an_opened_idle() {
     assert!(!completed_build(&remote, &request));
 }
 
+// Revocation disables peer offers as well as FM offers. Finish only this
+// already admitted activation on its original peers before that boundary.
+pub(super) struct ActivationDrain {
+    pub until: Instant,
+    peer: NodeInstance,
+    kind: ActionKind,
+    scope: ActionScope,
+}
+
+impl ActivationDrain {
+    pub fn new(node: &ControlledNode, config: &Config) -> Option<Self> {
+        config.authority.as_ref()?;
+        let snapshot = node.snapshot();
+        let state = snapshot.committed?;
+        let c = state.reconfiguration.as_ref()?;
+        if snapshot.fenced
+            || state.phase != ra::Phase::Ready
+            || c.error != 0
+            || c.request.unit.current != state.body.unit.current
+        {
+            return None;
+        }
+        let (kind, peer) = if state.fm_primary {
+            let request = activation_request(&state).ok()?;
+            (
+                ActionKind::Activate,
+                request.replicas.0.last()?.node.clone(),
+            )
+        } else {
+            let [primary, _, fresh] = c.request.replicas.0.as_slice() else {
+                return None;
+            };
+            if c.stage != ra::ConfigurationStage::Secondary
+                || primary.current_role != NativeReplicaRole::Primary
+                || fresh.previous_role != NativeReplicaRole::Idle
+                || fresh.current_role != NativeReplicaRole::Secondary
+                || fresh.node != state.body.replica.node
+                || fresh.node.instance != 2
+            {
+                return None;
+            }
+            (ActionKind::ActivateReply, primary.node.clone())
+        };
+        Some(Self {
+            until: Instant::now() + config.startup_budget(),
+            peer,
+            kind,
+            scope: ActionScope::Entity {
+                partition: c.request.unit.id.clone(),
+                epoch: Some(c.request.unit.current),
+            },
+        })
+    }
+
+    pub fn permits(&self, offer: &PendingAction) -> bool {
+        self.kind == offer.kind
+            && self.scope == offer.scope
+            && matches!(&offer.destination, Destination::Peer(peer) if peer == &self.peer)
+    }
+
+    pub fn retry(&self, node: &ControlledNode, link: &Link, frame: &Incoming) -> bool {
+        if self.kind != ActionKind::ActivateReply
+            || link.remote() != &self.peer
+            || frame.action().as_deref() != Ok("Activate")
+        {
+            return false;
+        }
+        let Ok((body, header)) = decode_activate(&frame.message) else {
+            return false;
+        };
+        node.snapshot().committed.is_some_and(|state| {
+            !header.for_fm_replica
+                && header.number == node.generation_state().receive
+                && state.peer_creation.as_ref().is_some_and(|origin| {
+                    origin.source == self.peer && origin.deactivation == body.deactivation
+                })
+                && state
+                    .reconfiguration
+                    .as_ref()
+                    .is_some_and(|c| c.request == body.configuration)
+        })
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Replay {
     Configuration,
@@ -553,63 +661,18 @@ pub(super) enum Handover {
         tokio::task::JoinHandle<Result<(Link, Fm)>>,
         Replay,
         Box<Recovery>,
+        RebindPermit,
+        Grant,
     ),
     Negotiating(Replay),
     Updated(Replay),
+    Probing(Replay),
     Replay(Replay),
     Active,
     Blocked,
 }
 
 impl Handover {
-    pub(super) async fn generation(
-        &self,
-        ingress: &crate::Ingress,
-        node: &Node,
-        link: &Link,
-        frame: &mut Incoming,
-    ) -> Result<Option<crate::Admission>> {
-        if !matches!(self, Self::Negotiating(_)) {
-            return ingress.generation(node, link, frame).await;
-        }
-        // Ingress::generation requires the current FM source. The recovery link
-        // is still a candidate until the RA accepts its exact GenerationUpdate.
-        if !link.is_live() || link.manager_owner()? != Owner::Fm {
-            return Err("inactive or foreign recovery link".into());
-        }
-        link.validate(&frame.message)?;
-        match frame.action()?.as_str() {
-            "GenerationProposal" => {
-                frame
-                    .reply
-                    .take()
-                    .ok_or("missing proposal response slot")?
-                    .generation_proposal(link, |header| {
-                        node.process_generation_proposal(link.remote(), &header)
-                            .map_err(err)
-                    })
-                    .await?;
-            }
-            "GenerationUpdate" => {
-                let (body, header) = decode_generation_update(&frame.message).map_err(err)?;
-                match node.process_generation_update(link.remote(), &body, &header) {
-                    Ok(ra::GenerationUpdateOutcome::UploadRequired) => {
-                        link.advance_generation(&header)
-                    }
-                    Err(fube_node::local::Error::Ra(ra::Failure::Capacity)) => {
-                        return Ok(Some(crate::Admission::Retained));
-                    }
-                    Ok(other) => {
-                        return Err(format!("successor generation was not applied: {other:?}"))
-                    }
-                    Err(error) => return Err(err(error)),
-                }
-            }
-            _ => return Err("expected successor generation exchange".into()),
-        }
-        Ok(Some(crate::Admission::Submitted(None)))
-    }
-
     pub fn request(&mut self, successor: Fm, recovery: Box<Recovery>, grant: Grant) {
         if matches!(self, Self::Original) {
             *self = Self::Requested(successor, recovery, grant);
@@ -619,49 +682,55 @@ impl Handover {
     pub fn negotiating(&self) -> bool {
         matches!(
             self,
-            Self::Negotiating(_) | Self::Updated(_) | Self::Replay(_)
+            Self::Negotiating(_) | Self::Updated(_) | Self::Probing(_) | Self::Replay(_)
         )
     }
 
     pub fn waiting_for_activation_replay(&self) -> bool {
         matches!(
             self,
-            Self::Connecting(_, Replay::Activation, _)
+            Self::Connecting(_, Replay::Activation, ..)
                 | Self::Negotiating(Replay::Activation)
                 | Self::Updated(Replay::Activation)
+                | Self::Probing(Replay::Activation)
                 | Self::Replay(Replay::Activation)
         )
     }
 
+    pub fn probing(&self) -> bool {
+        matches!(self, Self::Probing(_))
+    }
+
     // A retained frame must pass the same gate again, not the next one.
-    pub fn transition(&self, node: &Node, incoming: &Incoming, config: &Config) -> Result<Self> {
+    pub fn transition(
+        &self,
+        node: &ControlledNode,
+        incoming: &Incoming,
+        config: &Config,
+    ) -> Result<Self> {
         match (self, incoming.action()?.as_str()) {
             (Self::Negotiating(replay), "GenerationProposal") => Ok(Self::Negotiating(*replay)),
-            (Self::Negotiating(replay), "GenerationUpdate") => Ok(Self::Updated(*replay)),
+            (Self::Negotiating(replay), "GenerationUpdate")
+                if node.generation_state().proposed == config.generation()?.number =>
+            {
+                Ok(Self::Updated(*replay))
+            }
             (Self::Updated(replay), "GenerationProposal") => {
                 let generation = config.generation()?.number;
                 let state = node.generation_state();
-                if state.receive != generation
+                if node.fm_session().source != config.fm.identity.native()?
+                    || state.receive != generation
                     || state.send != generation
-                    || node.pending_lfum_uploads() != 0
+                    || state.upload_pending
+                    || node.pending().uploads != 0
                 {
                     return Err("FM recovery probe before correlated LFUM completion".into());
                 }
-                let state = node
-                    .snapshot(config.partition_id()?.guid.0)
-                    .committed
-                    .ok_or("missing survivor")?;
-                Ok(
-                    if state.body.replica.current_role == NativeReplicaRole::Primary {
-                        Self::Replay(*replay)
-                    } else {
-                        Self::Active
-                    },
-                )
+                Ok(Self::Probing(*replay))
             }
             (Self::Replay(Replay::Build), "AddReplica") => {
                 let (body, generation) = decode_add_replica(&incoming.message).map_err(err)?;
-                let snapshot = node.snapshot(config.partition_id()?.guid.0);
+                let snapshot = node.snapshot();
                 let state = snapshot.committed.ok_or("missing Primary")?;
                 if snapshot.fenced
                     || !state.fm_primary
@@ -692,7 +761,7 @@ impl Handover {
             ) => {
                 let (body, generation) =
                     decode_do_reconfiguration(&incoming.message).map_err(err)?;
-                let snapshot = node.snapshot(config.partition_id()?.guid.0);
+                let snapshot = node.snapshot();
                 let state = snapshot.committed.ok_or("missing Primary")?;
                 let request = match kind {
                     Replay::Activation => activation_request(&state)?,
@@ -716,34 +785,63 @@ impl Handover {
 }
 
 impl Host {
-    pub(super) async fn advance_handover(&mut self) {
-        if let Err(error) = self.try_handover().await {
-            self.fm_loss = Some(error);
-            self.handover = Handover::Blocked;
-            if let Some(link) = &self.fm {
-                link.retire();
-            }
+    pub(super) fn submitted(&mut self, id: BindingId, next: Handover) -> Result<()> {
+        let node = self.node.as_mut().expect("attached Node");
+        if matches!(next, Handover::Updated(_))
+            && (node.fm_session().source != self.config.fm.identity.native()?
+                || node.generation_state().receive != self.config.generation()?.number)
+        {
+            return self.block_handover("successor generation update rejected".into());
         }
+        if matches!(next, Handover::Active) {
+            if matches!(self.handover, Handover::Replay(Replay::Activation)) {
+                self.activation_replays = self.activation_replays.saturating_add(1);
+            }
+            node.activate_fm(id)?;
+        }
+        self.handover = next;
+        Ok(())
+    }
+
+    pub(super) fn block_handover(&mut self, reason: String) -> Result<()> {
+        self.fm_loss = Some(reason);
+        self.handover = Handover::Blocked;
+        self.revoke_fm(wire::deadline())
+    }
+
+    pub(super) async fn advance_handover(&mut self) -> Result<()> {
+        if let Err(error) = self.try_handover().await {
+            if let Some(link) = &self.fm_candidate {
+                link.retire();
+                link.close().await?;
+                self.fm_candidate = None;
+            }
+            self.block_handover(error)?;
+        }
+        Ok(())
     }
 
     async fn try_handover(&mut self) -> Result<()> {
+        if matches!(self.handover, Handover::Requested(..)) {
+            self.fm_loss
+                .get_or_insert_with(|| "predecessor FM revoked".into());
+            self.lose_fm(false)?;
+            if (self.activation_drain.is_none() && !matches!(self.fm_binding, Binding::Closed(_)))
+                || self.held_input() != 0
+            {
+                return Ok(());
+            }
+        }
         match &mut self.handover {
             Handover::Requested(_, recovery, grant) => {
-                let node = self.node.as_mut().expect("started Node");
-                // drive() can have just produced an old-session reply. Capture
-                // it before checking the adapter, not after changing owners.
-                self.adapter.capture(node);
-                if !self.adapter.fm_quiescent(node)
-                    || self.upload.is_pending()
-                    || self.fm_incoming.is_some()
-                {
+                let node = self.node.as_ref().expect("started Node");
+                if !node.pending().drained {
                     return Ok(());
                 }
                 if let Some(pair) = &recovery.pending_build {
                     if self.config.node.identity.id == recovery.expected.primary_node_id {
-                        let partition = self.config.partition_id().expect("validated partition");
                         let target = pair.replacement.identity.native().expect("validated peer");
-                        let snapshot = node.snapshot(partition.guid.0);
+                        let snapshot = node.snapshot();
                         if !snapshot.committed.as_ref().is_some_and(|state| {
                             state.remote_idle(&target).is_some_and(|remote| {
                                 remote
@@ -756,11 +854,10 @@ impl Host {
                         }
                     }
                 }
-                // Adapter quiescence does not prove the application returned
+                // Transport quiescence does not prove the application returned
                 // from its Secondary role callback.
                 if recovery.pending_admission.is_some() && self.config.node.identity.instance == 2 {
-                    let partition = self.config.partition_id().expect("validated partition");
-                    let snapshot = node.snapshot(partition.guid.0);
+                    let snapshot = node.snapshot();
                     if snapshot.committed.as_ref().is_some_and(|state| {
                         state.reconfiguration.as_ref().is_some_and(|c| {
                             c.stage == ra::ConfigurationStage::Secondary && c.error == 0
@@ -772,6 +869,9 @@ impl Host {
                 if !grant.ready()? {
                     return Ok(());
                 }
+                if self.activation_drain.is_some() {
+                    self.finish_activation_drain().await?;
+                }
                 let Handover::Requested(successor, recovery, grant) =
                     std::mem::take(&mut self.handover)
                 else {
@@ -779,40 +879,59 @@ impl Host {
                 };
                 self.start_handover(successor, recovery, grant)?;
             }
-            Handover::Connecting(task, _, _) if task.is_finished() => {
-                let Handover::Connecting(task, replay, recovery) =
+            Handover::Connecting(task, _, _, _, grant) if task.is_finished() => {
+                let checked = grant.ready();
+                if matches!(checked, Ok(false)) {
+                    return Ok(());
+                }
+                let Handover::Connecting(task, replay, recovery, permit, _) =
                     std::mem::take(&mut self.handover)
                 else {
                     unreachable!()
                 };
-                let (link, successor) = task.await.map_err(err)??;
-                self.fm = Some(link);
-                let node = self.node.as_mut().expect("started Node");
-                self.adapter.capture(node);
-                if !self.adapter.replies().is_empty() || self.upload.is_pending() {
-                    return Err("predecessor FM work appeared during connection".into());
-                }
-                if self.recovery_replay(&recovery)? != replay {
-                    return Err("local recovery evidence changed during FM connection".into());
-                }
-                let node = self.node.as_ref().expect("started Node");
-                let previous = node.fm_session();
-                let mut next = self.config.clone();
-                next.fm = successor;
-                let ingress = next.ingress()?;
-                let candidate = ra::FmSession {
-                    source: next.fm.identity.native()?,
-                    generation: next.generation()?.number,
+                let connected = task.await.map_err(err).and_then(|result| result);
+                let result = connected.and_then(|(link, successor)| {
+                    self.fm_candidate = Some(link);
+                    checked?;
+                    if self.held_input() != 0 || self.recovery_replay(&recovery)? != replay {
+                        return Err("local recovery evidence changed during FM connection".into());
+                    }
+                    Ok(successor)
+                });
+                let successor = match result {
+                    Ok(successor) => successor,
+                    Err(error) => {
+                        self.cancel_permit()?;
+                        return Err(error);
+                    }
                 };
-                let authority = self.authority.as_ref().ok_or("missing owner policy")?;
-                node.with_generation_state(|generations| {
-                    authority.authorize(&previous, candidate, generations)
-                })
-                .map_err(err)?;
-                self.ingress = ingress;
-                self.config.fm = next.fm;
+                let link = self.fm_candidate.as_ref().expect("connected candidate");
+                let id = self
+                    .node
+                    .as_mut()
+                    .expect("attached Node")
+                    .rebind_fm(permit, link.clone())?;
+                self.fm_binding = Binding::Open(id);
+                self.fm = self.fm_candidate.take();
+                self.config.fm = successor;
                 self.fm_loss = None;
                 self.handover = Handover::Negotiating(replay);
+            }
+            Handover::Probing(replay) => {
+                let Binding::Open(id) = self.fm_binding else {
+                    return Ok(());
+                };
+                let node = self.node.as_mut().expect("attached Node");
+                if node.pending().generation_exchanges != 0 {
+                    return Ok(());
+                }
+                let state = node.snapshot().committed.ok_or("missing survivor")?;
+                if state.body.replica.current_role == NativeReplicaRole::Primary {
+                    self.handover = Handover::Replay(*replay);
+                } else {
+                    node.activate_fm(id)?;
+                    self.handover = Handover::Active;
+                }
             }
             _ => {}
         }
@@ -821,7 +940,7 @@ impl Host {
 
     fn recovery_replay(&self, recovery: &Recovery) -> Result<Replay> {
         let node = self.node.as_ref().expect("started Node");
-        let snapshot = node.snapshot(self.config.partition_id()?.guid.0);
+        let snapshot = node.snapshot();
         let state = snapshot.committed.ok_or("missing stable replica")?;
         let epoch = recovery.expected.configuration_epoch;
         let removed = recovery.removed.as_ref().map(|r| &r.termination.placement);
@@ -959,11 +1078,13 @@ impl Host {
         grant: Grant,
     ) -> Result<()> {
         let replay = self.recovery_replay(&recovery)?;
-        let node = self.node.as_ref().expect("started Node");
+        let Binding::Closed(old) = self.fm_binding else {
+            return Err("FM predecessor not closed".into());
+        };
+        let node = self.node.as_mut().expect("started Node");
         let mut next = self.config.clone();
         next.fm = successor;
         let source = next.fm.identity.native()?;
-        self.adapter.resume_fm_after_quiescence(node)?;
         let mut targets = Targets::new(
             next.node.identity.native()?,
             vec![Target::new(
@@ -974,26 +1095,39 @@ impl Host {
             )?],
         )?
         .source_ip((*next.node.address.ip()).into());
-        let old = self.fm.take();
+        let previous = node.fm_session();
+        let candidate = ra::FmSession {
+            source: source.clone(),
+            generation: next.generation()?.number,
+        };
+        let authority = self.authority.as_ref().ok_or("missing owner policy")?;
+        node.with_generation_state(|generations| {
+            authority.authorize(&previous, candidate.clone(), generations)
+        })?;
+        let permit = node.prepare_fm_rebind(old, candidate)?;
         self.fm_loss = Some("negotiating successor FM".into());
         self.handover = Handover::Connecting(
             tokio::spawn(async move {
-                if let Some(old) = old {
-                    old.close().await?;
-                }
                 let link = targets
                     .connect(&source, Instant::now() + Duration::from_secs(30))
                     .await?;
-                if let Err(error) = grant.read().await {
-                    link.retire();
-                    link.close().await?;
-                    return Err(error);
-                }
                 Ok((link, next.fm))
             }),
             replay,
             recovery,
+            permit,
+            grant,
         );
         Ok(())
+    }
+
+    pub(super) fn cancel_permit(&mut self) -> Result<()> {
+        let Binding::Closed(old) = self.fm_binding else {
+            return Err("missing closed FM predecessor".into());
+        };
+        self.node
+            .as_mut()
+            .expect("attached Node")
+            .cancel_fm_rebind(old)
     }
 }

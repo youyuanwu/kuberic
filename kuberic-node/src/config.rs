@@ -124,6 +124,16 @@ fn absolute(path: &Path) -> bool {
             .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
 }
 
+pub(crate) fn control_placement(
+    value: &Placement,
+) -> Result<fube_node::control::ingress::Placement> {
+    Ok(fube_node::control::ingress::Placement {
+        node: value.identity.native()?,
+        replica: value.replica_id,
+        incarnation: value.replica_instance,
+    })
+}
+
 impl Config {
     pub fn for_cohort(cohort: &FrozenCohort, index: usize) -> anyhow::Result<Self> {
         use anyhow::Context;
@@ -185,23 +195,15 @@ impl Config {
     }
 
     pub fn ingress(&self) -> Result<fube_node::control::ingress::Ingress> {
-        use fube_node::control::ingress::{Ingress, Placement as ControlPlacement};
-        let placement = |value: &Placement| -> Result<ControlPlacement> {
-            Ok(ControlPlacement {
-                node: value.identity.native()?,
-                replica: value.replica_id,
-                incarnation: value.replica_instance,
-            })
-        };
-        Ingress::new(
+        fube_node::control::ingress::Ingress::new(
             self.control_profile(),
             true,
             self.partition_id()?,
             self.fm.identity.native()?,
-            placement(&self.node)?,
+            control_placement(&self.node)?,
             self.peers
                 .iter()
-                .map(placement)
+                .map(control_placement)
                 .collect::<Result<Vec<_>>>()?,
         )
     }
@@ -327,10 +329,10 @@ impl Config {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    fn config() -> Config {
+    pub(crate) fn config() -> Config {
         serde_json::from_value(serde_json::json!({
             "schema_version": 1,
             "deployment": uuid::Uuid::new_v4().to_string(),
