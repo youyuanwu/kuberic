@@ -140,10 +140,11 @@ take over after a subsequent Primary crash.
 The active-copy, late-removal, late-promotion and both late-admission
 journeys require one exact collected result on the original Primary session
 after the callback returns, with no in-flight or uncertain write. When both
-receipt counts are zero, require the [offline reply observation](../docs/replica-manager/validation.md#reply-retirement-review)
+receipt counts have stayed zero, require the [offline reply observation](../docs/replica-manager/validation.md#reply-retirement-review)
 with the kind, old FM instance and generation, replica epoch and operation.
-When receipts are buffered behind that head, require the observation to be
-absent; the typed result and refusal checks still apply. No other Node may
+When receipts are buffered behind that head or `offline_reply_suppressed`
+records a previous backlog for it, require the observation to be absent;
+the typed result and refusal checks still apply. No other Node may
 report one. The unfinished Primary role change is the
 negative control: no successful result exists even after callback release.
 All of these journeys still require refusal, not a new delivery.
@@ -244,12 +245,16 @@ one acknowledgement at the Primary and a completed surviving Secondary.
 It kills the operator, waits for generation two on the Primary and disabled
 client routing, then releases the callback.
 
+`early_activation_fm_restart` releases the callback after the disconnected
+Primary drains, while it still has generation one. It requires the Primary
+to transfer the delayed reply into fube's hold before dialing the successor.
+
 `promoted_activation_fm_restart` arms the first candidate's copy-state
 barrier before crashing the original Primary. After promotion it holds
 the replacement's role callback as above. The host requires the same
 promoted endpoint, completed swap and election progress across restart.
 
-Both journeys require the same three processes, one accepted FM activation
+All three journeys require the same three processes, one accepted FM activation
 replay on the Primary and no new `GetLSN` or `AddReplica` submissions.
 Only the replacement may receive another `Activate`, and it must receive
 one in the successor generation. The native retry timer can produce more

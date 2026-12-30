@@ -308,6 +308,14 @@ impl Cluster {
     }
 
     pub fn scenario(&self, scenario: Scenario) -> Result<()> {
+        self.run_scenario(scenario, false)
+    }
+
+    pub fn early_activation_reply(&self) -> Result<()> {
+        self.run_scenario(Scenario::ActivationFmRestart, true)
+    }
+
+    fn run_scenario(&self, scenario: Scenario, early_reply: bool) -> Result<()> {
         self.verify()?;
         static IMAGE: OnceLock<Result<String, String>> = OnceLock::new();
         let image = IMAGE
@@ -327,7 +335,7 @@ impl Cluster {
                 self.hold_repair_commit(&namespace, scenario)?;
             }
             self.apply(&resources)?;
-            self.wait_for_scenario(&namespace, scenario)
+            self.wait_for_scenario(&namespace, scenario, early_reply)
         })();
         if scenario.interrupts_repair() {
             for kind in [
@@ -461,7 +469,12 @@ impl Cluster {
             "data": {"setUid": cohort.allocation.resource_uid}}))
     }
 
-    fn wait_for_scenario(&self, namespace: &str, scenario: Scenario) -> Result<()> {
+    fn wait_for_scenario(
+        &self,
+        namespace: &str,
+        scenario: Scenario,
+        early_reply: bool,
+    ) -> Result<()> {
         let application_fault = scenario.disposable_pairs()
             || matches!(
                 scenario,
@@ -684,6 +697,39 @@ impl Cluster {
                                 "not the owned operator"
                             );
                             self.kubectl(&[&cmd[..], &["/bin/kill", "-KILL", &pid]].concat())?;
+                            if early_reply {
+                                let (fresh, primary) = scenario.activation_slots().unwrap();
+                                let until = Instant::now() + Duration::from_secs(5);
+                                loop {
+                                    let report = self.repair_barrier(
+                                        namespace,
+                                        &cohort,
+                                        primary,
+                                        false,
+                                        false,
+                                        Barrier::Activation,
+                                    )?;
+                                    let status = &report["status"];
+                                    ensure!(
+                                        status["fm_instance"] == 1 && Instant::now() < until,
+                                        "missed the predecessor activation drain: {status}"
+                                    );
+                                    if status["fm_connected"] == false
+                                        && status["fm_quiescent"] == true
+                                    {
+                                        break;
+                                    }
+                                }
+                                self.repair_barrier(
+                                    namespace,
+                                    &cohort,
+                                    fresh,
+                                    false,
+                                    true,
+                                    Barrier::Activation,
+                                )?;
+                                role_released = true;
+                            }
                             if missing.is_some() && !scenario.pending_removal() {
                                 self.apply(&json!({
                                     "apiVersion":"rbac.authorization.k8s.io/v1", "kind":"Role",
@@ -765,6 +811,21 @@ impl Cluster {
                         {
                             let cohort = serde_json::from_value(event["cohort"].clone())?;
                             let after = self.pair_processes(namespace, &cohort, 2, scenario)?;
+                            if early_reply {
+                                let (_, primary) = scenario.activation_slots().unwrap();
+                                let report = self.repair_barrier(
+                                    namespace,
+                                    &cohort,
+                                    primary,
+                                    false,
+                                    false,
+                                    Barrier::Activation,
+                                )?;
+                                ensure!(
+                                    report["status"]["early_activation_held"] == true,
+                                    "successor did not take ownership of the early reply: {report}"
+                                );
+                            }
                             ensure!(
                                 restart.as_ref() == Some(&after),
                                 "operator restart changed process or protocol evidence: {restart:?} -> {after:?}"
@@ -1168,7 +1229,8 @@ impl Cluster {
                     );
                     // The exact typed result is checked independently below (or by
                     // check_copy_build). A blocked FIFO can hide further receipts.
-                    if effects != 0 || commands != 0 {
+                    if effects != 0 || commands != 0 || pending["offline_reply_suppressed"] == true
+                    {
                         ensure!(
                             reply.is_null(),
                             "ambiguous offline {kind} evidence: {status}"

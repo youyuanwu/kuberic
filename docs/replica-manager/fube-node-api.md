@@ -158,7 +158,7 @@ check; never reconstruct the frame or move it to a different executor.
    stop FM traffic immediately. Normally call `revoke_fm` at once. The
    [interrupted activation](reconfiguration.md#interrupted-secondary-activation)
    exception below drains existing peer work first. In either case,
-   require `Closed(old_id)`, a full initial drain, no host-held input and
+   require an initial drain with no host-held input, `Closed(old_id)` and
    evidence for a supported recovery case before preparing a permit.
 2. **Prepare.** Install the exact pending grant via `with_generation_state`.
    `prepare_fm_rebind(old_id, target_session)` checks native state and
@@ -182,7 +182,9 @@ check; never reconstruct the frame or move it to a different executor.
 **Before preparation**, `revoke_fm` would also stop peer sends. A Primary
 waiting for the replacement's role change can regenerate `Activate`
 on a local retry timer, and the replacement must send its original
-`ActivateReply` before uploading a completed configuration. For this case
+`ActivateReply` before uploading a completed configuration. This includes
+the interval when the Secondary is already `Complete` but its reply has
+not yet been collected or written. For this case
 only, [Kuberic](../../kuberic-node/src/dispatch.rs) retires the FM socket,
 calls `begin_fm_drain` and keeps driving and collecting without `advance`.
 It permits only that peer's activation retry or completion at the retained
@@ -190,11 +192,21 @@ epoch. No FM input, FM sends or other peer work are admitted. On drain or
 expiry of the startup budget, revoke the binding. A timeout does not clear
 unresolved work or authorize a successor.
 
+The Primary records the empty drain before reading more peer input. If
+the replacement's reply arrives after that cut but before preparation,
+it must be the only held frame and match the original binding, generation,
+stable replica and unit. Recheck the full native drain and retained request,
+prepare the permit and transfer that frame to fube's hold in the same turn.
+Do not dial until the owner accepts it. Other held input blocks preparation.
+
 **After preparation**, the [activation continuation](../../fube/docs/cluster/ExternalRaDispatch.md#initial-drain-and-installation-predicates)
 allows matching `PeerActivate` retries and `ActivateReply` frames to be
 held **after** the initial drain. Keep them held through negotiation and
 exact `DoReconfiguration` replay. Do not require the ordinary `drained`
-flag again in place of fube's continuation check. No FM result is exempt.
+flag again in place of fube's continuation check. Wait for local execution
+and receipt collection before rebind and replay: a still-executing retry
+is not a collected retry, and a refused installation consumes the permit.
+No FM result is exempt.
 Active copy, incomplete promotion, unfinished final configuration and
 late unsent replies remain refusals.
 
@@ -220,7 +232,9 @@ provide the following checks without exposing the underlying Node:
   live route and an exact, unattempted result. Require both
   `pending().effect_receipts == 0` and `pending().command_receipts == 0`
   at capture and publication. Invalidate on any backlog, attempted send,
-  ambiguity, route restoration or changed identity. Never use this
+  ambiguity, route restoration or changed identity. For that same reply,
+  `control_pending.offline_reply_suppressed` stays true after a receipt
+  backlog clears. Never use this
   observation to authorize recovery or retire a reply.
 - **Fatal pair failure.** Call `fence_failure()` before diagnostics or
   cleanup waits. This prevents even a previously accepted replacement
@@ -228,6 +242,8 @@ provide the following checks without exposing the underlying Node:
   local releases and settlement. Do not apply this permanent fence to
   ordinary fixed-host replacement, FM loss alone or graceful shutdown.
 - **Local cleanup.** Preserve the [normal and failed-pair paths](../../kuberic-node/src/lib.rs).
+  On a graceful stop, settle already admitted generation exchanges within
+  the shutdown budget before `begin_shutdown` and admit no new exchanges.
   Copy the actual runtime root from `local_status()` before termination.
   `begin_shutdown(until)` is not a lease fence, FM drain or cleanup receipt.
   Request `close` when appropriate on the graceful path. Drive and collect

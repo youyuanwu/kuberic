@@ -201,8 +201,10 @@ following maps the responsibilities in `kuberic-node`. The FM and wire tests use
   activate only after exact replay submission; on other participants wait
   for completed negotiation. No inventory-only success.
 - **Held traffic is not a drain.** Keep reading bounded wire input while
-  RA admission pauses. Initial drain includes host-held input. Only after
-  preparation let the owner hold matching activation replies. Ordinary
+  RA admission pauses. Initial drain includes host-held input. A single
+  [matching delayed activation reply](fube-node-api.md#fm-handover) received
+  after that drain must enter the owner's hold immediately after preparation
+  and before connecting. Ordinary
   `drained` may then be false; use the [continuation predicate](../../fube/docs/cluster/ExternalRaDispatch.md#initial-drain-and-installation-predicates)
   and keep polling through replay and `activate_fm`. Never exempt FM work.
 - **Delivery errors are not receipts.** Distinguish `NotSubmitted`,

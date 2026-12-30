@@ -198,11 +198,8 @@ impl Host {
         let node = self.node.as_mut().expect("attached Node");
         let empty = node.pending_fm_replies().next().is_none();
         // collect can consume command receipts even with a blocked response.
-        if self.offline_reply.is_some() {
-            let pending = node.pending();
-            if pending.command_receipts != 0 || pending.effect_receipts != 0 {
-                self.offline_reply = None;
-            }
+        if let Some(reply) = &mut self.offline_reply {
+            reply.observe_backlog(&node.pending());
         }
         node.collect(Instant::now())?;
         if self.lifetime == Lifetime::DisposablePair {
@@ -245,7 +242,13 @@ impl Host {
         if !ordinary && self.lifetime == Lifetime::FixedNode {
             return Ok(());
         }
+        let empty_input = self.held_input() == 0;
         let node = self.node.as_mut().expect("attached Node");
+        if let Some(drain) = &mut self.activation_drain {
+            if empty_input && !drain.observed_empty && node.pending().drained {
+                drain.observed_empty = true;
+            }
+        }
         for peer in &mut self.peers {
             let Binding::Open(id) = peer.binding else {
                 continue;
@@ -343,14 +346,19 @@ impl Host {
                 || pending.uploads != 0
                 || node.generation_state().upload_pending
                 || self.handover.probing()
+                || handover::local_work_pending(&pending)
             {
                 return Ok(());
             }
         }
-        let Some(frame) = self.fm_incoming.take() else {
+        let Some(frame) = &self.fm_incoming else {
             return Ok(());
         };
         let action = frame.action()?;
+        if stopping && matches!(action.as_str(), "GenerationProposal" | "GenerationUpdate") {
+            return Ok(());
+        }
+        let frame = self.fm_incoming.take().expect("checked incoming FM frame");
         let transition = if self.handover.negotiating() {
             match self.handover.transition(node, &frame, &self.config) {
                 Ok(next) => Some(next),
@@ -369,6 +377,20 @@ impl Host {
                     self.submitted(id, next)?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn settle_generation(&mut self, deadline: Instant) -> Result<()> {
+        let until = deadline.min(wire::deadline());
+        while let Some(node) = &mut self.node {
+            if node.pending().generation_exchanges == 0 {
+                break;
+            }
+            let event = tokio::time::timeout_at(until, node.next_event())
+                .await
+                .map_err(super::err)??;
+            self.event(event)?;
         }
         Ok(())
     }

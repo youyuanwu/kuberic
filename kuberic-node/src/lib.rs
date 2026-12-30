@@ -116,6 +116,7 @@ struct Host {
     activate_submissions: u64,
     last_activate_generation: Option<i64>,
     activation_replays: u64,
+    early_activation_held: bool,
     get_lsn_submissions: u64,
     fm_loss: Option<String>,
     unattached: Option<Box<Node>>,
@@ -206,6 +207,7 @@ impl Host {
             activate_submissions: 0,
             last_activate_generation: None,
             activation_replays: 0,
+            early_activation_held: false,
             get_lsn_submissions: 0,
             fm_loss: None,
             node: None,
@@ -329,6 +331,7 @@ impl Host {
             status["control_pending"] = serde_json::json!({
                 "external": p.external, "command_receipts": p.command_receipts,
                 "fm_replies": node.pending_fm_replies().count(),
+                "offline_reply_suppressed": self.offline_reply.as_ref().is_some_and(|r| r.buffered),
                 "effect_receipts": p.effect_receipts, "closing": p.closing,
                 "generation_exchanges": p.generation_exchanges, "held_replies": p.held_replies,
                 "held_input": self.held_input(), "uncertain": p.uncertain.len(),
@@ -364,6 +367,7 @@ impl Host {
             status["activate_submissions"] = self.activate_submissions.into();
             status["last_activate_generation"] = self.last_activate_generation.into();
             status["activation_replays"] = self.activation_replays.into();
+            status["early_activation_held"] = self.early_activation_held.into();
             status["get_lsn_submissions"] = self.get_lsn_submissions.into();
             status["remote_builds"] = state.remote_idles.iter().filter_map(|remote| {
                 let request = remote.fm_request.as_ref()?;
@@ -617,6 +621,12 @@ impl Host {
                 .close_executor(deadline.saturating_duration_since(Instant::now()))
                 .await
                 .map_err(err);
+        }
+        // begin_shutdown rejects even an already accepted, unapplied proposal.
+        if self.error.is_none() {
+            if let Err(error) = self.settle_generation(deadline).await {
+                self.fail(error);
+            }
         }
         let Some(node) = &mut self.node else {
             return Ok(());

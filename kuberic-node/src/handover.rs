@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use fube_node::control::{
-    controlled::{BindingId, PendingWork, RebindPermit},
+    controlled::{Admission, BindingId, PendingWork, RebindPermit},
     dispatch::{ActionId, ActionKind, ActionScope, Destination, PendingAction},
     wire::{self, Link, Target, Targets},
     ControlledNode,
@@ -336,31 +336,23 @@ pub(super) fn success(body: &Configuration) -> ConfigurationReply {
 }
 
 // Diagnostic only. A matching response after a send is not evidence of non-delivery.
-#[derive(PartialEq)]
 pub(super) struct OfflineReply {
     session: ra::FmSession,
     id: ActionId,
     operation: u64,
     entity: ra::EntityId,
+    pub buffered: bool,
 }
 
-fn update_observation<T: PartialEq>(
-    observation: &mut Option<T>,
-    previously_empty: bool,
-    candidate: Option<T>,
-    effect_receipts: usize,
-    command_receipts: usize,
-) {
-    if effect_receipts != 0 || command_receipts != 0 {
-        *observation = None;
-    } else if previously_empty {
-        *observation = candidate;
-    } else if *observation != candidate {
-        *observation = None;
-    }
+fn has_receipts(pending: &PendingWork) -> bool {
+    pending.effect_receipts != 0 || pending.command_receipts != 0
 }
 
 impl OfflineReply {
+    pub fn observe_backlog(&mut self, pending: &PendingWork) {
+        self.buffered |= has_receipts(pending);
+    }
+
     pub(super) fn observe(
         observation: &mut Option<Self>,
         previously_empty: bool,
@@ -373,28 +365,31 @@ impl OfflineReply {
             return;
         }
         let pending = node.pending();
-        let candidate = node.pending_fm_replies().next().and_then(|reply| {
-            let action = reply.action();
-            let stamp = Self {
-                session: node.fm_session(),
-                id: action.id,
-                operation: action.operation,
-                entity: reply.entity(),
-            };
+        if previously_empty {
+            *observation = node.pending_fm_replies().next().map(|reply| {
+                let action = reply.action();
+                Self {
+                    session: node.fm_session(),
+                    id: action.id,
+                    operation: action.operation,
+                    entity: reply.entity(),
+                    buffered: false,
+                }
+            });
+        }
+        if let Some(stamp) = observation {
+            stamp.observe_backlog(&pending);
             let snapshot = node.snapshot();
-            if snapshot.fenced {
-                return None;
+            if snapshot.fenced
+                || snapshot
+                    .committed
+                    .as_deref()
+                    .and_then(|state| stamp.kind(node, config, state, &pending))
+                    .is_none()
+            {
+                *observation = None;
             }
-            stamp.kind(node, config, snapshot.committed.as_deref()?, &pending)?;
-            Some(stamp)
-        });
-        update_observation(
-            observation,
-            previously_empty,
-            candidate,
-            pending.effect_receipts,
-            pending.command_receipts,
-        );
+        }
     }
 
     fn kind(
@@ -414,8 +409,6 @@ impl OfflineReply {
             || action.operation != self.operation
             || dispatch.entity() != self.entity
             || self.entity != partition.guid.0
-            || pending.command_receipts != 0
-            || pending.effect_receipts != 0
             || pending.in_flight == Some(self.id)
             || pending.uncertain.contains(&self.id)
             || node.fm_session() != self.session
@@ -486,7 +479,11 @@ impl OfflineReply {
         config: &Config,
         state: &ra::EntityState,
     ) -> Option<serde_json::Value> {
-        let kind = self.kind(node, config, state, &node.pending())?;
+        let pending = node.pending();
+        if self.buffered || has_receipts(&pending) {
+            return None;
+        }
+        let kind = self.kind(node, config, state, &pending)?;
         Some(serde_json::json!({
             "kind": kind,
             "operation": self.operation,
@@ -498,25 +495,116 @@ impl OfflineReply {
 }
 
 #[test]
-fn offline_stamp_requires_a_new_sole_reply_and_no_buffered_receipts() {
-    for (effects, commands) in [(1, 0), (0, 1)] {
-        let mut stamp = None;
-        update_observation(&mut stamp, true, Some(7), effects, commands);
-        assert_eq!(stamp, None);
-        update_observation(&mut stamp, false, Some(7), 0, 0);
-        assert_eq!(stamp, None);
-        update_observation(&mut stamp, true, Some(7), 0, 0);
-        assert_eq!(stamp, Some(7));
-        update_observation(&mut stamp, false, Some(7), effects, commands);
-        assert_eq!(stamp, None);
-        update_observation(&mut stamp, false, Some(7), 0, 0);
-        assert_eq!(stamp, None);
+fn delayed_activation_requires_the_stable_reply_from_the_exact_replacement() {
+    let mut request = Configuration::default();
+    request.unit.previous.configuration = 4;
+    request.unit.current.configuration = 5;
+    let fresh = Replica {
+        node: NodeInstance {
+            id: [2; 16],
+            instance: 2,
+        },
+        id: 31,
+        instance: 31,
+        up: true,
+        previous_role: NativeReplicaRole::Idle,
+        current_role: NativeReplicaRole::Secondary,
+        ..Default::default()
+    };
+    request.replicas.0.push(fresh.clone());
+    let mut reply = ActivateReply {
+        unit: request.unit.clone(),
+        replica: fresh.clone(),
+        error: 0,
+    };
+    reply.unit.previous = Epoch::default();
+    reply.replica.previous_role = NativeReplicaRole::None;
+    assert!(exact_activation_reply(&request, &fresh.node, &reply));
+    for fault in 0..6 {
+        let mut peer = fresh.node.clone();
+        let mut changed = reply.clone();
+        match fault {
+            0 => changed.error = -1,
+            1 => changed.replica.instance += 1,
+            2 => changed.unit.current.configuration += 1,
+            3 => changed.replica.previous_role = NativeReplicaRole::Idle,
+            4 => changed.replica.replication_endpoint = "other".into(),
+            _ => peer.instance -= 1,
+        }
+        assert!(!exact_activation_reply(&request, &peer, &changed));
     }
-    for changed in [None, Some(8)] {
-        let mut stamp = Some(7);
-        update_observation(&mut stamp, false, changed, 0, 0);
-        update_observation(&mut stamp, false, Some(7), 0, 0);
-        assert_eq!(stamp, None);
+}
+
+#[tokio::test]
+async fn collecting_a_command_receipt_cannot_restore_single_reply_evidence() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut host, remotes) =
+        crate::tests::starting_host(&root, b"#!/bin/sh\nexec sleep 60\n").await;
+    host.attach(NodeDescription::default()).unwrap();
+    let Binding::Open(binding) = host.fm_binding else {
+        unreachable!()
+    };
+    let node = host.node.as_mut().unwrap();
+    let fm = &remotes[0];
+    let mut stamp: Option<OfflineReply> = None;
+    for sequence in [42, 43] {
+        fm.send(
+            node_activate_request_message(
+                &NodeActivationRequest {
+                    sequence,
+                    from_fmm: false,
+                },
+                &fm.generation(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let incoming = host
+            .fm
+            .as_ref()
+            .unwrap()
+            .receive(wire::deadline())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            node.admit_fm(binding, incoming).unwrap(),
+            Admission::Accepted
+        ));
+        assert!(local_work_pending(&node.pending()));
+        let until = wire::deadline();
+        while node.pending().command_receipts == 0 {
+            assert!(Instant::now() < until);
+            node.drive().unwrap();
+            tokio::task::yield_now().await;
+        }
+        if let Some(stamp) = &mut stamp {
+            let mut commands_only = node.pending();
+            commands_only.effect_receipts = 0;
+            stamp.observe_backlog(&commands_only);
+            assert!(stamp.buffered);
+        }
+        node.collect(Instant::now()).unwrap();
+        assert_eq!(node.pending().command_receipts, 0);
+        let reply = node.pending_fm_replies().next().unwrap();
+        let action = reply.action();
+        let stamp = stamp.get_or_insert_with(|| OfflineReply {
+            id: action.id,
+            entity: reply.entity(),
+            operation: action.operation,
+            session: node.fm_session(),
+            buffered: false,
+        });
+        assert_eq!(stamp.id, action.id);
+        let mut cleared = node.pending();
+        cleared.effect_receipts = 0;
+        stamp.observe_backlog(&cleared);
+        assert_eq!(stamp.buffered, sequence == 43);
+    }
+    assert!(host.shutdown().await.clean);
+    for remote in remotes {
+        remote.close().await.unwrap();
     }
 }
 
@@ -568,6 +656,7 @@ pub(super) struct ActivationDrain {
     peer: NodeInstance,
     kind: ActionKind,
     scope: ActionScope,
+    pub observed_empty: bool,
 }
 
 impl ActivationDrain {
@@ -593,18 +682,26 @@ impl ActivationDrain {
             let [primary, _, fresh] = c.request.replicas.0.as_slice() else {
                 return None;
             };
-            if c.stage != ra::ConfigurationStage::Secondary
-                || primary.current_role != NativeReplicaRole::Primary
+            if !matches!(
+                c.stage,
+                ra::ConfigurationStage::Secondary | ra::ConfigurationStage::Complete
+            ) || primary.current_role != NativeReplicaRole::Primary
                 || fresh.previous_role != NativeReplicaRole::Idle
                 || fresh.current_role != NativeReplicaRole::Secondary
                 || fresh.node != state.body.replica.node
+                || fresh.id != state.body.replica.id
+                || fresh.instance != state.body.replica.instance
                 || fresh.node.instance != 2
+                || state
+                    .peer_creation
+                    .as_ref()
+                    .is_none_or(|origin| origin.source != primary.node)
             {
                 return None;
             }
             (ActionKind::ActivateReply, primary.node.clone())
         };
-        Some(Self {
+        let drain = Self {
             until: Instant::now() + config.startup_budget(),
             peer,
             kind,
@@ -612,13 +709,55 @@ impl ActivationDrain {
                 partition: c.request.unit.id.clone(),
                 epoch: Some(c.request.unit.current),
             },
-        })
+            observed_empty: false,
+        };
+        if c.stage == ra::ConfigurationStage::Complete {
+            // The RA commits Complete before drive transfers the peer reply.
+            let pending = node.pending();
+            if !pending.executing
+                && pending.effect_receipts == 0
+                && !pending.actions.iter().any(|action| drain.permits(action))
+            {
+                return None;
+            }
+        }
+        Some(drain)
     }
 
     pub fn permits(&self, offer: &PendingAction) -> bool {
         self.kind == offer.kind
             && self.scope == offer.scope
             && matches!(&offer.destination, Destination::Peer(peer) if peer == &self.peer)
+    }
+
+    fn delayed_reply(&self, node: &ControlledNode, peer: &crate::Peer) -> bool {
+        if self.kind != ActionKind::Activate
+            || !self.observed_empty
+            || !matches!(peer.binding, Binding::Open(_))
+            || !peer
+                .link
+                .as_ref()
+                .is_some_and(|link| link.remote() == &self.peer && link.is_live())
+        {
+            return false;
+        }
+        let Some(frame) = &peer.incoming else {
+            return false;
+        };
+        let Ok((body, header)) = decode_activate_reply(&frame.message) else {
+            return false;
+        };
+        let snapshot = node.snapshot();
+        let Some(state) = snapshot.committed else {
+            return false;
+        };
+        let Ok(request) = activation_request(&state) else {
+            return false;
+        };
+        !snapshot.fenced
+            && !header.for_fm_replica
+            && header.number == node.generation_state().receive
+            && exact_activation_reply(request, &self.peer, &body)
     }
 
     pub fn retry(&self, node: &ControlledNode, link: &Link, frame: &Incoming) -> bool {
@@ -628,6 +767,7 @@ impl ActivationDrain {
         {
             return false;
         }
+
         let Ok((body, header)) = decode_activate(&frame.message) else {
             return false;
         };
@@ -643,6 +783,31 @@ impl ActivationDrain {
                     .is_some_and(|c| c.request == body.configuration)
         })
     }
+}
+
+fn exact_activation_reply(
+    request: &Configuration,
+    peer: &NodeInstance,
+    reply: &ActivateReply,
+) -> bool {
+    let Some(fresh) = request.replicas.0.last() else {
+        return false;
+    };
+    let mut replica = fresh.clone();
+    replica.previous_role = NativeReplicaRole::None;
+    let mut unit = request.unit.clone();
+    unit.previous = Epoch::default();
+    reply.error == 0
+        && fresh.up
+        && &fresh.node == peer
+        && fresh.previous_role == NativeReplicaRole::Idle
+        && fresh.current_role == NativeReplicaRole::Secondary
+        && reply.unit == unit
+        && reply.replica == replica
+}
+
+pub(super) fn local_work_pending(pending: &PendingWork) -> bool {
+    pending.executing || has_receipts(pending)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -822,14 +987,26 @@ impl Host {
     }
 
     async fn try_handover(&mut self) -> Result<()> {
+        let mut delayed = None;
         if matches!(self.handover, Handover::Requested(..)) {
             self.fm_loss
                 .get_or_insert_with(|| "predecessor FM revoked".into());
             self.lose_fm(false)?;
-            if (self.activation_drain.is_none() && !matches!(self.fm_binding, Binding::Closed(_)))
-                || self.held_input() != 0
-            {
+            if self.activation_drain.is_none() && !matches!(self.fm_binding, Binding::Closed(_)) {
                 return Ok(());
+            }
+            if self.held_input() != 0 {
+                let Some(drain) = &self.activation_drain else {
+                    return Ok(());
+                };
+                let node = self.node.as_ref().expect("attached Node");
+                delayed = self
+                    .peers
+                    .iter()
+                    .position(|peer| drain.delayed_reply(node, peer));
+                if self.held_input() != 1 || delayed.is_none() {
+                    return Ok(());
+                }
             }
         }
         match &mut self.handover {
@@ -877,9 +1054,14 @@ impl Host {
                 else {
                     unreachable!()
                 };
-                self.start_handover(successor, recovery, grant)?;
+                self.start_handover(successor, recovery, grant, delayed)?;
             }
             Handover::Connecting(task, _, _, _, grant) if task.is_finished() => {
+                // A native retry may still be executing. Rebind consumes its
+                // permit even on refusal; only collected retries may be held.
+                if local_work_pending(&self.node.as_ref().expect("attached Node").pending()) {
+                    return Ok(());
+                }
                 let checked = grant.ready();
                 if matches!(checked, Ok(false)) {
                     return Ok(());
@@ -922,7 +1104,8 @@ impl Host {
                     return Ok(());
                 };
                 let node = self.node.as_mut().expect("attached Node");
-                if node.pending().generation_exchanges != 0 {
+                let pending = node.pending();
+                if pending.generation_exchanges != 0 || local_work_pending(&pending) {
                     return Ok(());
                 }
                 let state = node.snapshot().committed.ok_or("missing survivor")?;
@@ -1076,8 +1259,12 @@ impl Host {
         successor: Fm,
         recovery: Box<Recovery>,
         grant: Grant,
+        delayed: Option<usize>,
     ) -> Result<()> {
         let replay = self.recovery_replay(&recovery)?;
+        if delayed.is_some() && replay != Replay::Activation {
+            return Err("delayed peer reply outside activation recovery".into());
+        }
         let Binding::Closed(old) = self.fm_binding else {
             return Err("FM predecessor not closed".into());
         };
@@ -1105,6 +1292,27 @@ impl Host {
             authority.authorize(&previous, candidate.clone(), generations)
         })?;
         let permit = node.prepare_fm_rebind(old, candidate)?;
+        if let Some(slot) = delayed {
+            // Transfer the frame to fube's validated hold in this same turn,
+            // before dialing. Never submit it as an old-generation vote.
+            let peer = &mut self.peers[slot];
+            let Binding::Open(id) = peer.binding else {
+                unreachable!()
+            };
+            let incoming = peer.incoming.take().expect("checked delayed reply");
+            match node.admit_peer(id, incoming) {
+                Ok(Admission::Accepted) => self.early_activation_held = true,
+                Ok(Admission::Retained(frame)) => {
+                    peer.incoming = Some(*frame);
+                    node.cancel_fm_rebind(old)?;
+                    return Err("could not hold delayed activation reply".into());
+                }
+                Err(error) => {
+                    node.cancel_fm_rebind(old)?;
+                    return Err(error);
+                }
+            }
+        }
         self.fm_loss = Some("negotiating successor FM".into());
         self.handover = Handover::Connecting(
             tokio::spawn(async move {
