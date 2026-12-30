@@ -2,13 +2,18 @@
 
 [Architecture and decisions](fube-replica-host.md) | [Upstream contract](../../fube/docs/cluster/ExternalRaDispatch.md) | [Recovery cases](validation.md)
 
-**Migration guide, not current runtime behavior.** At fube `4c0f398`,
+**Migration guide, not current runtime behavior.** At fube `691f1c3`,
 [`ControlledNode`](../../fube/crates/libs/fube-node/src/control/controlled.rs)
 is the configured-link API for embedding a Node. Kuberic still calls
 `Adapter::advance_with_peer`. The migration replaces that composition,
 not the FM, application runtime, Kubernetes observer or supervisor.
 
 ## Bootstrap and ownership
+
+Keep `Targets::bootstrap_fresh` for Kuberic's empty, in-memory Node.
+The [executor-driven startup path](fube-node-compatibility.md#what-the-new-pin-covers)
+is an alternative, not a second handshake. Do not attach an FMM session
+or import restart inventory for a replacement Pod.
 
 Adapt [host startup](../../kuberic-node/src/lib.rs#L485-L534) after
 `NodeUp`, `Node::new_with_fm_authority`, `bind_peers` and
@@ -42,15 +47,17 @@ Do not also run `Adapter`, process raw receipts or create a second
 
 ## Drive loop
 
-Replace the [current step](../../kuberic-node/src/lib.rs#L557-L757) with
+Replace the [current step](../../kuberic-node/src/lib.rs#L557-L773) with
 one task owning the mutable `ControlledNode`. Each turn:
 
 1. Call `drive()` for local Hosting, RAP and RA execution. Preserve the
    disposable-pair exit check using `process_status()`. Call `collect(now)`
    to process receipts without scheduling new work or starting writes.
 2. Process validated authority and peer changes before issuing new work.
-   Check `pending()` **and** host-held frames, connection tasks and grants.
-   An empty `offers()` list is not a drain.
+   On FM loss or revocation, call `revoke_fm` before the next `advance`.
+   Withholding the route alone still allows an active owner to retire an
+   obsolete FM head. Check `pending()` **and** host-held frames, connection
+   tasks and grants. An empty `offers()` list is not a drain.
 3. Call `advance(now)` for eligible timers and inventory uploads. Admit
    bounded input and select an authorized offer. The owner checks native
    eligibility and binding validity again before submission.
@@ -135,11 +142,20 @@ after native mutation is terminal. Never resume with mixed bindings.
 
 Keep [Kuberic's recovery policy](../../kuberic-node/src/handover.rs) and
 [authority implementation](../../kuberic-node/src/authority.rs). The
-[observer](../../kuberic-node/src/observer/pairs.rs) currently sends a
-one-time owner update. Add a way to revalidate the parent UID, Pod binding,
-owner, assignment and accepted intent after waits. A cached notification
-or `RebindPermit` is not a renewable grant. Never perform Kubernetes I/O
-inside `with_generation_state` or `FmAuthority::admit`.
+[pair observer](../../kuberic-node/src/observer/pairs.rs) attaches a scoped
+parent check to each owner and replacement update. The current host reads
+the parent again after the initial drain and after connecting, before
+authorizing the successor. Peer replacement checks before native mutation
+and before routing the accepted link. Preserve these checks when migrating:
+neither a cached notification nor a `RebindPermit` renews the grant.
+Never perform Kubernetes I/O inside `with_generation_state` or
+`FmAuthority::admit`.
+
+The current `Adapter` host has a [candidate-only generation path](fube-node-compatibility.md#successor-generation-negotiation)
+because `Ingress::generation_ra` requires an already active manager.
+Remove that path on migration. Submit the original proposal and update
+to `admit_fm` on the new binding. `Retained` may carry a pending native
+check; never reconstruct the frame or move it to a different executor.
 
 1. **Drain or revoke.** While the predecessor is authorized, use
    `begin_fm_drain(old_id, until)` to stop new intent and allow completion
@@ -181,17 +197,33 @@ and uncertainty. `pending().actions` includes deferred actions, not just
 eligible offers. It does **not** expose full reply bodies or originating
 FM sessions. Today's [status checks](../../kuberic-node/src/lib.rs#L324-L375)
 compare actual payloads. Do not replace exact equality with a kind/epoch
-count. Before switching, agree on read-only matching evidence upstream or
-explicitly revise the diagnostic contract and its tests. `offline_reply`
-must never authorize recovery.
+count. The [pinned APIs](fube-node-compatibility.md#what-the-new-pin-covers)
+provide the following checks without exposing the underlying Node:
 
-`begin_shutdown(until)` is not FM drain or proof of cleanup. Preserve the
-[normal and failed-pair paths](../../kuberic-node/src/lib.rs#L786-L909).
-For graceful shutdown request `close` when applicable. Drive and collect
-through `terminate()` returning `true`, wait for local execution to drain,
-then `close_executor` with the remaining budget. Close the host-owned
-store and join registered links. Use `process_status()` and `cleanup_status()`
-plus the supervisor's independent process and directory checks. Retain the
-expected runtime root outside the owner. Report unproved cleanup and
-unresolved deliveries separately; neither a timeout nor link closure is
-a successful cleanup receipt.
+- **Reply evidence.** `pending_fm_replies()` covers collected replies only.
+  Use `matches_add_replica` and `matches_reconfiguration` for exact typed
+  comparisons. Use `action()` and `entity()` to track the original entry.
+  Record `offline_reply` only on an empty-to-single transition with no
+  live route and an exact, unattempted result. Require both
+  `pending().effect_receipts == 0` and `pending().command_receipts == 0`
+  at capture and publication. Invalidate on any backlog, attempted send,
+  ambiguity, route restoration or changed identity. Never use this
+  observation to authorize recovery or retire a reply.
+- **Fatal pair failure.** Call `fence_failure()` before diagnostics or
+  cleanup waits. This prevents even a previously accepted replacement
+  from launching a successor. Stop new ingress and dispatch, but continue
+  local releases and settlement. Do not apply this permanent fence to
+  ordinary fixed-host replacement, FM loss alone or graceful shutdown.
+- **Local cleanup.** Preserve the [normal and failed-pair paths](../../kuberic-node/src/lib.rs#L775-L925).
+  Copy the actual runtime root from `local_status()` before termination.
+  `begin_shutdown(until)` is not a lease fence, FM drain or cleanup receipt.
+  Request `close` when appropriate on the graceful path. Drive and collect
+  until `terminate()` returns `true`, then call `try_close_executor` with
+  the remaining budget. Only `Ok(false)` means drive and retry within the
+  same deadline; require `Ok(true)` for success. Never infer readiness from
+  `!pending().executing` or retry an error by parsing its text.
+
+Close the host-owned store and join registered links. Use `process_status()`
+and `cleanup_status()` plus the supervisor's independent process and
+directory checks. Report unproved cleanup and unresolved deliveries
+separately; neither a timeout nor link closure is a successful cleanup receipt.

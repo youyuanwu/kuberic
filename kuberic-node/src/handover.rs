@@ -5,7 +5,7 @@ use fube_ra::protocol::*;
 use kuberic_fm::Recovery;
 use tokio::time::Instant;
 
-use crate::{err, ra, Config, Fm, Host, Incoming, Node, Result};
+use crate::{err, observer::pairs::Grant, ra, Config, Fm, Host, Incoming, Node, Result};
 
 // A completed failover keeps the earlier admission in `reconfiguration`.
 // Only the swap intent can replay that epoch without starting new work.
@@ -537,7 +537,7 @@ fn build_replay_needs_the_exact_terminal_success_even_for_an_opened_idle() {
     assert!(!completed_build(&remote, &request));
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Replay {
     Configuration,
     Activation,
@@ -548,8 +548,12 @@ pub(super) enum Replay {
 pub(super) enum Handover {
     #[default]
     Original,
-    Requested(Fm, Box<Recovery>),
-    Connecting(tokio::task::JoinHandle<Result<Link>>, Replay),
+    Requested(Fm, Box<Recovery>, Grant),
+    Connecting(
+        tokio::task::JoinHandle<Result<(Link, Fm)>>,
+        Replay,
+        Box<Recovery>,
+    ),
     Negotiating(Replay),
     Updated(Replay),
     Replay(Replay),
@@ -558,9 +562,57 @@ pub(super) enum Handover {
 }
 
 impl Handover {
-    pub fn request(&mut self, successor: Fm, recovery: Box<Recovery>) {
+    pub(super) async fn generation(
+        &self,
+        ingress: &crate::Ingress,
+        node: &Node,
+        link: &Link,
+        frame: &mut Incoming,
+    ) -> Result<Option<crate::Admission>> {
+        if !matches!(self, Self::Negotiating(_)) {
+            return ingress.generation(node, link, frame).await;
+        }
+        // Ingress::generation requires the current FM source. The recovery link
+        // is still a candidate until the RA accepts its exact GenerationUpdate.
+        if !link.is_live() || link.manager_owner()? != Owner::Fm {
+            return Err("inactive or foreign recovery link".into());
+        }
+        link.validate(&frame.message)?;
+        match frame.action()?.as_str() {
+            "GenerationProposal" => {
+                frame
+                    .reply
+                    .take()
+                    .ok_or("missing proposal response slot")?
+                    .generation_proposal(link, |header| {
+                        node.process_generation_proposal(link.remote(), &header)
+                            .map_err(err)
+                    })
+                    .await?;
+            }
+            "GenerationUpdate" => {
+                let (body, header) = decode_generation_update(&frame.message).map_err(err)?;
+                match node.process_generation_update(link.remote(), &body, &header) {
+                    Ok(ra::GenerationUpdateOutcome::UploadRequired) => {
+                        link.advance_generation(&header)
+                    }
+                    Err(fube_node::local::Error::Ra(ra::Failure::Capacity)) => {
+                        return Ok(Some(crate::Admission::Retained));
+                    }
+                    Ok(other) => {
+                        return Err(format!("successor generation was not applied: {other:?}"))
+                    }
+                    Err(error) => return Err(err(error)),
+                }
+            }
+            _ => return Err("expected successor generation exchange".into()),
+        }
+        Ok(Some(crate::Admission::Submitted(None)))
+    }
+
+    pub fn request(&mut self, successor: Fm, recovery: Box<Recovery>, grant: Grant) {
         if matches!(self, Self::Original) {
-            *self = Self::Requested(successor, recovery);
+            *self = Self::Requested(successor, recovery, grant);
         }
     }
 
@@ -574,20 +626,18 @@ impl Handover {
     pub fn waiting_for_activation_replay(&self) -> bool {
         matches!(
             self,
-            Self::Connecting(_, Replay::Activation)
+            Self::Connecting(_, Replay::Activation, _)
                 | Self::Negotiating(Replay::Activation)
                 | Self::Updated(Replay::Activation)
                 | Self::Replay(Replay::Activation)
         )
     }
 
-    pub fn admit(&mut self, node: &Node, incoming: &Incoming, config: &Config) -> Result<()> {
-        match (&*self, incoming.action()?.as_str()) {
-            (Self::Negotiating(_), "GenerationProposal") => Ok(()),
-            (Self::Negotiating(replay), "GenerationUpdate") => {
-                *self = Self::Updated(*replay);
-                Ok(())
-            }
+    // A retained frame must pass the same gate again, not the next one.
+    pub fn transition(&self, node: &Node, incoming: &Incoming, config: &Config) -> Result<Self> {
+        match (self, incoming.action()?.as_str()) {
+            (Self::Negotiating(replay), "GenerationProposal") => Ok(Self::Negotiating(*replay)),
+            (Self::Negotiating(replay), "GenerationUpdate") => Ok(Self::Updated(*replay)),
             (Self::Updated(replay), "GenerationProposal") => {
                 let generation = config.generation()?.number;
                 let state = node.generation_state();
@@ -601,12 +651,13 @@ impl Handover {
                     .snapshot(config.partition_id()?.guid.0)
                     .committed
                     .ok_or("missing survivor")?;
-                *self = if state.body.replica.current_role == NativeReplicaRole::Primary {
-                    Self::Replay(*replay)
-                } else {
-                    Self::Active
-                };
-                Ok(())
+                Ok(
+                    if state.body.replica.current_role == NativeReplicaRole::Primary {
+                        Self::Replay(*replay)
+                    } else {
+                        Self::Active
+                    },
+                )
             }
             (Self::Replay(Replay::Build), "AddReplica") => {
                 let (body, generation) = decode_add_replica(&incoming.message).map_err(err)?;
@@ -633,8 +684,7 @@ impl Handover {
                         "candidate request is not an exact replay of a completed build".into(),
                     );
                 }
-                *self = Self::Active;
-                Ok(())
+                Ok(Self::Active)
             }
             (
                 Self::Replay(kind @ (Replay::Configuration | Replay::Activation)),
@@ -658,10 +708,7 @@ impl Handover {
                         "candidate request is not an exact replay of retained configuration".into(),
                     );
                 }
-                if !matches!(kind, Replay::Activation) {
-                    *self = Self::Active;
-                }
-                Ok(())
+                Ok(Self::Active)
             }
             _ => Err("non-negotiation work on candidate FM link".into()),
         }
@@ -670,8 +717,18 @@ impl Handover {
 
 impl Host {
     pub(super) async fn advance_handover(&mut self) {
+        if let Err(error) = self.try_handover().await {
+            self.fm_loss = Some(error);
+            self.handover = Handover::Blocked;
+            if let Some(link) = &self.fm {
+                link.retire();
+            }
+        }
+    }
+
+    async fn try_handover(&mut self) -> Result<()> {
         match &mut self.handover {
-            Handover::Requested(_, recovery) => {
+            Handover::Requested(_, recovery, grant) => {
                 let node = self.node.as_mut().expect("started Node");
                 // drive() can have just produced an old-session reply. Capture
                 // it before checking the adapter, not after changing owners.
@@ -680,7 +737,7 @@ impl Host {
                     || self.upload.is_pending()
                     || self.fm_incoming.is_some()
                 {
-                    return;
+                    return Ok(());
                 }
                 if let Some(pair) = &recovery.pending_build {
                     if self.config.node.identity.id == recovery.expected.primary_node_id {
@@ -695,7 +752,7 @@ impl Host {
                                     .is_some_and(|request| completed_build(remote, request))
                             })
                         }) {
-                            return;
+                            return Ok(());
                         }
                     }
                 }
@@ -709,39 +766,60 @@ impl Host {
                             c.stage == ra::ConfigurationStage::Secondary && c.error == 0
                         })
                     }) {
-                        return;
+                        return Ok(());
                     }
                 }
-                let Handover::Requested(successor, recovery) = std::mem::take(&mut self.handover)
+                if !grant.ready()? {
+                    return Ok(());
+                }
+                let Handover::Requested(successor, recovery, grant) =
+                    std::mem::take(&mut self.handover)
                 else {
                     unreachable!()
                 };
-                if let Err(error) = self.start_handover(successor, &recovery) {
-                    self.fm_loss = Some(error);
-                    self.handover = Handover::Blocked;
-                    if let Some(link) = self.fm.take() {
-                        link.retire();
-                    }
-                }
+                self.start_handover(successor, recovery, grant)?;
             }
-            Handover::Connecting(task, replay) if task.is_finished() => {
-                match task.await.map_err(err).and_then(|result| result) {
-                    Ok(link) => {
-                        self.fm = Some(link);
-                        self.fm_loss = None;
-                        self.handover = Handover::Negotiating(*replay);
-                    }
-                    Err(error) => {
-                        self.fm_loss = Some(error);
-                        self.handover = Handover::Blocked;
-                    }
+            Handover::Connecting(task, _, _) if task.is_finished() => {
+                let Handover::Connecting(task, replay, recovery) =
+                    std::mem::take(&mut self.handover)
+                else {
+                    unreachable!()
+                };
+                let (link, successor) = task.await.map_err(err)??;
+                self.fm = Some(link);
+                let node = self.node.as_mut().expect("started Node");
+                self.adapter.capture(node);
+                if !self.adapter.replies().is_empty() || self.upload.is_pending() {
+                    return Err("predecessor FM work appeared during connection".into());
                 }
+                if self.recovery_replay(&recovery)? != replay {
+                    return Err("local recovery evidence changed during FM connection".into());
+                }
+                let node = self.node.as_ref().expect("started Node");
+                let previous = node.fm_session();
+                let mut next = self.config.clone();
+                next.fm = successor;
+                let ingress = next.ingress()?;
+                let candidate = ra::FmSession {
+                    source: next.fm.identity.native()?,
+                    generation: next.generation()?.number,
+                };
+                let authority = self.authority.as_ref().ok_or("missing owner policy")?;
+                node.with_generation_state(|generations| {
+                    authority.authorize(&previous, candidate, generations)
+                })
+                .map_err(err)?;
+                self.ingress = ingress;
+                self.config.fm = next.fm;
+                self.fm_loss = None;
+                self.handover = Handover::Negotiating(replay);
             }
             _ => {}
         }
+        Ok(())
     }
 
-    fn start_handover(&mut self, successor: Fm, recovery: &Recovery) -> Result<()> {
+    fn recovery_replay(&self, recovery: &Recovery) -> Result<Replay> {
         let node = self.node.as_ref().expect("started Node");
         let snapshot = node.snapshot(self.config.partition_id()?.guid.0);
         let state = snapshot.committed.ok_or("missing stable replica")?;
@@ -865,50 +943,56 @@ impl Host {
         {
             return Err("FM recovery requires the quiescent committed membership".into());
         }
-        let previous = node.fm_session();
+        Ok(if build.is_some() {
+            Replay::Build
+        } else if activating {
+            Replay::Activation
+        } else {
+            Replay::Configuration
+        })
+    }
+
+    fn start_handover(
+        &mut self,
+        successor: Fm,
+        recovery: Box<Recovery>,
+        grant: Grant,
+    ) -> Result<()> {
+        let replay = self.recovery_replay(&recovery)?;
+        let node = self.node.as_ref().expect("started Node");
         let mut next = self.config.clone();
         next.fm = successor;
-        let candidate = ra::FmSession {
-            source: next.fm.identity.native()?,
-            generation: next.generation()?.number,
-        };
-        let authority = self.authority.as_ref().ok_or("missing owner policy")?;
-        node.with_generation_state(|generations| {
-            authority.authorize(&previous, candidate.clone(), generations)
-        })
-        .map_err(err)?;
+        let source = next.fm.identity.native()?;
         self.adapter.resume_fm_after_quiescence(node)?;
         let mut targets = Targets::new(
             next.node.identity.native()?,
             vec![Target::new(
-                candidate.source.clone(),
+                source.clone(),
                 wire::Role::Node,
                 Some(next.fm.address.into()),
                 next.generation()?,
             )?],
         )?
         .source_ip((*next.node.address.ip()).into());
-        self.ingress = next.ingress()?;
-        self.config.fm = next.fm;
         let old = self.fm.take();
         self.fm_loss = Some("negotiating successor FM".into());
-        let replay = if build.is_some() {
-            Replay::Build
-        } else if activating {
-            Replay::Activation
-        } else {
-            Replay::Configuration
-        };
         self.handover = Handover::Connecting(
             tokio::spawn(async move {
                 if let Some(old) = old {
                     old.close().await?;
                 }
-                targets
-                    .connect(&candidate.source, Instant::now() + Duration::from_secs(30))
-                    .await
+                let link = targets
+                    .connect(&source, Instant::now() + Duration::from_secs(30))
+                    .await?;
+                if let Err(error) = grant.read().await {
+                    link.retire();
+                    link.close().await?;
+                    return Err(error);
+                }
+                Ok((link, next.fm))
             }),
             replay,
+            recovery,
         );
         Ok(())
     }

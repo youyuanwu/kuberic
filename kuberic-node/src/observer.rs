@@ -8,7 +8,7 @@ use kube_runtime::watcher;
 use std::{future::Future, time::Duration};
 
 use kuberic_api::{validate_authority, FrozenCohort, KubericSet, NativeOwner};
-mod pairs;
+pub(crate) mod pairs;
 
 #[derive(Clone, Debug)]
 pub struct Observation {

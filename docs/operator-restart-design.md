@@ -467,6 +467,19 @@ Derive the permitted mode from the same validated authority: receipt-complete
 cleanup-only ownership does not authorize a new native FM session merely
 because its Kubernetes owner term changed.
 
+For disposable pairs, the [observer](../kuberic-node/src/observer/pairs.rs)
+captures the validated assignment, retirement evidence and native authority
+with each update. The Node checks a fresh parent read before connecting to a
+successor FM and again after connection, before granting negotiation. It
+also rechecks the local recovery state. A retained native frame does not
+advance negotiation or complete replay. Peer replacement checks the parent
+before fencing the predecessor and again before routing the new link.
+Revision and diagnostic text alone do not invalidate the assignment. During
+`Restoring`, the operator can republish the surviving Primary without
+changing the peer assignment. `Recovering` still requires the endpoint to
+be withdrawn. These reads are not on the ordinary replica or application
+write path.
+
 API failure, ambiguous authority, a different UID, regressive observations or
 unexplained higher native authority prevents new authorization. Keep retries
 bounded and surface the wait/failure. Do not reset the native fence, erase C/T
@@ -870,12 +883,14 @@ The [move-forward proposal](move-forward-proposal.md) sequences Kuberic-owned
 FM policy and durable reconciliation, treating these upstream contracts as
 explicit recovery gates rather than adopting fube's local FM manager.
 
-The current fube pin is `4c0f398bc6fcaf9cd787639ec08b7de24c1c156f`.
+The current fube pin is `691f1c308477750d0589c497587e455464fe698c`.
 It retains the authority extension in section 5.1 and adds
-[`ControlledNode`](../fube/docs/cluster/ExternalRaDispatch.md) for
-configured links. The [Kuberic integration](replica-manager/fube-replica-host.md)
-is planned, not enabled by the pin. Native generation/LFUM machinery
-remains separate from Kuberic's admission policy.
+[local supervision](../fube/docs/cluster/ExternalRaDispatch.md#local-supervision-after-attachment)
+and [exact FM reply matching](../fube/docs/cluster/ExternalRaDispatch.md#recovery-evidence)
+to `ControlledNode`. Kuberic still runs `Adapter`; the
+[runtime migration](replica-manager/fube-replica-host.md#migration-and-acceptance)
+must preserve the distinction between native generation/LFUM machinery
+and Kuberic's admission policy.
 The standalone runner's [documented scope](../fube/docs/cluster/ExternalFmContainerNode.md#ordinary-fm-lfum-status)
 explicitly does not make that startup recovery or production FM rebuild.
 Its [limits](../fube/docs/cluster/ExternalFmContainerNode.md#failure-behavior-and-limits)
@@ -895,9 +910,12 @@ and cross-session contracts below remain unchanged.
 
 Native control now uses the shared `furpc` session adapter; the former
 `fube-transport` crate is retired. This baseline also provides typed FM/Node
-intake, outbound clients and startup-inventory exchanges. Kuberic follows the
-supported bootstrap API without changing its FM authority or adding
-reconnect/restart support.
+intake, outbound clients and startup-inventory exchanges. The new
+[executor startup and restart APIs](replica-manager/fube-node-compatibility.md#what-the-new-pin-covers)
+are opt-in. Kuberic still uses `bootstrap_fresh` with an empty inventory
+and a volatile store. It does not load a previous Pod's RA state or run a
+second manager. [Live successor negotiation](replica-manager/fube-node-compatibility.md#successor-generation-negotiation)
+remains distinct from startup reporting.
 
 The shared logical-target layer now supports connection reacquisition and
 explicit incarnation replacement, and the local cluster has manual NodeDown,

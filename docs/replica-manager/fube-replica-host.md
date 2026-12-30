@@ -2,10 +2,12 @@
 
 [Dispatch decisions](#dispatch-decisions) | [Node integration guide](fube-node-api.md) | [Migration](#migration-and-acceptance)
 
-**Status: upstream API available; Kuberic migration planned.**
+**Status: upstream APIs available; Kuberic migration and qualification pending.**
 [youyuanwu/fube#135](https://github.com/youyuanwu/fube/pull/135) introduced
-`fube_node::control::ControlledNode`, pinned here at
-`4c0f398bc6fcaf9cd787639ec08b7de24c1c156f`. Kuberic still uses
+`fube_node::control::ControlledNode`. [youyuanwu/fube#138](https://github.com/youyuanwu/fube/pull/138),
+pinned at `691f1c308477750d0589c497587e455464fe698c`, added the
+[lifecycle, reply and failure-fencing APIs](fube-node-compatibility.md#what-the-new-pin-covers).
+Kuberic still uses
 [`Adapter`](../../kuberic-node/src/lib.rs#L557-L627). Updating the pin
 does not switch dispatchers or enable additional recovery cases.
 
@@ -79,8 +81,8 @@ the receiver still wants the result.
 
 **A completed copy is not a drained transport.** The configured profile
 [requires empty reply queues at initial drain](../../fube/docs/cluster/ExternalRaDispatch.md#initial-drain-and-installation-predicates).
-The [build path](../../fube/crates/libs/fube-ra/src/peer.rs#L735-L769)
-can [regenerate success on an exact retry](../../fube/crates/libs/fube-ra/tests/entity.rs#L14708-L14789)
+The [build path](../../fube/crates/libs/fube-ra/src/peer.rs#L889-L927)
+can [regenerate success on an exact retry](../../fube/crates/libs/fube-ra/tests/entity.rs#L15686-L15767)
 without another completed copy, but rejects a changed request for the
 same lifetime. This proves neither active-copy takeover nor a need to
 add session tags to every RA effect. Review one-way loss and retry
@@ -221,11 +223,13 @@ authority, promotion or Pod replacement. The following work is downstream:
    [owner-driven loop](fube-node-api.md#drive-loop). Never run both owners.
 2. **Routing and replacement.** Register exact bindings, preserve retained
    input and test stale identities, capacity refusal and partial rebinds.
-3. **FM recovery.** Revalidate the parent after waits, preserve Kuberic's
-   recovery probe and exact replay checks, and test grant revocation.
-4. **Diagnostics and shutdown.** Resolve the [observation gaps](fube-node-api.md#diagnostics-and-shutdown)
-   without weakening result matching or physical cleanup evidence.
-5. **Qualification.** Run [process and KinD journeys](validation.md) for
+3. **FM recovery.** Carry the existing parent rechecks across the new drain
+   and rebind boundaries. Preserve Kuberic's recovery probe, exact replay
+   checks and retained-input semantics, and test grant revocation.
+4. **Diagnostics and shutdown.** Use the [pinned lifecycle and reply APIs](fube-node-compatibility.md).
+   Account for buffered receipts, fence failed pairs against queued host
+   replacement and distinguish retryable executor close from failure.
+5. **Qualification.** Run the [downstream acceptance gate](fube-node-compatibility.md#downstream-acceptance-gate) for
    bootstrap, Primary and Secondary loss, replacement, restart and teardown.
    Preserve completed build, promotion and admission replay, and activation
    continuation on both original and promoted Primaries. Active copy,

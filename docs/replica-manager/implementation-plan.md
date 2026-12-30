@@ -273,7 +273,9 @@ receipts but does not establish the originating session of delayed RA
 results. Do not discard or retarget the queue.
 
 **Next: integrate `ControlledNode` in Kuberic.** The pin is now
-`4c0f398bc6fcaf9cd787639ec08b7de24c1c156f` ([youyuanwu/fube#135](https://github.com/youyuanwu/fube/pull/135)).
+`691f1c308477750d0589c497587e455464fe698c` ([youyuanwu/fube#138](https://github.com/youyuanwu/fube/pull/138)).
+The [compatibility audit](fube-node-compatibility.md) maps the current
+host to the merged APIs and identifies the remaining downstream work.
 The [dispatch decisions](fube-replica-host.md#dispatch-decisions) are
 settled for configured links. Follow the [migration sequence](fube-replica-host.md#migration-and-acceptance)
 and [API guide](fube-node-api.md). Qualify the existing three-Node

@@ -714,20 +714,31 @@ impl Host {
                 }
             }
             if let Some(mut incoming) = self.fm_incoming.take() {
-                if self.handover.negotiating() {
-                    if let Err(reason) = self.handover.admit(node, &incoming, &self.config) {
-                        self.fm_loss = Some(reason);
-                        link.retire();
-                        return Ok(());
+                let transition = if self.handover.negotiating() {
+                    match self.handover.transition(node, &incoming, &self.config) {
+                        Ok(next) => Some(next),
+                        Err(reason) => {
+                            self.fm_loss = Some(reason);
+                            link.retire();
+                            return Ok(());
+                        }
                     }
-                }
+                } else {
+                    None
+                };
                 if !stopping {
-                    if let Some(admission) =
-                        self.ingress.generation(node, link, &mut incoming).await?
+                    if let Some(admission) = self
+                        .handover
+                        .generation(&self.ingress, node, link, &mut incoming)
+                        .await?
                     {
                         match admission {
                             Admission::Retained => self.fm_incoming = Some(incoming),
-                            Admission::Submitted(_) => {}
+                            Admission::Submitted(_) => {
+                                if let Some(next) = transition {
+                                    self.handover = next;
+                                }
+                            }
                         }
                         return Ok(());
                     }
@@ -743,7 +754,9 @@ impl Host {
                             handover::Handover::Replay(handover::Replay::Activation)
                         ) {
                             self.activation_replays = self.activation_replays.saturating_add(1);
-                            self.handover = handover::Handover::Active;
+                        }
+                        if let Some(next) = transition {
+                            self.handover = next;
                         }
                         if incoming.action()? == "AddReplica" {
                             self.add_replica_submissions =
@@ -880,6 +893,7 @@ impl Host {
             .fm
             .iter()
             .chain(self.peers.iter().filter_map(|peer| peer.link.as_ref()))
+            .chain(self.replacement.candidate.iter())
         {
             link.retire();
             if let Err(error) = link.closed(deadline).await {
@@ -1019,9 +1033,12 @@ async fn run_inner(
         }
     }
     drop(authority);
-    if let handover::Handover::Connecting(task, _) = &mut owner.handover {
+    if let handover::Handover::Connecting(task, _, _) = &mut owner.handover {
         task.abort();
-        let _ = task.await;
+        if let Ok(Ok((link, _))) = task.await {
+            link.retire();
+            owner.fm = Some(link);
+        }
     }
     if let Err(error) = owner.status("stopping", None) {
         owner.fail(error);
