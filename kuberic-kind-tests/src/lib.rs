@@ -7,6 +7,21 @@ pub mod driver;
 pub mod host;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum CatchupCut {
+    Install,
+    Quorum,
+}
+
+impl CatchupCut {
+    fn argument(self) -> &'static str {
+        match self {
+            Self::Install => "install",
+            Self::Quorum => "quorum",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum ConfigurationCut {
     Removal,
     Promotion,
@@ -53,6 +68,7 @@ pub enum Scenario {
     LateRemovalFmRestart,
     PendingPromotionFmRestart,
     ActivePromotionFmRestart,
+    CatchupFmRestart(CatchupCut),
     LatePromotionFmRestart,
     RemovedPrimaryFmRestart,
     BuildFmRestart,
@@ -134,6 +150,7 @@ impl Scenario {
     fn promotion_barrier(self) -> Option<driver::Barrier> {
         match self {
             Self::ActivePromotionFmRestart => Some(driver::Barrier::Promotion),
+            Self::CatchupFmRestart(cut) => Some(driver::Barrier::Catchup(cut)),
             Self::LatePromotionFmRestart => Some(driver::Barrier::CurrentConfiguration),
             _ => None,
         }
@@ -170,6 +187,7 @@ impl Scenario {
             Self::RemovedPrimaryFmRestart
             | Self::PendingPromotionFmRestart
             | Self::ActivePromotionFmRestart
+            | Self::CatchupFmRestart(_)
             | Self::LatePromotionFmRestart => Some(1),
             _ => None,
         }
@@ -220,6 +238,8 @@ impl Scenario {
             Self::LateRemovalFmRestart => "late-removal-fm-restart",
             Self::PendingPromotionFmRestart => "pending-promotion-fm-restart",
             Self::ActivePromotionFmRestart => "active-promotion-fm-restart",
+            Self::CatchupFmRestart(CatchupCut::Install) => "catchup-install-fm-restart",
+            Self::CatchupFmRestart(CatchupCut::Quorum) => "catchup-quorum-fm-restart",
             Self::LatePromotionFmRestart => "late-promotion-fm-restart",
             Self::RemovedPrimaryFmRestart => "removed-primary-fm-restart",
             Self::BuildFmRestart => "build-fm-restart",

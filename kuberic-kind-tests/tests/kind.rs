@@ -1,6 +1,6 @@
 #![cfg(target_os = "linux")]
 
-use kuberic_kind_tests::{host::Cluster, ConfigurationCut, Scenario};
+use kuberic_kind_tests::{host::Cluster, CatchupCut, ConfigurationCut, Scenario};
 
 #[test]
 #[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
@@ -185,6 +185,24 @@ fn active_promotion_fm_restart_refuses_an_unfinished_primary_role_change() {
     Cluster::from_env()
         .unwrap()
         .scenario(Scenario::ActivePromotionFmRestart)
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn catchup_install_fm_restart_refuses_promotion_before_replica_set_installation() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::CatchupFmRestart(CatchupCut::Install))
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn catchup_quorum_fm_restart_refuses_promotion_while_waiting_for_quorum() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::CatchupFmRestart(CatchupCut::Quorum))
         .unwrap();
 }
 

@@ -282,6 +282,23 @@ grants reads but reports `ReconfigurationPending` for writes. The old
 Primary is verifiably dead. Reading the last acknowledged value here
 does not establish read safety during a partition or after supersession.
 
+### Interrupted promotion catch-up
+
+The RA still reports `Catchup` after the application has opened the
+Primary listener. The [runtime](../../fube/crates/libs/fube-runtime/src/stateful_reconfiguration.rs)
+must install the catch-up replica set and wait for write quorum before
+returning the result to the RA. An endpoint and two election samples
+are not evidence that either step finished.
+
+The [two catch-up cases](../../kuberic-kind-tests/README.md#restart-during-promotion-catch-up)
+stop the FM separately during installation and during the quorum wait.
+The listener rejects both direct reads and writes while the callback is
+held. After release, the candidate reaches `Deactivate` and serves the
+last acknowledged value, but writes still fail. Neither survivor has a
+completed swap to replay. Keep both on the old generation, with routing
+disabled and the original pending loss intact. This does not qualify
+an FM exit that starts during `Deactivate` itself.
+
 ### Late promotion with an unsent reply
 
 At `End` the surviving Secondary has finished activation. The candidate

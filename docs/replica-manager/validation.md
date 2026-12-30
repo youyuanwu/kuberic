@@ -172,6 +172,12 @@ in the current fixed-Node profile or evidence that an RA store is required.
   The candidate serves the acknowledged value directly but rejects a
   write. The Service stays disabled and the parent retains the original
   loss, three voters and failed Pod.
+- [x] **FM exit during promotion catch-up (refusal only):**
+  [KinD](../../kuberic-kind-tests/README.md#restart-during-promotion-catch-up)
+  holds replica-set installation and the quorum wait separately. Require
+  an open listener that refuses reads and writes, followed by read-only
+  access at `Deactivate`. Preserve both original progress samples and
+  generation-one sessions without another election or allocation.
 - [x] **FM exit during the final promotion callback (refusal only):**
   [KinD](../../kuberic-kind-tests/README.md#restart-during-the-final-promotion-callback)
   holds `End` after peer activation. The candidate refuses writes until
@@ -382,6 +388,7 @@ a successful availability test.
 | B.1 loses volatile state after A.1+B.1 acknowledge X; A.1 then disappears | B.2+C.1 must not elect a Primary or claim X survived. |
 | FM dies after promotion, before C is committed | Recover the exact result from original participants or block. A role label alone is insufficient. |
 | FM dies during the candidate's Primary callback | Block without a completed swap. Check direct access separately from Service routing; a successful read is not write authority. |
+| FM dies during catch-up installation or quorum wait | Reject takeover despite the open listener. Verify direct reads become available only after catch-up and writes stay blocked. |
 | FM dies after peer activation, during the final configuration callback | Keep the unsent swap result and original loss. A blocked FM can coexist with a writable native Primary. |
 | One pair dies and FM restarts before repair | Fence old FM sessions, account for the absent binding and resume with original survivors or block. No dependency on a dead RA's ACK. |
 | Coordinator dies during demotion, GetLSN, catch-up, deactivation, activation or final reply | Test each stage separately, then with FM restart. No rollback to C, blind epoch advance or reuse of a lost vote. |

@@ -35,6 +35,7 @@ are deleted. The [replacement loss](#replacement-loss-during-copy),
 [late removal](#restart-during-the-final-secondary-removal-callback),
 [active-copy](#restart-during-active-copy),
 [role change](#restart-during-primary-role-change),
+[promotion catch-up](#restart-during-promotion-catch-up),
 [late promotion](#restart-during-the-final-promotion-callback) and
 [late admission](#restart-during-the-final-admission-callback) refusal tests
 retain their blocked sets until the owned cluster is deleted.
@@ -230,6 +231,25 @@ retained. Once the candidate reaches `Deactivate`, a direct Pod read must
 return the acknowledged value with `write=ReconfigurationPending`. A
 direct write must return `ERR NotPrimary` and leave the next read unchanged.
 Do not remove finalizers to simulate successful teardown.
+
+## Restart during promotion catch-up
+
+`catchup_install_fm_restart` holds the candidate's replicator just before
+installing its catch-up configuration. `catchup_quorum_fm_restart` lets
+installation finish and holds the subsequent wait for write quorum.
+Both callbacks are inside the RA's `Catchup` stage, after the application
+has opened its Primary listener. Neither is a completed promotion.
+
+The driver probes that listener directly while the callback is held.
+Both reads and writes must return `ERR NotPrimary`. Release only after
+the original FM disconnects and the candidate refuses handover. At
+`Deactivate` the last acknowledged value must be readable, but a write
+must still fail. Check the original election progress, survivor processes,
+failed Pod and pending loss as in the Primary role-change case.
+
+```sh
+cargo test --locked -p kuberic-kind-tests --test kind catchup_ -- --ignored --test-threads=2
+```
 
 ## Restart during the final promotion callback
 

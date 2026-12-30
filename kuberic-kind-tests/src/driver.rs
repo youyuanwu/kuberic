@@ -16,7 +16,7 @@ use tokio::{
     time::Instant,
 };
 
-use crate::{ConfigurationCut, Scenario};
+use crate::{CatchupCut, ConfigurationCut, Scenario};
 
 const BUDGET: Duration = Duration::from_secs(180);
 pub const COPY_CONTROL_ROOT: &str = "/run/fube/qualification";
@@ -126,6 +126,7 @@ pub enum Barrier {
     ConfigurationReplay(ConfigurationCut),
     Activation,
     Promotion,
+    Catchup(CatchupCut),
     CurrentConfiguration,
     Admission,
     Removal,
@@ -175,10 +176,15 @@ pub fn copy_barrier(
     let activation = barrier == Barrier::Activation;
     let admission = barrier == Barrier::Admission;
     let removal = barrier == Barrier::Removal;
-    let promotion = matches!(barrier, Barrier::Promotion | Barrier::CurrentConfiguration);
+    let promotion = matches!(
+        barrier,
+        Barrier::Promotion | Barrier::Catchup(_) | Barrier::CurrentConfiguration
+    );
     if removal || admission || promotion || (activation && config.node.identity.instance == 2) {
         let (name, stage) = match barrier {
             Barrier::Promotion => ("local-primary-role", "Catchup"),
+            Barrier::Catchup(CatchupCut::Install) => ("local-catchup-install", "Catchup"),
+            Barrier::Catchup(CatchupCut::Quorum) => ("local-catchup", "Catchup"),
             Barrier::CurrentConfiguration | Barrier::Admission | Barrier::Removal => {
                 ("local-current-configuration", "End")
             }
@@ -190,6 +196,7 @@ pub fn copy_barrier(
         let gate = work.join(format!("{name}.block"));
         let held = work.join(format!("{name}.held"));
         let released = work.join(format!("{name}.release"));
+        let installed = work.join("local-catchup-install.installed");
         ensure!(
             cohort.allocation.spec.disposable_pairs
                 && if removal {
@@ -228,6 +235,7 @@ pub fn copy_barrier(
                         && status["primary_swap_stage"].is_null()
                 }) && !gate.exists()
                     && !held.exists()
+                    && (barrier != Barrier::Catchup(CatchupCut::Install) || !installed.exists())
                     && !released.exists(),
                 "not the original role before transition: {status}"
             );
@@ -236,6 +244,7 @@ pub fn copy_barrier(
             ensure!(
                 held.exists()
                     && !released.exists()
+                    && (barrier != Barrier::Catchup(CatchupCut::Install) || !installed.exists())
                     && status["fm_connected"] == connected_release
                     && status["fm_instance"] == 1
                     && if promotion {
@@ -252,6 +261,7 @@ pub fn copy_barrier(
             "event": "copy_barrier", "set_uid": cohort.allocation.resource_uid,
             "pod_uid": cohort.bindings[node_index].pod_uid, "node_index": node_index,
             "held": held.exists() && !released.exists(), "status": status,
+            "installed": installed.exists(),
         }));
     }
     if cohort.allocation.spec.disposable_pairs {

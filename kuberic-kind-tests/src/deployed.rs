@@ -938,7 +938,17 @@ pub async fn run(scenario: Scenario) -> Result<()> {
     Ok(())
 }
 
-async fn candidate_access(cohort: &kuberic_operator::FrozenCohort, writable: bool) -> Result<()> {
+#[derive(PartialEq, Eq)]
+enum CandidateAccess {
+    CatchingUp,
+    ReadOnly,
+    Writable,
+}
+
+async fn candidate_access(
+    cohort: &kuberic_operator::FrozenCohort,
+    access: CandidateAccess,
+) -> Result<()> {
     // Bypass the disabled Service. Native access can change without an FM reply.
     let candidate = format!(
         "{}:{}",
@@ -947,24 +957,29 @@ async fn candidate_access(cohort: &kuberic_operator::FrozenCohort, writable: boo
     let read = application(&candidate, "read").await?;
     let write = application(&candidate, "write-more").await?;
     let after = application(&candidate, "read").await?;
+    let readable = read.starts_with("OK role=Primary epoch=1:8589934595 read=Granted ")
+        && read.trim_end().ends_with("value=acknowledged");
     ensure!(
-        read.starts_with("OK role=Primary epoch=1:8589934595 read=Granted ")
-            && read.trim_end().ends_with("value=acknowledged")
-            && if writable {
-                read.contains("write=Granted ")
+        match access {
+            CandidateAccess::CatchingUp =>
+                read.trim() == "ERR NotPrimary" && write.trim() == "ERR NotPrimary" && after == read,
+            CandidateAccess::Writable =>
+                readable
+                    && read.contains("write=Granted ")
                     && write.starts_with(
                         "OK role=Primary epoch=1:8589934595 read=Granted write=Granted ",
                     )
                     && write.trim_end().ends_with("committed=2 value=continued")
-                    && after == write
-            } else {
-                read.contains("write=ReconfigurationPending ")
+                    && after == write,
+            CandidateAccess::ReadOnly =>
+                readable
+                    && read.contains("write=ReconfigurationPending ")
                     && write.trim() == "ERR NotPrimary"
-                    && after == read
-            },
+                    && after == read,
+        },
         "unexpected candidate access: {read:?}; {write:?}; {after:?}"
     );
-    if writable {
+    if access == CandidateAccess::Writable {
         let state: serde_json::Value =
             serde_json::from_str(&application(&candidate, "state").await?)?;
         let peers = state["peers"]
@@ -1190,7 +1205,15 @@ async fn interrupted_repair(
                             "unexpected recovery refusal: {status:?}"
                         );
                         if promotion {
-                            candidate_access(&cohort, late).await?;
+                            candidate_access(
+                                &cohort,
+                                if late {
+                                    CandidateAccess::Writable
+                                } else {
+                                    CandidateAccess::ReadOnly
+                                },
+                            )
+                            .await?;
                         } else if let Some(primary) = scenario.final_update_primary() {
                             configuration_access(&cohort, primary, scenario.removed_slot(), false)
                                 .await?;
@@ -1211,8 +1234,10 @@ async fn interrupted_repair(
                         return Ok(());
                     }
                     if !recovering {
-                        if late {
-                            candidate_access(&cohort, false).await?;
+                        if matches!(scenario, Scenario::CatchupFmRestart(_)) {
+                            candidate_access(&cohort, CandidateAccess::CatchingUp).await?;
+                        } else if late {
+                            candidate_access(&cohort, CandidateAccess::ReadOnly).await?;
                         }
                         let event = if let Some(primary) = scenario.final_update_primary() {
                             configuration_access(&cohort, primary, scenario.removed_slot(), true)

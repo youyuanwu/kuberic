@@ -1,7 +1,7 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use kube::CustomResourceExt;
-use kuberic_kind_tests::{driver, host::Cluster, ConfigurationCut, Scenario};
+use kuberic_kind_tests::{driver, host::Cluster, CatchupCut, ConfigurationCut, Scenario};
 
 #[derive(Parser)]
 struct Arguments {
@@ -46,6 +46,8 @@ enum Operation {
             conflicts_with = "active_promotion"
         )]
         late_promotion: bool,
+        #[arg(long, value_enum, requires = "pending_promotion", conflicts_with_all = ["active_promotion", "late_promotion"])]
+        catchup: Option<CatchupCut>,
         #[arg(long, requires = "disposable_pairs", conflicts_with_all = ["healthy_fm_restart", "after_secondary_removal", "after_primary_removal"])]
         admission_restart: bool,
         #[arg(long, requires = "admission_restart", conflicts_with = "activation_restart", value_parser = ["original", "promoted"])]
@@ -114,6 +116,8 @@ enum Operation {
         node_index: usize,
     },
     CopyBarrier {
+        #[arg(long, value_enum, conflicts_with_all = ["activation", "promotion", "current_configuration", "admission", "removal", "build_replay", "configuration_replay"])]
+        catchup: Option<CatchupCut>,
         #[arg(long, value_enum, conflicts_with_all = ["activation", "promotion", "current_configuration", "admission", "removal", "build_replay"])]
         configuration_replay: Option<ConfigurationCut>,
         #[arg(long, conflicts_with_all = ["activation", "promotion", "current_configuration", "admission", "removal"])]
@@ -168,6 +172,7 @@ async fn main() -> Result<()> {
             pending_promotion,
             active_promotion,
             late_promotion,
+            catchup,
             admission_restart,
             late_admission,
             activation_restart,
@@ -204,6 +209,8 @@ async fn main() -> Result<()> {
                 Scenario::LateAdmissionFmRestart
             } else if admission_restart {
                 Scenario::AdmissionFmRestart
+            } else if let Some(cut) = catchup {
+                Scenario::CatchupFmRestart(cut)
             } else if late_promotion {
                 Scenario::LatePromotionFmRestart
             } else if active_promotion {
@@ -273,6 +280,7 @@ async fn main() -> Result<()> {
             );
         }
         Operation::CopyBarrier {
+            catchup,
             configuration_replay,
             build_replay,
             removal,
@@ -292,7 +300,9 @@ async fn main() -> Result<()> {
                     node_index,
                     hold,
                     release,
-                    if let Some(cut) = configuration_replay {
+                    if let Some(cut) = catchup {
+                        driver::Barrier::Catchup(cut)
+                    } else if let Some(cut) = configuration_replay {
                         driver::Barrier::ConfigurationReplay(cut)
                     } else if build_replay {
                         driver::Barrier::BuildReplay

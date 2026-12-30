@@ -13,7 +13,7 @@ use anyhow::{bail, ensure, Context, Result};
 use kube::{CustomResourceExt, ResourceExt};
 use serde_json::{json, Value};
 
-use crate::{driver::Barrier, ConfigurationCut, Scenario};
+use crate::{driver::Barrier, CatchupCut, ConfigurationCut, Scenario};
 
 #[derive(Clone, Debug)]
 pub struct Cluster {
@@ -1159,6 +1159,21 @@ impl Cluster {
             }
             if let Some(slot) = missing {
                 self.retained_pair(namespace, &cohort, slot)?;
+                if let Scenario::CatchupFmRestart(cut) = scenario {
+                    let report = self.repair_barrier(
+                        namespace,
+                        &cohort,
+                        0,
+                        false,
+                        false,
+                        Barrier::Catchup(cut),
+                    )?;
+                    ensure!(
+                        report["held"] == false
+                            && (cut != CatchupCut::Install || report["installed"] == true),
+                        "catch-up did not finish after release: {report}"
+                    );
+                }
                 return Ok(());
             }
             let report = self.copy_barrier(namespace, &cohort, 1, false, false)?;
@@ -1527,7 +1542,16 @@ impl Cluster {
                                             )
                                 } else if generation == 1 {
                                     status["primary_swap_stage"] == "Catchup"
-                                        && status["service_endpoint"] == ""
+                                        && if matches!(barrier, Barrier::Catchup(_)) {
+                                            status["service_endpoint"]
+                                                == format!(
+                                                    "{}:{}",
+                                                    cohort.bindings[index].ip,
+                                                    cohort.allocation.spec.client_port
+                                                )
+                                        } else {
+                                            status["service_endpoint"] == ""
+                                        }
                                 } else {
                                     status["primary_swap_stage"] == "Deactivate"
                                         && status["control_error"]
@@ -2200,6 +2224,7 @@ impl Cluster {
             }
             Barrier::Activation => arguments.push("--activation"),
             Barrier::Promotion => arguments.push("--promotion"),
+            Barrier::Catchup(cut) => arguments.extend(["--catchup", cut.argument()]),
             Barrier::CurrentConfiguration => arguments.push("--current-configuration"),
             Barrier::Admission => arguments.push("--admission"),
             Barrier::Removal => arguments.push("--removal"),
@@ -2493,6 +2518,14 @@ fn scenario_resources(
             "--pending-promotion",
             "--active-promotion",
         ],
+        Scenario::CatchupFmRestart(cut) => vec![
+            "run",
+            "--disposable-pairs",
+            "--after-primary-removal",
+            "--pending-promotion",
+            "--catchup",
+            cut.argument(),
+        ],
         Scenario::LatePromotionFmRestart => vec![
             "run",
             "--disposable-pairs",
@@ -2681,6 +2714,7 @@ fn scenario_resources(
                         Scenario::PendingRemovalFmRestart | Scenario::LateRemovalFmRestart =>
                             "--experimental-pending-removal-restart",
                         Scenario::PendingPromotionFmRestart
+                        | Scenario::CatchupFmRestart(_)
                         | Scenario::LatePromotionFmRestart
                         | Scenario::ActivePromotionFmRestart =>
                             "--experimental-pending-promotion-restart",
