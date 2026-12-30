@@ -59,6 +59,7 @@ adds real-cluster qualification for behavior the local fixtures cannot prove.
 | Who writes the CRD, and what must survive? | [FM authority and commit points](authority.md) |
 | Which RA actions should Kuberic control? | [ControlledNode integration design](fube-replica-host.md) |
 | How will the Kuberic Node drive native dispatch? | [API and migration guide](fube-node-api.md) |
+| What must fube expose before switching the runtime? | [Compatibility audit and consolidated upstream proposal](fube-node-compatibility.md) |
 | Can a new RA reconstruct its state from the CRD? | [RA field inventory, cold start and replacement](reconstruction.md) |
 | What if the FM or coordinating RA dies during a transition? | [Reconfiguration and recovery](reconfiguration.md) |
 | What would demonstrate that this works? | [Failure scenarios and adoption gates](validation.md) |

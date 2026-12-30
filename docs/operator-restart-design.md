@@ -883,8 +883,8 @@ The [move-forward proposal](move-forward-proposal.md) sequences Kuberic-owned
 FM policy and durable reconciliation, treating these upstream contracts as
 explicit recovery gates rather than adopting fube's local FM manager.
 
-The current fube pin is `4c0f398bc6fcaf9cd787639ec08b7de24c1c156f`.
-It retains the authority extension in section 5.1 and adds
+The current fube pin is `845913aa346461f22206506dc9880cf49323aa16`.
+It retains the authority extension in section 5.1 and
 [`ControlledNode`](../fube/docs/cluster/ExternalRaDispatch.md) for
 configured links. The [Kuberic integration](replica-manager/fube-replica-host.md)
 is planned, not enabled by the pin. Native generation/LFUM machinery
@@ -908,9 +908,12 @@ and cross-session contracts below remain unchanged.
 
 Native control now uses the shared `furpc` session adapter; the former
 `fube-transport` crate is retired. This baseline also provides typed FM/Node
-intake, outbound clients and startup-inventory exchanges. Kuberic follows the
-supported bootstrap API without changing its FM authority or adding
-reconnect/restart support.
+intake, outbound clients and startup-inventory exchanges. The new
+[executor startup and restart APIs](replica-manager/fube-node-compatibility.md#what-the-new-pin-covers)
+are opt-in. Kuberic still uses `bootstrap_fresh` with an empty inventory
+and a volatile store. It does not load a previous Pod's RA state or run a
+second manager. [Live successor negotiation](replica-manager/fube-node-compatibility.md#successor-generation-negotiation)
+remains distinct from startup reporting.
 
 The shared logical-target layer now supports connection reacquisition and
 explicit incarnation replacement, and the local cluster has manual NodeDown,

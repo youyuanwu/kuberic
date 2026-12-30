@@ -96,6 +96,11 @@ does not exercise this case.
 These are integration gaps relative to the proposed profile, not regressions
 in the current fixed-Node profile or evidence that an RA store is required.
 
+- [ ] **ControlledNode adoption:** the [call-site audit and upstream proposal](fube-node-compatibility.md)
+  maps the current `845913a` APIs and records historical probes at `4c0f398`. Require
+  attach-first startup, exact reply matching with buffered-receipt checks,
+  an irreversible failure fence and typed executor close before retiring
+  `Adapter`. The results below are not evidence of parity with the new owner.
 - [x] **Standalone FM:** isolate loss to one pair from stable membership.
   [State tests](../../kuberic-tests/tests/reconciliation.rs) permute report,
   EOF and termination. [Wire tests](../../kuberic-tests/tests/wire.rs) lose
@@ -282,7 +287,7 @@ original Kuberic experiments, not the new owner's capabilities.
 | Backlog | `capture` takes a receipt batch only when both reply queues are empty. [`execution_quiescent`](../../fube/crates/libs/fube-node/src/local.rs) does not check buffered command or effect receipts. | Check the Node's undrained receipts as well as the adapter. Preserve every ordinary `fm_quiescent` condition except for the one verified reply. Reject additional work without changing either queue. |
 | Fence | [Authorizing a successor](../../kuberic-node/src/authority.rs) permits generation negotiation; the control source changes on generation update. [Pair observation](../../kuberic-node/src/observer/pairs.rs) delivers a one-time owner notification. | Stop old ingress, drain any held inbound request and LFUM work, then recheck the same live successor, owner, C/T and assignment after a bounded wait. A cached notification is not a renewable grant. |
 
-**Current pin (`4c0f398`).** The [controlled owner](fube-node-api.md)
+**Current pin (`845913a`).** The [controlled owner](fube-node-api.md)
 accounts for undrained receipts, holds writes across cancelled waits and
 requires confirmed predecessor closure. It does not expose request-to-link
 provenance or a retirement operation. Its [two-Node tests](../../fube/docs/cluster/ExternalRaDispatch.md#implementation-and-acceptance)
@@ -309,6 +314,14 @@ match both `queued_configuration_replies` and `queued_failover_replies`;
 do not add those counts. This does **not** prove the
 original request's transport provenance, an empty hidden backlog, or
 current parent authority. It is never read by the recovery decision.
+
+**Controlled migration gate.** Withhold the first FM reply while another
+arrives. The second can remain in the Node even when only one action is
+visible. Suppress the stamp if either receipt count is nonzero, including
+when a backlog appears after capture. Revoke a lost FM binding before
+`advance` and verify that valid offline build, promotion and configuration
+results keep their original action IDs through refusal. Test an obsolete
+head separately; its retirement while active is not a delivery receipt.
 
 **If explicit retirement is still needed after the dispatch review,**
 start with a build-only operation inside the adapter. Test a second
