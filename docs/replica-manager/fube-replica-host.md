@@ -2,13 +2,12 @@
 
 [Dispatch decisions](#dispatch-decisions) | [Node integration guide](fube-node-api.md) | [Migration](#migration-and-acceptance)
 
-**Status: upstream dispatch available; [compatibility gaps](fube-node-compatibility.md) block the runtime switch.**
+**Status: upstream APIs available; Kuberic migration and qualification pending.**
 [youyuanwu/fube#135](https://github.com/youyuanwu/fube/pull/135) introduced
-`fube_node::control::ControlledNode`. The current pin is
-`845913aa346461f22206506dc9880cf49323aa16`
-([youyuanwu/fube#137](https://github.com/youyuanwu/fube/pull/137)).
-Its [new RA APIs](fube-node-compatibility.md#what-the-new-pin-covers)
-do not change the public `ControlledNode` surface. Kuberic still uses
+`fube_node::control::ControlledNode`. [youyuanwu/fube#138](https://github.com/youyuanwu/fube/pull/138),
+pinned at `691f1c308477750d0589c497587e455464fe698c`, added the
+[lifecycle, reply and failure-fencing APIs](fube-node-compatibility.md#what-the-new-pin-covers).
+Kuberic still uses
 [`Adapter`](../../kuberic-node/src/lib.rs#L557-L627). Updating the pin
 does not switch dispatchers or enable additional recovery cases.
 
@@ -227,10 +226,10 @@ authority, promotion or Pod replacement. The following work is downstream:
 3. **FM recovery.** Carry the existing parent rechecks across the new drain
    and rebind boundaries. Preserve Kuberic's recovery probe, exact replay
    checks and retained-input semantics, and test grant revocation.
-4. **Diagnostics and shutdown.** Use the [proposed lifecycle and reply APIs](fube-node-compatibility.md).
+4. **Diagnostics and shutdown.** Use the [pinned lifecycle and reply APIs](fube-node-compatibility.md).
    Account for buffered receipts, fence failed pairs against queued host
    replacement and distinguish retryable executor close from failure.
-5. **Qualification.** Run [process and KinD journeys](validation.md) for
+5. **Qualification.** Run the [downstream acceptance gate](fube-node-compatibility.md#downstream-acceptance-gate) for
    bootstrap, Primary and Secondary loss, replacement, restart and teardown.
    Preserve completed build, promotion and admission replay, and activation
    continuation on both original and promoted Primaries. Active copy,

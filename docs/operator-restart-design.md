@@ -883,12 +883,14 @@ The [move-forward proposal](move-forward-proposal.md) sequences Kuberic-owned
 FM policy and durable reconciliation, treating these upstream contracts as
 explicit recovery gates rather than adopting fube's local FM manager.
 
-The current fube pin is `845913aa346461f22206506dc9880cf49323aa16`.
-It retains the authority extension in section 5.1 and
-[`ControlledNode`](../fube/docs/cluster/ExternalRaDispatch.md) for
-configured links. The [Kuberic integration](replica-manager/fube-replica-host.md)
-is planned, not enabled by the pin. Native generation/LFUM machinery
-remains separate from Kuberic's admission policy.
+The current fube pin is `691f1c308477750d0589c497587e455464fe698c`.
+It retains the authority extension in section 5.1 and adds
+[local supervision](../fube/docs/cluster/ExternalRaDispatch.md#local-supervision-after-attachment)
+and [exact FM reply matching](../fube/docs/cluster/ExternalRaDispatch.md#recovery-evidence)
+to `ControlledNode`. Kuberic still runs `Adapter`; the
+[runtime migration](replica-manager/fube-replica-host.md#migration-and-acceptance)
+must preserve the distinction between native generation/LFUM machinery
+and Kuberic's admission policy.
 The standalone runner's [documented scope](../fube/docs/cluster/ExternalFmContainerNode.md#ordinary-fm-lfum-status)
 explicitly does not make that startup recovery or production FM rebuild.
 Its [limits](../fube/docs/cluster/ExternalFmContainerNode.md#failure-behavior-and-limits)

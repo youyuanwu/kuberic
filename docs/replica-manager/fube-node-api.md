@@ -2,7 +2,7 @@
 
 [Architecture and decisions](fube-replica-host.md) | [Upstream contract](../../fube/docs/cluster/ExternalRaDispatch.md) | [Recovery cases](validation.md)
 
-**Migration guide, not current runtime behavior.** At fube `845913a`,
+**Migration guide, not current runtime behavior.** At fube `691f1c3`,
 [`ControlledNode`](../../fube/crates/libs/fube-node/src/control/controlled.rs)
 is the configured-link API for embedding a Node. Kuberic still calls
 `Adapter::advance_with_peer`. The migration replaces that composition,
@@ -47,7 +47,7 @@ Do not also run `Adapter`, process raw receipts or create a second
 
 ## Drive loop
 
-Replace the [current step](../../kuberic-node/src/lib.rs#L557-L757) with
+Replace the [current step](../../kuberic-node/src/lib.rs#L557-L773) with
 one task owning the mutable `ControlledNode`. Each turn:
 
 1. Call `drive()` for local Hosting, RAP and RA execution. Preserve the
@@ -197,11 +197,12 @@ and uncertainty. `pending().actions` includes deferred actions, not just
 eligible offers. It does **not** expose full reply bodies or originating
 FM sessions. Today's [status checks](../../kuberic-node/src/lib.rs#L324-L375)
 compare actual payloads. Do not replace exact equality with a kind/epoch
-count. The [compatibility proposal](fube-node-compatibility.md) requests
-the following capabilities in one change; the methods are **not available
-at this pin**.
+count. The [pinned APIs](fube-node-compatibility.md#what-the-new-pin-covers)
+provide the following checks without exposing the underlying Node:
 
 - **Reply evidence.** `pending_fm_replies()` covers collected replies only.
+  Use `matches_add_replica` and `matches_reconfiguration` for exact typed
+  comparisons. Use `action()` and `entity()` to track the original entry.
   Record `offline_reply` only on an empty-to-single transition with no
   live route and an exact, unattempted result. Require both
   `pending().effect_receipts == 0` and `pending().command_receipts == 0`
@@ -209,7 +210,7 @@ at this pin**.
   ambiguity, route restoration or changed identity. Never use this
   observation to authorize recovery or retire a reply.
 - **Fatal pair failure.** Call `fence_failure()` before diagnostics or
-  cleanup waits. This must prevent even a previously accepted replacement
+  cleanup waits. This prevents even a previously accepted replacement
   from launching a successor. Stop new ingress and dispatch, but continue
   local releases and settlement. Do not apply this permanent fence to
   ordinary fixed-host replacement, FM loss alone or graceful shutdown.
