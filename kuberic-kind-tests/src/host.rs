@@ -13,7 +13,7 @@ use anyhow::{bail, ensure, Context, Result};
 use kube::{CustomResourceExt, ResourceExt};
 use serde_json::{json, Value};
 
-use crate::{driver::Barrier, Scenario};
+use crate::{driver::Barrier, CatchupCut, ConfigurationCut, PeerCut, Scenario};
 
 #[derive(Clone, Debug)]
 pub struct Cluster {
@@ -308,6 +308,14 @@ impl Cluster {
     }
 
     pub fn scenario(&self, scenario: Scenario) -> Result<()> {
+        self.run_scenario(scenario, false)
+    }
+
+    pub fn early_activation_reply(&self) -> Result<()> {
+        self.run_scenario(Scenario::ActivationFmRestart, true)
+    }
+
+    fn run_scenario(&self, scenario: Scenario, early_reply: bool) -> Result<()> {
         self.verify()?;
         static IMAGE: OnceLock<Result<String, String>> = OnceLock::new();
         let image = IMAGE
@@ -323,13 +331,13 @@ impl Cluster {
         let namespace = format!("kuberic-e2e-{}", uuid::Uuid::new_v4().simple());
         let resources = scenario_resources(&namespace, &self.name, image, scenario)?;
         let result = (|| {
-            if scenario.interrupts_repair() {
+            if scenario.holds_repair_commit() {
                 self.hold_repair_commit(&namespace, scenario)?;
             }
             self.apply(&resources)?;
-            self.wait_for_scenario(&namespace, scenario)
+            self.wait_for_scenario(&namespace, scenario, early_reply)
         })();
-        if scenario.interrupts_repair() {
+        if scenario.holds_repair_commit() {
             for kind in [
                 "validatingadmissionpolicybinding",
                 "validatingadmissionpolicy",
@@ -343,7 +351,7 @@ impl Cluster {
             }
             bail!("{error:#}; failed namespace retained: {namespace}");
         }
-        if scenario.expects_refusal() {
+        if scenario.expects_refusal() || scenario == Scenario::ReplacementLoss {
             // A blocked set cannot certify teardown. Keep its finalizers intact
             // until the owner deletes this disposable qualification cluster.
             eprintln!("Blocked repair namespace retained until cluster deletion: {namespace}");
@@ -461,7 +469,12 @@ impl Cluster {
             "data": {"setUid": cohort.allocation.resource_uid}}))
     }
 
-    fn wait_for_scenario(&self, namespace: &str, scenario: Scenario) -> Result<()> {
+    fn wait_for_scenario(
+        &self,
+        namespace: &str,
+        scenario: Scenario,
+        early_reply: bool,
+    ) -> Result<()> {
         let application_fault = scenario.disposable_pairs()
             || matches!(
                 scenario,
@@ -475,6 +488,7 @@ impl Cluster {
         let mut faults = BTreeMap::<u64, Value>::new();
         let mut restored = std::collections::BTreeSet::new();
         let mut copy_released = false;
+        let mut idle_crash = None;
         let mut role_released = false;
         let mut node_access_verified = false;
         let mut restart = None;
@@ -517,7 +531,63 @@ impl Cluster {
                     let logs = self.kubectl(&["-n", namespace, "logs", "job/driver"])?;
                     for line in logs.lines().filter(|line| line.starts_with('{')) {
                         let event: Value = serde_json::from_str(line)?;
-                        if event["event"] == "activation_bound" && !copy_released {
+                        if scenario == Scenario::ReplacementLoss
+                            && event["event"] == "idle_bound"
+                            && idle_crash.is_none()
+                        {
+                            let cohort: kuberic_operator::FrozenCohort =
+                                serde_json::from_value(event["cohort"].clone())?;
+                            let report = self.copy_barrier(namespace, &cohort, 1, false, false)?;
+                            if report["held"] != true {
+                                continue;
+                            }
+                            check_copy_build(&cohort, &report, CopyStage::Held)?;
+                            self.original_pod(namespace, &cohort, 0)?;
+                            let crash: Value = serde_json::from_str(&self.kubectl(&[
+                                "-n",
+                                namespace,
+                                "exec",
+                                &cohort.allocation.nodes[0].pod_name,
+                                "-c",
+                                "node",
+                                "--",
+                                "/opt/fube/kuberic-kind",
+                                "crash-idle-host",
+                                "--cohort",
+                                &serde_json::to_string(&cohort)?,
+                                "--node-index",
+                                "0",
+                            ])?)?;
+                            ensure!(
+                                crash["event"] == "idle_host_crashed"
+                                    && crash["host_fault"] == true
+                                    && crash["set_uid"] == cohort.allocation.resource_uid
+                                    && crash["pod_uid"] == cohort.bindings[0].pod_uid,
+                                "missed the bound replacement: {crash}"
+                            );
+                            // Do not turn the injected Idle loss into a second
+                            // failure by timing out the Primary's copy callback.
+                            let until = Instant::now() + Duration::from_secs(5);
+                            loop {
+                                let current =
+                                    self.copy_barrier(namespace, &cohort, 1, false, false)?;
+                                if current["retired"] == "cancelled" {
+                                    break;
+                                }
+                                if current["status"]["fm_connected"] == false {
+                                    self.copy_barrier(namespace, &cohort, 1, false, true)?;
+                                    break;
+                                }
+                                ensure!(
+                                    Instant::now() < until,
+                                    "FM did not close after Idle loss: {current}"
+                                );
+                                std::thread::sleep(Duration::from_millis(20));
+                            }
+                            copy_released = true;
+                            idle_crash =
+                                Some((cohort, crash, report["status"]["application_pid"].clone()));
+                        } else if event["event"] == "activation_bound" && !copy_released {
                             let (fresh, primary) =
                                 scenario.held_copy_slots().context("unexpected held copy")?;
                             let cohort = serde_json::from_value(event["cohort"].clone())?;
@@ -532,8 +602,11 @@ impl Cluster {
                             if report["held"] != true {
                                 continue;
                             }
-                            check_copy_build(&cohort, &report, false)?;
-                            let (target, barrier) = if scenario.late_admission_slots().is_some() {
+                            check_copy_build(&cohort, &report, CopyStage::Held)?;
+                            let (target, barrier) = if let Some(cut) = scenario.lost_configuration()
+                            {
+                                (primary, Barrier::ConfigurationReplay(cut))
+                            } else if scenario.late_admission_slots().is_some() {
                                 (primary, Barrier::Admission)
                             } else {
                                 (fresh, Barrier::Activation)
@@ -589,7 +662,7 @@ impl Cluster {
                             && event["event"] == "restart_ready"
                             && restart.is_none()
                         {
-                            if scenario.interrupts_repair()
+                            if scenario.holds_repair_commit()
                                 && !self
                                     .kubectl(&[
                                         "-n",
@@ -645,21 +718,49 @@ impl Cluster {
                                 );
                             }
                             if let Some(barrier) = scenario.promotion_barrier() {
-                                let report = self
-                                    .repair_barrier(namespace, &cohort, 0, false, false, barrier)?;
+                                let report = self.repair_barrier(
+                                    namespace,
+                                    &cohort,
+                                    barrier.promotion_slot(),
+                                    false,
+                                    false,
+                                    barrier,
+                                )?;
                                 if report["held"] != true {
                                     continue;
                                 }
                             }
-                            if scenario == Scenario::ActiveCopyFmRestart {
+                            if let Some(cut) = scenario.lost_configuration() {
+                                let report = self.repair_barrier(
+                                    namespace,
+                                    &cohort,
+                                    cut.primary(),
+                                    false,
+                                    false,
+                                    Barrier::ConfigurationReplay(cut),
+                                )?;
+                                if report["held"] != true {
+                                    continue;
+                                }
+                                ensure!(
+                                    !cut.admission() || copy_released,
+                                    "admission preceded copy"
+                                );
+                            }
+                            let lost_build = scenario == Scenario::LostBuildReplyFmRestart;
+                            if scenario == Scenario::ActiveCopyFmRestart || lost_build {
                                 let report =
                                     self.copy_barrier(namespace, &cohort, 1, false, false)?;
                                 if report["held"] != true {
                                     continue;
                                 }
-                                check_copy_build(&cohort, &report, false)?;
+                                check_copy_build(&cohort, &report, CopyStage::Held)?;
                             }
-                            restart = Some(self.pair_processes(namespace, &cohort, 1, scenario)?);
+                            let lost_reply = lost_build || scenario.lost_configuration().is_some();
+                            if !lost_reply {
+                                restart =
+                                    Some(self.pair_processes(namespace, &cohort, 1, scenario)?);
+                            }
                             let operator = self.operator_uid(namespace, 0)?;
                             ensure!(
                                 original_operator
@@ -683,7 +784,52 @@ impl Cluster {
                                 executable.trim() == "/opt/kuberic/kuberic-operator",
                                 "not the owned operator"
                             );
+                            let before = if lost_reply {
+                                self.kubectl(&[&cmd[..], &["/bin/kill", "-STOP", &pid]].concat())?;
+                                Some(self.finish_without_fm(namespace, &cohort, &pid, scenario))
+                            } else {
+                                None
+                            };
+                            // Never leave the operator stopped on a failed observation.
                             self.kubectl(&[&cmd[..], &["/bin/kill", "-KILL", &pid]].concat())?;
+                            if let Some(before) = before {
+                                restart = Some(before?);
+                                copy_released |= lost_build;
+                                role_released |= scenario.lost_configuration().is_some();
+                            }
+                            if early_reply {
+                                let (fresh, primary) = scenario.activation_slots().unwrap();
+                                let until = Instant::now() + Duration::from_secs(5);
+                                loop {
+                                    let report = self.repair_barrier(
+                                        namespace,
+                                        &cohort,
+                                        primary,
+                                        false,
+                                        false,
+                                        Barrier::Activation,
+                                    )?;
+                                    let status = &report["status"];
+                                    ensure!(
+                                        status["fm_instance"] == 1 && Instant::now() < until,
+                                        "missed the predecessor activation drain: {status}"
+                                    );
+                                    if status["fm_connected"] == false
+                                        && status["fm_quiescent"] == true
+                                    {
+                                        break;
+                                    }
+                                }
+                                self.repair_barrier(
+                                    namespace,
+                                    &cohort,
+                                    fresh,
+                                    false,
+                                    true,
+                                    Barrier::Activation,
+                                )?;
+                                role_released = true;
+                            }
                             if missing.is_some() && !scenario.pending_removal() {
                                 self.apply(&json!({
                                     "apiVersion":"rbac.authorization.k8s.io/v1", "kind":"Role",
@@ -734,15 +880,17 @@ impl Cluster {
                                         == Some(&self.operator_uid(namespace, 1)?),
                                 "promotion release preceded operator restart"
                             );
-                            let report =
-                                self.repair_barrier(namespace, &cohort, 0, false, false, barrier)?;
+                            let slot = barrier.promotion_slot();
+                            let report = self
+                                .repair_barrier(namespace, &cohort, slot, false, false, barrier)?;
                             if report["status"]["fm_connected"] != false
-                                || report["status"]["control_error"]
-                                    != "unresolved or conflicting Primary transition"
+                                || (!matches!(barrier, Barrier::PeerReply(_))
+                                    && report["status"]["control_error"]
+                                        != "unresolved or conflicting Primary transition")
                             {
                                 continue;
                             }
-                            self.repair_barrier(namespace, &cohort, 0, false, true, barrier)?;
+                            self.repair_barrier(namespace, &cohort, slot, false, true, barrier)?;
                             role_released = true;
                         } else if scenario == Scenario::ActiveCopyFmRestart
                             && event["event"] == "copy_release_ready"
@@ -756,7 +904,7 @@ impl Cluster {
                                 "copy release preceded operator restart"
                             );
                             let report = self.copy_barrier(namespace, &cohort, 1, false, false)?;
-                            check_copy_build(&cohort, &report, false)?;
+                            check_copy_build(&cohort, &report, CopyStage::Held)?;
                             self.copy_barrier(namespace, &cohort, 1, false, true)?;
                             copy_released = true;
                         } else if scenario.restarts_fm()
@@ -765,6 +913,35 @@ impl Cluster {
                         {
                             let cohort = serde_json::from_value(event["cohort"].clone())?;
                             let after = self.pair_processes(namespace, &cohort, 2, scenario)?;
+                            if scenario == Scenario::LostBuildReplyFmRestart {
+                                let report = self.repair_barrier(
+                                    namespace,
+                                    &cohort,
+                                    1,
+                                    false,
+                                    false,
+                                    Barrier::BuildReplay,
+                                )?;
+                                ensure!(
+                                    copy_released && report["armed"] == true,
+                                    "replay repeated the original copy: {report}"
+                                );
+                            }
+                            if early_reply {
+                                let (_, primary) = scenario.activation_slots().unwrap();
+                                let report = self.repair_barrier(
+                                    namespace,
+                                    &cohort,
+                                    primary,
+                                    false,
+                                    false,
+                                    Barrier::Activation,
+                                )?;
+                                ensure!(
+                                    report["status"]["early_activation_held"] == true,
+                                    "successor did not take ownership of the early reply: {report}"
+                                );
+                            }
                             ensure!(
                                 restart.as_ref() == Some(&after),
                                 "operator restart changed process or protocol evidence: {restart:?} -> {after:?}"
@@ -850,8 +1027,15 @@ impl Cluster {
             // The data engine bounds copy callbacks at eight seconds. Poll
             // promptly while the host must detect a hold or release it.
             let waiting_for_barrier = !faults.is_empty()
-                && ((scenario == Scenario::ActiveCopyFmRestart && !copy_released)
-                    || (scenario.held_copy_slots().is_some() && !role_released));
+                && ((matches!(
+                    scenario,
+                    Scenario::ActiveCopyFmRestart
+                        | Scenario::LostBuildReplyFmRestart
+                        | Scenario::ReplacementLoss
+                ) && !copy_released)
+                    || ((scenario.held_copy_slots().is_some()
+                        || scenario.lost_configuration().is_some())
+                        && !role_released));
             std::thread::sleep(if waiting_for_barrier {
                 Duration::from_millis(200)
             } else {
@@ -865,6 +1049,85 @@ impl Cluster {
             .filter(|line| line.starts_with('{'))
             .map(serde_json::from_str)
             .collect::<std::result::Result<_, _>>()?;
+        if scenario == Scenario::ReplacementLoss {
+            let (cohort, crash, primary_pid) = idle_crash.context("missing Idle crash")?;
+            let encoded = serde_json::to_value(&cohort)?;
+            ensure!(
+                node_access_verified
+                    && faults.len() == 1
+                    && copy_released
+                    && original_operator.as_ref() == Some(&self.operator_uid(namespace, 0)?)
+                    && events
+                        .iter()
+                        .any(|e| e["event"] == "replacement_loss_blocked"
+                            && e["set_uid"] == cohort.allocation.resource_uid
+                            && e["cohort"] == encoded),
+                "replacement loss skipped the original fault or changed ownership"
+            );
+            let pod = &cohort.allocation.nodes[0].pod_name;
+            self.kubectl(&[
+                "-n",
+                namespace,
+                "wait",
+                "--for=jsonpath={.status.phase}=Failed",
+                "pod",
+                pod,
+                "--timeout=30s",
+            ])?;
+            let failed = self.retained_pair(namespace, &cohort, 0)?;
+            let termination = failed
+                .status
+                .as_ref()
+                .and_then(|s| s.container_statuses.as_ref())
+                .and_then(|cs| cs.first())
+                .filter(|c| c.restart_count == 0)
+                .and_then(|c| c.state.as_ref()?.terminated.as_ref())
+                .context("missing replacement termination")?;
+            let proof: Value = serde_json::from_str(
+                termination
+                    .message
+                    .as_deref()
+                    .context("missing crash report")?,
+            )?;
+            ensure!(
+                termination.exit_code == 1
+                    && proof["pod_uid"] == crash["pod_uid"]
+                    && proof["resource_uid"] == crash["set_uid"]
+                    && proof["application_pid"] == crash["application_pid"]
+                    && proof["placement"] == serde_json::to_value(&cohort.fm_config()?.nodes[0])?,
+                "wrong replacement crash evidence: {proof}"
+            );
+            // Observe beyond the data engine's eight-second callback budget.
+            std::thread::sleep(Duration::from_secs(9));
+            let report = self.copy_barrier(namespace, &cohort, 1, false, false)?;
+            ensure!(
+                report["retired"].is_string()
+                    && report["status"]["application_pid"] == primary_pid
+                    && report["status"]["replica_epoch"]["configuration"] == 0x1_0000_0003_i64,
+                "original Primary did not survive the interrupted copy: {report}"
+            );
+            self.original_pod(namespace, &cohort, 2)?;
+            let set: kuberic_operator::KubericSet = serde_json::from_str(&self.kubectl(&[
+                "-n",
+                namespace,
+                "get",
+                "kubericset",
+                &cohort.allocation.resource_name,
+                "-o",
+                "json",
+            ])?)?;
+            ensure!(
+                set.status.as_ref().is_some_and(|s| s.phase
+                    == kuberic_operator::ControllerPhase::Blocked
+                    && s.cohort().as_ref() == Some(&cohort)
+                    && s.service_endpoint.is_none()
+                    && s.native_authority
+                        .as_ref()
+                        .is_some_and(|a| a.accepted.is_none() && a.members.len() == 2)),
+                "repair advanced after the replacement exit"
+            );
+            return Ok(());
+        }
         if scenario.expects_refusal() {
             let promotion = scenario.promotion_barrier().is_some();
             let admission = scenario.late_admission_slots().is_some();
@@ -903,47 +1166,26 @@ impl Cluster {
                 return Ok(());
             }
             if let Some(slot) = missing {
-                let node = &cohort.allocation.nodes[slot];
-                let binding = &cohort.bindings[slot];
-                let failed: k8s_openapi::api::core::v1::Pod =
-                    serde_json::from_str(&self.kubectl(&[
-                        "-n",
+                self.retained_pair(namespace, &cohort, slot)?;
+                if let Scenario::CatchupFmRestart(cut) = scenario {
+                    let report = self.repair_barrier(
                         namespace,
-                        "get",
-                        "pod",
-                        &node.pod_name,
-                        "-o",
-                        "json",
-                    ])?)?;
-                let map: k8s_openapi::api::core::v1::ConfigMap =
-                    serde_json::from_str(&self.kubectl(&[
-                        "-n",
-                        namespace,
-                        "get",
-                        "configmap",
-                        &node.config_map_name,
-                        "-o",
-                        "json",
-                    ])?)?;
-                ensure!(
-                    map.uid().as_ref() == Some(&binding.config_map_uid)
-                        && map.metadata.deletion_timestamp.is_none()
-                        && failed.uid().as_ref() == Some(&binding.pod_uid)
-                        && failed.metadata.deletion_timestamp.is_none()
-                        && failed
-                            .finalizers()
-                            .iter()
-                            .any(|f| f == kuberic_operator::processes::FINALIZER)
-                        && failed
-                            .status
-                            .as_ref()
-                            .is_some_and(|s| s.phase.as_deref() == Some("Failed")),
-                    "failed Pod or ConfigMap was released before removal proof"
-                );
+                        &cohort,
+                        0,
+                        false,
+                        false,
+                        Barrier::Catchup(cut),
+                    )?;
+                    ensure!(
+                        report["held"] == false
+                            && (cut != CatchupCut::Install || report["installed"] == true),
+                        "catch-up did not finish after release: {report}"
+                    );
+                }
                 return Ok(());
             }
             let report = self.copy_barrier(namespace, &cohort, 1, false, false)?;
-            check_copy_build(&cohort, &report, true)?;
+            check_copy_build(&cohort, &report, CopyStage::Unsent)?;
             eprintln!("{report}");
             return Ok(());
         }
@@ -967,7 +1209,9 @@ impl Cluster {
         );
         ensure!(
             (!scenario.restarts_fm() || recovered)
-                && (scenario.activation_slots().is_none() || role_released),
+                && ((scenario.activation_slots().is_none()
+                    && scenario.lost_configuration().is_none())
+                    || role_released),
             "missing FM restart evidence"
         );
         if application_fault {
@@ -1117,7 +1361,7 @@ impl Cluster {
         scenario: Scenario,
     ) -> Result<Vec<Value>> {
         let missing = scenario.removed_slot();
-        let build = scenario == Scenario::BuildFmRestart;
+        let build = scenario.replays_build();
         let mut processes = Vec::new();
         for (index, node) in cohort.allocation.nodes.iter().enumerate() {
             if missing == Some(index) {
@@ -1148,17 +1392,47 @@ impl Cluster {
                 };
                 let reply = &status["offline_reply"];
                 if let Some(kind) = expected.filter(|_| generation == 2) {
+                    let pending = &status["control_pending"];
+                    let effects = pending["effect_receipts"]
+                        .as_u64()
+                        .context("missing effect receipt count")?;
+                    let commands = pending["command_receipts"]
+                        .as_u64()
+                        .context("missing command receipt count")?;
                     ensure!(
-                        reply["kind"] == kind
-                            && reply["fm_instance"] == cohort.allocation.fm.instance
-                            && reply["generation"] == cohort.allocation.fm.generation
-                            && reply["epoch"] == status["replica_epoch"]
-                            && reply["operation"].is_u64()
+                        pending["fm_replies"] == 1
+                            && pending["in_flight"] == false
+                            && pending["uncertain"] == 0
+                            && status["fm_instance"] == cohort.allocation.fm.instance
+                            && status["generations"]["send"] == cohort.allocation.fm.generation
+                            && status["generations"]["receive"] == cohort.allocation.fm.generation
                             && status["fm_connected"] == false
                             && status["fm_quiescent"] == false,
-                        "missing matching offline {kind} result: {status}"
+                        "missing blocked predecessor {kind} reply: {status}"
                     );
-                    eprintln!("{}: {reply}", scenario.name());
+                    // The exact typed result is checked independently below (or by
+                    // check_copy_build). A blocked FIFO can hide further receipts.
+                    if effects != 0 || commands != 0 || pending["offline_reply_suppressed"] == true
+                    {
+                        ensure!(
+                            reply.is_null(),
+                            "ambiguous offline {kind} evidence: {status}"
+                        );
+                        eprintln!(
+                            "{}: suppressed offline {kind} evidence: {pending}",
+                            scenario.name()
+                        );
+                    } else {
+                        ensure!(
+                            reply["kind"] == kind
+                                && reply["fm_instance"] == cohort.allocation.fm.instance
+                                && reply["generation"] == cohort.allocation.fm.generation
+                                && reply["epoch"] == status["replica_epoch"]
+                                && reply["operation"].is_u64(),
+                            "missing matching offline {kind} result: {status}"
+                        );
+                        eprintln!("{}: {reply}", scenario.name());
+                    }
                 } else {
                     ensure!(
                         reply.is_null(),
@@ -1251,8 +1525,59 @@ impl Cluster {
                         && status["get_lsn_submissions"].is_u64()
                         && status["add_replica_submissions"].is_u64()
                         && status["activate_submissions"].is_u64()
-                        && status["replica_epoch"]["configuration"] == 0x2_0000_0003_i64
-                        && if candidate {
+                        && status["replica_epoch"]["configuration"] == 0x2_0000_0003_i64,
+                    "unexpected promotion session at slot {index}: {status}"
+                );
+                if let Barrier::PeerReply(cut) = barrier {
+                    let reply = &status["held_peer_reply"];
+                    let progress = &status["failover_progress"];
+                    let stage = &status["primary_swap_stage"];
+                    let (candidate_stage, survivor_stage) = match cut {
+                        PeerCut::Election => ("GetLsn", None),
+                        PeerCut::Deactivation => ("Deactivate", Some("Deactivated")),
+                        PeerCut::Activation => ("Activate", Some("Complete")),
+                    };
+                    ensure!(
+                        status["configuration_replays"] == 0
+                            && status["activation_replays"] == 0
+                            && status["queued_failover_replies"].as_u64().unwrap_or(0) == 0
+                            && if candidate {
+                                status["replica_role"] == 4
+                                    && stage == candidate_stage
+                                    && status["failover_activation_acks"] == 0
+                                    && progress["local"] == 1
+                                    && reply.is_null()
+                                    && if cut == PeerCut::Election {
+                                        progress["remote"] == json!([])
+                                            && status["service_endpoint"] == ""
+                                    } else {
+                                        progress["remote"] == json!([1])
+                                            && status["service_endpoint"]
+                                                == format!(
+                                                    "{}:{}",
+                                                    cohort.bindings[0].ip,
+                                                    cohort.allocation.spec.client_port
+                                                )
+                                    }
+                            } else {
+                                status["replica_role"] == 3
+                                    && status["get_lsn_submissions"]
+                                        .as_u64()
+                                        .is_some_and(|n| n > 0)
+                                    && reply["kind"] == cut.reply()
+                                    && reply["id"].is_string()
+                                    && reply["operation"].is_u64()
+                                    && status["fm_quiescent"] == false
+                                    && stage == &json!(survivor_stage)
+                                    && (cut != PeerCut::Activation
+                                        || status["last_activate_generation"] == 1)
+                            },
+                        "wrong interrupted peer exchange at slot {index}: {status}"
+                    );
+                    processes.push(reply.clone());
+                } else {
+                    ensure!(
+                        if candidate {
                             status["replica_role"] == 4
                                 && status["failover_progress"]["local"]
                                     .as_i64()
@@ -1276,7 +1601,16 @@ impl Cluster {
                                             )
                                 } else if generation == 1 {
                                     status["primary_swap_stage"] == "Catchup"
-                                        && status["service_endpoint"] == ""
+                                        && if matches!(barrier, Barrier::Catchup(_)) {
+                                            status["service_endpoint"]
+                                                == format!(
+                                                    "{}:{}",
+                                                    cohort.bindings[index].ip,
+                                                    cohort.allocation.spec.client_port
+                                                )
+                                        } else {
+                                            status["service_endpoint"] == ""
+                                        }
                                 } else {
                                     status["primary_swap_stage"] == "Deactivate"
                                         && status["control_error"]
@@ -1303,8 +1637,9 @@ impl Cluster {
                                     .as_u64()
                                     .is_some_and(|n| n > 0)
                         },
-                    "unexpected interrupted election at slot {index}: {status}"
-                );
+                        "unexpected interrupted election at slot {index}: {status}"
+                    );
+                }
                 processes.push(json!([
                     status["application_pid"],
                     status["runtime_root"],
@@ -1336,7 +1671,11 @@ impl Cluster {
             }
             if matches!(
                 scenario,
-                Scenario::PendingPromotionFmRestart | Scenario::PromotedActivationFmRestart
+                Scenario::PendingPromotionFmRestart
+                    | Scenario::PromotedActivationFmRestart
+                    | Scenario::LostConfigurationReply(
+                        ConfigurationCut::Promotion | ConfigurationCut::PromotedAdmission
+                    )
             ) {
                 if index == 0 {
                     ensure!(
@@ -1424,19 +1763,58 @@ impl Cluster {
                     "incomplete FM fence: {status}"
                 );
             }
+            if let Some(cut) = scenario.lost_configuration() {
+                let primary = index == cut.primary();
+                ensure!(
+                    status["configuration_replays"] == u64::from(primary && generation == 2)
+                        && status["replica_role"] == if primary { 4 } else { 3 }
+                        && status["get_lsn_submissions"].is_u64(),
+                    "wrong configuration replay or election at slot {index}: {status}"
+                );
+                processes.push(status["get_lsn_submissions"].clone());
+                if cut.admission() {
+                    ensure!(
+                        status["local_configuration_complete"] == true
+                            && status["configuration_members"] == 3
+                            && status["activation_replays"] == 0
+                            && status["activate_submissions"].is_u64()
+                            && status["add_replica_submissions"].is_u64(),
+                        "admission replay did not retain all three members: {status}"
+                    );
+                    processes.push(status["activate_submissions"].clone());
+                    processes.push(status["add_replica_submissions"].clone());
+                }
+            }
             if build {
-                let role = match index {
-                    0 => 4,                    // promoted Primary
-                    1 if generation == 1 => 2, // opened Idle
-                    _ => 3,
+                let primary = usize::from(scenario.secondary_first());
+                let role = if index == primary {
+                    4
+                } else if index == 1 - primary && generation == 1 {
+                    2
+                } else {
+                    3
+                };
+                let epoch = if scenario.secondary_first() {
+                    0x1_0000_0002_i64
+                } else {
+                    0x2_0000_0002_i64
                 };
                 ensure!(
                     status["replica_epoch"]["data_loss"] == 1
-                        && status["replica_epoch"]["configuration"]
-                            == 0x2_0000_0002_i64 + generation
+                        && status["replica_epoch"]["configuration"] == epoch + generation
                         && status["replica_role"] == role,
                     "unexpected build or admission state: {status}"
                 );
+                // Compare both snapshots after accounting for exactly one
+                // successor AddReplica and one written reply on the Primary.
+                let replay = i64::from(index == primary && generation == 2);
+                for key in ["add_replica_submissions", "build_reply_writes"] {
+                    let count = status[key]
+                        .as_i64()
+                        .context("missing build traffic count")?;
+                    ensure!(count >= replay, "missing build replay: {status}");
+                    processes.push((count - replay).into());
+                }
             } else if let Some(slot) = missing {
                 if scenario == Scenario::PendingPromotionFmRestart {
                     ensure!(
@@ -1445,7 +1823,11 @@ impl Cluster {
                     );
                     processes.push(status["get_lsn_submissions"].clone());
                 }
-                if scenario == Scenario::PendingRemovalFmRestart {
+                if matches!(
+                    scenario,
+                    Scenario::PendingRemovalFmRestart
+                        | Scenario::LostConfigurationReply(ConfigurationCut::Removal)
+                ) {
                     ensure!(
                         status["local_configuration_complete"] == true
                             && status["configuration_members"] == generation + 1
@@ -1595,11 +1977,36 @@ impl Cluster {
                 false,
                 Barrier::Activation,
             )?;
+        } else if let Some(cut) = scenario
+            .lost_configuration()
+            .filter(|_| event["cycle"] == 0)
+        {
+            self.repair_barrier(
+                namespace,
+                &cohort,
+                cut.primary(),
+                true,
+                false,
+                Barrier::ConfigurationReplay(cut),
+            )?;
         } else if scenario == Scenario::LateRemovalFmRestart && event["cycle"] == 0 {
             self.repair_barrier(namespace, &cohort, 1, true, false, Barrier::Removal)?;
         } else if let Some(barrier) = scenario.promotion_barrier().filter(|_| event["cycle"] == 0) {
-            self.repair_barrier(namespace, &cohort, 0, true, false, barrier)?;
-        } else if scenario == Scenario::ActiveCopyFmRestart && event["cycle"] == 0 {
+            self.repair_barrier(
+                namespace,
+                &cohort,
+                barrier.promotion_slot(),
+                true,
+                false,
+                barrier,
+            )?;
+        } else if matches!(
+            scenario,
+            Scenario::ActiveCopyFmRestart
+                | Scenario::LostBuildReplyFmRestart
+                | Scenario::ReplacementLoss
+        ) && event["cycle"] == 0
+        {
             self.copy_barrier(
                 namespace,
                 &cohort,
@@ -1656,6 +2063,58 @@ impl Cluster {
         Ok((operator, report))
     }
 
+    fn retained_pair(
+        &self,
+        namespace: &str,
+        cohort: &kuberic_operator::FrozenCohort,
+        slot: usize,
+    ) -> Result<k8s_openapi::api::core::v1::Pod> {
+        let node = &cohort.allocation.nodes[slot];
+        let binding = &cohort.bindings[slot];
+        let failed: k8s_openapi::api::core::v1::Pod = serde_json::from_str(&self.kubectl(&[
+            "-n",
+            namespace,
+            "get",
+            "pod",
+            &node.pod_name,
+            "-o",
+            "json",
+        ])?)?;
+        // Replacement ConfigMaps are versioned even though the Pod name is reused.
+        let name = failed
+            .spec
+            .as_ref()
+            .and_then(|s| s.volumes.as_ref())
+            .and_then(|volumes| volumes.iter().find_map(|v| v.config_map.as_ref()))
+            .context("missing mounted Node ConfigMap")?;
+        let map: k8s_openapi::api::core::v1::ConfigMap =
+            serde_json::from_str(&self.kubectl(&[
+                "-n",
+                namespace,
+                "get",
+                "configmap",
+                &name.name,
+                "-o",
+                "json",
+            ])?)?;
+        ensure!(
+            map.uid().as_ref() == Some(&binding.config_map_uid)
+                && map.metadata.deletion_timestamp.is_none()
+                && failed.uid().as_ref() == Some(&binding.pod_uid)
+                && failed.metadata.deletion_timestamp.is_none()
+                && failed
+                    .finalizers()
+                    .iter()
+                    .any(|f| f == kuberic_operator::processes::FINALIZER)
+                && failed
+                    .status
+                    .as_ref()
+                    .is_some_and(|s| s.phase.as_deref() == Some("Failed")),
+            "failed Pod or ConfigMap was released before removal proof"
+        );
+        Ok(failed)
+    }
+
     fn original_pod(
         &self,
         namespace: &str,
@@ -1692,6 +2151,92 @@ impl Cluster {
             "fault target is not the running original Pod"
         );
         Ok(())
+    }
+
+    fn finish_without_fm(
+        &self,
+        namespace: &str,
+        cohort: &kuberic_operator::FrozenCohort,
+        pid: &str,
+        scenario: Scenario,
+    ) -> Result<Vec<Value>> {
+        let status = self.kubectl(&[
+            "-n",
+            namespace,
+            "exec",
+            "deployment/kuberic-operator",
+            "--",
+            "cat",
+            &format!("/proc/{pid}/status"),
+        ])?;
+        ensure!(
+            status
+                .lines()
+                .any(|line| line.starts_with("State:") && line.contains("T (stopped)")),
+            "original operator did not stop before callback release"
+        );
+        let cut = scenario.lost_configuration();
+        let (primary, gate, counter) = match cut {
+            Some(cut) => (
+                cut.primary(),
+                Barrier::ConfigurationReplay(cut),
+                "configuration_reply_writes",
+            ),
+            None => (1, Barrier::BuildReplay, "build_reply_writes"),
+        };
+        let barrier =
+            |hold, release| self.repair_barrier(namespace, cohort, primary, hold, release, gate);
+        let held = barrier(false, false)?;
+        if cut.is_none() {
+            check_copy_build(cohort, &held, CopyStage::Held)?;
+        }
+        let writes = held["status"][counter]
+            .as_u64()
+            .context("missing original reply count")?;
+        barrier(false, true)?;
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            let report = barrier(false, false)?;
+            let status = &report["status"];
+            // Retries accepted before the pause can produce several configuration
+            // replies. Require a new write and a full drain, not a single receipt.
+            if status[counter].as_u64().is_some_and(|n| n > writes)
+                && status["fm_quiescent"] == true
+            {
+                if let Some(cut) = cut {
+                    let (stage, queue) = if cut == ConfigurationCut::Promotion {
+                        ("primary_swap_stage", "queued_failover_replies")
+                    } else {
+                        ("local_configuration_stage", "queued_configuration_replies")
+                    };
+                    ensure!(
+                        held["held"] == true
+                            && held["status"][stage] == "End"
+                            && status[stage] == "Complete"
+                            && status[queue] == 0
+                            && status["replica_epoch"] == held["status"]["replica_epoch"]
+                            && status["fm_connected"] == true
+                            && status["fm_instance"] == 1,
+                        "original configuration did not complete on the stopped FM link: {report}"
+                    );
+                } else {
+                    check_copy_build(cohort, &report, CopyStage::Written)?;
+                    ensure!(
+                        status[counter] == writes + 1
+                            && status["add_replica_submissions"]
+                                == held["status"]["add_replica_submissions"]
+                            && barrier(true, false)?["armed"] == true,
+                        "build retried before FM takeover or copy guard was not armed"
+                    );
+                }
+                return self.pair_processes(namespace, cohort, 1, scenario);
+            }
+            ensure!(
+                Instant::now() < until,
+                "original reply was not written while the FM was stopped: {report}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     fn copy_barrier(
@@ -1740,8 +2285,14 @@ impl Cluster {
         }
         match barrier {
             Barrier::Copy => {}
+            Barrier::BuildReplay => arguments.push("--build-replay"),
+            Barrier::ConfigurationReplay(cut) => {
+                arguments.extend(["--configuration-replay", cut.argument()])
+            }
             Barrier::Activation => arguments.push("--activation"),
             Barrier::Promotion => arguments.push("--promotion"),
+            Barrier::Catchup(cut) => arguments.extend(["--catchup", cut.argument()]),
+            Barrier::PeerReply(cut) => arguments.extend(["--peer-reply", cut.argument()]),
             Barrier::CurrentConfiguration => arguments.push("--current-configuration"),
             Barrier::Admission => arguments.push("--admission"),
             Barrier::Removal => arguments.push("--removal"),
@@ -1935,10 +2486,17 @@ impl Cluster {
     }
 }
 
+#[derive(Clone, Copy)]
+enum CopyStage {
+    Held,
+    Unsent,
+    Written,
+}
+
 fn check_copy_build(
     cohort: &kuberic_operator::FrozenCohort,
     report: &Value,
-    finished: bool,
+    stage: CopyStage,
 ) -> Result<()> {
     let config = cohort.fm_config()?;
     let target = config
@@ -1965,14 +2523,19 @@ fn check_copy_build(
             && primary["generations"]["receive"] == 1
             && build["replica_instance"] == target.replica_instance
             && build["epoch"]["configuration"] == epoch
-            && if finished {
-                report["retired"] == "completed"
-                    && build["result"] == 0
-                    && build["queued_replies"] == 1
-                    && primary["fm_connected"] == false
-                    && primary["fm_quiescent"] == false
-            } else {
-                report["held"] == true && build["result"].is_null() && build["queued_replies"] == 0
+            && match stage {
+                CopyStage::Held =>
+                    report["held"] == true
+                        && build["result"].is_null()
+                        && build["queued_replies"] == 0,
+                CopyStage::Unsent | CopyStage::Written => {
+                    let written = matches!(stage, CopyStage::Written);
+                    report["retired"] == "completed"
+                        && build["result"] == 0
+                        && build["queued_replies"] == u64::from(!written)
+                        && primary["fm_connected"] == written
+                        && primary["fm_quiescent"] == written
+                }
             },
         "unexpected original-session build evidence: {report}"
     );
@@ -1992,6 +2555,7 @@ fn scenario_resources(
         Scenario::StaggeredShutdown => vec!["run", "--staggered-shutdown"],
         Scenario::PrimaryAppFailover => vec!["run", "--primary-app-failover"],
         Scenario::DisposablePairs => vec!["run", "--disposable-pairs"],
+        Scenario::ReplacementLoss => vec!["run", "--disposable-pairs", "--replacement-loss"],
         Scenario::HealthyFmRestart => vec!["run", "--disposable-pairs", "--healthy-fm-restart"],
         Scenario::RemovedSecondaryFmRestart => {
             vec!["run", "--disposable-pairs", "--after-secondary-removal"]
@@ -2021,6 +2585,22 @@ fn scenario_resources(
             "--after-primary-removal",
             "--pending-promotion",
             "--active-promotion",
+        ],
+        Scenario::CatchupFmRestart(cut) => vec![
+            "run",
+            "--disposable-pairs",
+            "--after-primary-removal",
+            "--pending-promotion",
+            "--catchup",
+            cut.argument(),
+        ],
+        Scenario::PeerPromotionFmRestart(cut) => vec![
+            "run",
+            "--disposable-pairs",
+            "--after-primary-removal",
+            "--pending-promotion",
+            "--peer-reply",
+            cut.argument(),
         ],
         Scenario::LatePromotionFmRestart => vec![
             "run",
@@ -2058,6 +2638,18 @@ fn scenario_resources(
             },
         ],
         Scenario::BuildFmRestart => vec!["run", "--disposable-pairs", "--build-restart"],
+        Scenario::LostConfigurationReply(cut) => vec![
+            "run",
+            "--disposable-pairs",
+            "--lost-configuration-reply",
+            cut.argument(),
+        ],
+        Scenario::LostBuildReplyFmRestart => vec![
+            "run",
+            "--disposable-pairs",
+            "--build-restart",
+            "--lost-build-reply",
+        ],
         Scenario::ActiveCopyFmRestart => vec![
             "run",
             "--disposable-pairs",
@@ -2163,58 +2755,73 @@ fn scenario_resources(
                 .iter_mut()
                 .find(|item| item["kind"] == "Deployment")
                 .context("missing operator")?;
-            deployment["spec"]["template"]["spec"]["containers"][0]["args"] =
-                if scenario.activation_slots().is_some() {
-                    json!([
-                        "run",
-                        "--experimental-disposable-pairs",
-                        "--experimental-healthy-fm-restart",
-                        "--experimental-admission-restart",
-                        if scenario == Scenario::PromotedActivationFmRestart {
-                            "--experimental-promoted-activation-restart"
-                        } else {
-                            "--experimental-activation-restart"
-                        }
-                    ])
-                } else if scenario.interrupts_repair() || scenario.expects_refusal() {
-                    json!([
-                        "run",
-                        "--experimental-disposable-pairs",
-                        "--experimental-healthy-fm-restart",
-                        match scenario {
-                            Scenario::PendingRemovalFmRestart | Scenario::LateRemovalFmRestart =>
-                                "--experimental-pending-removal-restart",
-                            Scenario::PendingPromotionFmRestart
-                            | Scenario::LatePromotionFmRestart
-                            | Scenario::ActivePromotionFmRestart =>
+            deployment["spec"]["template"]["spec"]["containers"][0]["args"] = if scenario
+                .activation_slots()
+                .is_some()
+            {
+                json!([
+                    "run",
+                    "--experimental-disposable-pairs",
+                    "--experimental-healthy-fm-restart",
+                    "--experimental-admission-restart",
+                    if scenario == Scenario::PromotedActivationFmRestart {
+                        "--experimental-promoted-activation-restart"
+                    } else {
+                        "--experimental-activation-restart"
+                    }
+                ])
+            } else if scenario.holds_repair_commit()
+                || scenario.replays_build()
+                || scenario.lost_configuration().is_some()
+                || scenario.expects_refusal()
+            {
+                json!([
+                    "run",
+                    "--experimental-disposable-pairs",
+                    "--experimental-healthy-fm-restart",
+                    match scenario {
+                        Scenario::LostConfigurationReply(cut) => match cut {
+                            ConfigurationCut::Removal => "--experimental-pending-removal-restart",
+                            ConfigurationCut::Promotion =>
                                 "--experimental-pending-promotion-restart",
-                            Scenario::AdmissionFmRestart
-                            | Scenario::LateAdmissionFmRestart
-                            | Scenario::PromotedLateAdmissionFmRestart =>
+                            ConfigurationCut::Admission | ConfigurationCut::PromotedAdmission =>
                                 "--experimental-admission-restart",
-                            _ => "--experimental-build-restart",
-                        }
-                    ])
-                } else if scenario.removed_slot().is_some() {
-                    json!([
-                        "run",
-                        "--experimental-disposable-pairs",
-                        "--experimental-healthy-fm-restart",
-                        if scenario == Scenario::RemovedPrimaryFmRestart {
-                            "--experimental-removed-primary-restart"
-                        } else {
-                            "--experimental-removed-secondary-restart"
-                        }
-                    ])
-                } else if scenario.restarts_fm() {
-                    json!([
-                        "run",
-                        "--experimental-disposable-pairs",
-                        "--experimental-healthy-fm-restart"
-                    ])
-                } else {
-                    json!(["run", "--experimental-disposable-pairs"])
-                };
+                        },
+                        Scenario::PendingRemovalFmRestart | Scenario::LateRemovalFmRestart =>
+                            "--experimental-pending-removal-restart",
+                        Scenario::PendingPromotionFmRestart
+                        | Scenario::CatchupFmRestart(_)
+                        | Scenario::PeerPromotionFmRestart(_)
+                        | Scenario::LatePromotionFmRestart
+                        | Scenario::ActivePromotionFmRestart =>
+                            "--experimental-pending-promotion-restart",
+                        Scenario::AdmissionFmRestart
+                        | Scenario::LateAdmissionFmRestart
+                        | Scenario::PromotedLateAdmissionFmRestart =>
+                            "--experimental-admission-restart",
+                        _ => "--experimental-build-restart",
+                    }
+                ])
+            } else if scenario.removed_slot().is_some() {
+                json!([
+                    "run",
+                    "--experimental-disposable-pairs",
+                    "--experimental-healthy-fm-restart",
+                    if scenario == Scenario::RemovedPrimaryFmRestart {
+                        "--experimental-removed-primary-restart"
+                    } else {
+                        "--experimental-removed-secondary-restart"
+                    }
+                ])
+            } else if scenario.restarts_fm() {
+                json!([
+                    "run",
+                    "--experimental-disposable-pairs",
+                    "--experimental-healthy-fm-restart"
+                ])
+            } else {
+                json!(["run", "--experimental-disposable-pairs"])
+            };
         }
         resources["items"]
             .as_array_mut()
@@ -2410,6 +3017,9 @@ fn build(manifest: &str, targets: &[(&str, &str)]) -> Result<BTreeMap<String, Pa
         .env("CARGO_INCREMENTAL", "0")
         .stderr(Stdio::inherit());
     let mut packages = std::collections::BTreeSet::new();
+    if manifest == "Cargo.toml" {
+        command.args(["--features", "kuberic-node/kind-faults"]);
+    }
     for (package, _) in targets {
         if packages.insert(*package) {
             command.args(["-p", package]);

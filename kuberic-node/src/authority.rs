@@ -2,7 +2,7 @@
 
 use std::{future::Future, time::Duration};
 
-use fube_node::local::Node;
+use fube_node::control::ControlledNode;
 use fube_ra::entity as ra;
 pub use fube_ra::{entity::FmSession, protocol::NodeInstance};
 use std::sync::Mutex;
@@ -250,7 +250,12 @@ impl Request {
 }
 
 impl Requests {
-    pub(crate) fn advance(&mut self, node: &Node, identity: &NodeInstance, authority: &Authority) {
+    pub(crate) fn advance(
+        &mut self,
+        node: &ControlledNode,
+        identity: &NodeInstance,
+        authority: &Authority,
+    ) {
         if let Ok(request) = self.requests.try_recv() {
             request.serve(
                 || Snapshot {
@@ -261,7 +266,6 @@ impl Requests {
                     node.with_generation_state(|generations| {
                         authority.authorize(&expected, successor, generations)
                     })
-                    .map_err(crate::err)
                 },
             );
         }
@@ -272,7 +276,16 @@ impl Requests {
 mod tests {
     use super::*;
     use fube_hosting::local::{Activation, Options};
+    use fube_node::{
+        control::{
+            controlled::{Admission, BindingId, ControlEvent},
+            ingress::{Ingress, Placement, Profile},
+            wire::{self, Link, NodeClient, NodeRequest},
+        },
+        local::Node,
+    };
     use fube_ra::entity as ra;
+    use fube_ra::protocol::{GenerationHeader, GenerationUpdate, NodeDescription};
     use fube_ra_store::{MemoryBackend, Settings, Store};
     use std::sync::Arc;
 
@@ -358,7 +371,22 @@ mod tests {
         }
     }
 
-    async fn local_node(initial: &Snapshot) -> (Node, Arc<Authority>, Arc<Store>) {
+    async fn links(local: &NodeInstance, session: &FmSession) -> (Link, Link) {
+        crate::tests::links(
+            local,
+            &session.source,
+            GenerationHeader {
+                number: session.generation.clone(),
+                for_fm_replica: false,
+            },
+            false,
+        )
+        .await
+    }
+
+    async fn local_node(
+        initial: &Snapshot,
+    ) -> (ControlledNode, BindingId, Link, Arc<Authority>, Arc<Store>) {
         let authority = Arc::new(Authority::new(initial.fm.source.clone()));
         let store = Arc::new(
             Store::new(Box::new(MemoryBackend::new()), Settings::default())
@@ -381,16 +409,45 @@ mod tests {
             authority.clone(),
         )
         .unwrap();
-        (node, authority, store)
+        let (link, fm) = links(&initial.node, &initial.fm).await;
+        let ingress = Ingress::new(
+            Profile::Stateless,
+            true,
+            Default::default(),
+            initial.fm.source.clone(),
+            Placement {
+                node: initial.node.clone(),
+                replica: 1,
+                incarnation: 1,
+            },
+            vec![],
+        )
+        .unwrap();
+        let (node, binding) =
+            ControlledNode::new(node, ingress, NodeDescription::default(), &link).unwrap();
+        (node, binding, fm, authority, store)
+    }
+
+    async fn event(node: &mut ControlledNode) -> ControlEvent {
+        tokio::time::timeout_at(wire::deadline(), node.next_event())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn revoke(node: &mut ControlledNode, binding: BindingId, fm: &Link) {
+        node.revoke_fm(binding, wire::deadline()).unwrap();
+        assert_eq!(event(node).await, ControlEvent::Closed(binding));
+        fm.close().await.unwrap();
     }
 
     #[tokio::test]
     async fn host_delivery_preserves_live_identity_and_kuberic_pending_policy() {
         let initial = snapshot();
-        let (mut node, authority, store) = local_node(&initial).await;
+        let (mut node, id, fm, authority, store) = local_node(&initial).await;
         async fn drive(
             requests: &mut Requests,
-            node: &Node,
+            node: &ControlledNode,
             identity: &NodeInstance,
             authority: &Authority,
         ) {
@@ -434,6 +491,7 @@ mod tests {
             drive(&mut requests, &node, &initial.node, &authority),
         );
         assert!(result.unwrap_err().contains("already authorized"));
+        revoke(&mut node, id, &fm).await;
         assert!(node.terminate().unwrap());
         assert!(node
             .with_generation_state(|generations| {
@@ -446,96 +504,78 @@ mod tests {
 
     #[tokio::test]
     async fn successor_link_negotiates_before_ordinary_control_changes_owner() {
-        use crate::handover::{Handover, Replay};
-        use fube_node::control::{
-            ingress::{Admission, Ingress, Placement, Profile},
-            wire::{self, Link, NodeClient, NodeRequest, Role},
-        };
-        use fube_ra::protocol::{GenerationHeader, GenerationUpdate};
         let initial = snapshot();
-        let (mut node, authority, store) = local_node(&initial).await;
+        let (mut node, old, original, authority, store) = local_node(&initial).await;
         let mut next = initial.fm.clone();
         next.source.instance += 1;
         next.generation.generation += 1;
+        revoke(&mut node, old, &original).await;
+        assert!(node.prepare_fm_rebind(old, next.clone()).is_err());
         node.with_generation_state(|state| authority.authorize(&initial.fm, next.clone(), state))
             .unwrap();
         let header = GenerationHeader {
             number: next.generation.clone(),
             for_fm_replica: false,
         };
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let (local, remote) = tokio::join!(
-            wire::connect(listener.local_addr().unwrap(), Role::Node, wire::deadline()),
-            async {
-                wire::accept(
-                    listener.accept().await.unwrap().0,
-                    Role::Fm,
-                    wire::deadline(),
-                )
-                .await
-            },
-        );
-        let link = Link::new(
-            local.unwrap(),
-            initial.node.clone(),
-            next.source.clone(),
-            header.clone(),
-        )
-        .unwrap();
-        let fm = Link::new(
-            remote.unwrap(),
-            next.source.clone(),
-            initial.node.clone(),
-            header.clone(),
-        )
-        .unwrap();
-        let ingress = Ingress::new(
-            Profile::Stateless,
-            true,
-            Default::default(),
-            next.source.clone(),
-            Placement {
-                node: initial.node,
-                replica: 1,
-                incarnation: 1,
-            },
-            vec![],
-        )
-        .unwrap();
-        let handover = Handover::Negotiating(Replay::Configuration);
-        let (reply, ()) = tokio::join!(fm.generation_proposal(&header), async {
-            let mut frame = link.receive(wire::deadline()).await.unwrap().unwrap();
+        let cancelled = node.prepare_fm_rebind(old, next.clone()).unwrap();
+        let (link, fm) = links(&initial.node, &next).await;
+        node.cancel_fm_rebind(old).unwrap();
+        assert!(node.rebind_fm(cancelled, link.clone()).is_err());
+        let mut other = next.clone();
+        other.source.instance += 1;
+        assert!(node
+            .with_generation_state(|state| { authority.authorize(&initial.fm, other, state) })
+            .is_err());
+        let permit = node.prepare_fm_rebind(old, next.clone()).unwrap();
+        let id = node.rebind_fm(permit, link.clone()).unwrap();
+        let (reply, update) = tokio::join!(fm.generation_proposal(&header), async {
+            let frame = link.receive(wire::deadline()).await.unwrap().unwrap();
             assert!(matches!(
-                handover
-                    .generation(&ingress, &node, &link, &mut frame)
-                    .await
-                    .unwrap(),
-                Some(Admission::Submitted(None))
+                node.admit_fm(id, frame).unwrap(),
+                Admission::Accepted
             ));
+            let update =
+                NodeRequest::generation_update(&GenerationUpdate::default(), &header).unwrap();
+            NodeClient::new(&fm).unwrap().send(update).await.unwrap();
+            let frame = link.receive(wire::deadline()).await.unwrap().unwrap();
+            let Admission::Retained(frame) = node.admit_fm(id, frame).unwrap() else {
+                panic!("update overtook the candidate proposal");
+            };
+            assert_eq!(event(&mut node).await, ControlEvent::ProposalApplied);
+            assert_eq!(event(&mut node).await, ControlEvent::GenerationReply);
+            frame
         });
         assert_eq!(reply.unwrap().current, next.generation);
         assert_eq!(node.fm_session(), initial.fm);
-        let update = NodeRequest::generation_update(&GenerationUpdate::default(), &header).unwrap();
-        NodeClient::new(&fm).unwrap().send(update).await.unwrap();
-        let mut frame = link.receive(wire::deadline()).await.unwrap().unwrap();
         assert!(matches!(
-            handover
-                .generation(&ingress, &node, &link, &mut frame)
-                .await
-                .unwrap(),
-            Some(Admission::Submitted(None))
+            node.admit_fm(id, *update).unwrap(),
+            Admission::Accepted
         ));
         assert_eq!(node.fm_session(), next);
         assert_eq!(node.generation_state().send, initial.fm.generation);
-        let upload = node.take_lfum_inventory().unwrap().unwrap();
-        assert!(node
-            .complete_lfum_upload(upload.upload, &next.source, &header)
-            .unwrap());
+        assert!(node.activate_fm(id).is_err());
+        node.advance(Instant::now()).unwrap();
+        let (uploaded, ()) = tokio::join!(event(&mut node), async {
+            let upload = fm.receive(wire::deadline()).await.unwrap().unwrap();
+            upload
+                .reply
+                .unwrap()
+                .lfum_upload(&fm, |body| {
+                    assert_eq!(body.generation, next.generation);
+                    Ok(header.clone())
+                })
+                .await
+                .unwrap();
+        });
+        assert!(matches!(uploaded, ControlEvent::Upload(_)));
         assert_eq!(node.generation_state().send, next.generation);
-        link.close().await.unwrap();
-        fm.close().await.unwrap();
+        node.activate_fm(id).unwrap();
+        revoke(&mut node, id, &fm).await;
         assert!(node.terminate().unwrap());
-        node.close_executor(Duration::from_secs(3)).await.unwrap();
+        assert!(node
+            .try_close_executor(Duration::from_secs(3))
+            .await
+            .unwrap());
         assert!(store.close().await.unwrap().is_clean());
     }
 

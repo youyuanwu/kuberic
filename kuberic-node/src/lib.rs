@@ -5,19 +5,21 @@
 
 pub mod authority;
 pub mod config;
+mod dispatch;
 mod handover;
 pub mod observer;
 mod replacement;
+#[cfg(test)]
+mod tests;
 
 pub use config::{AuthorityBinding, Config, Fm, Identity, Lifetime, Placement, RUN_ROOT};
 use fube_hosting::local::{Activation, NodeContext, Options};
 use fube_local_host::manifest::Package;
 use fube_node::{
     control::{
-        ingress::{Admission, Ingress},
-        peer_target,
+        controlled::{BindingId, ControlledNode},
+        dispatch::{ActionId, ActionKind},
         wire::{self, Link, Target, Targets},
-        Adapter, LfumUploadState,
     },
     local::Node,
 };
@@ -65,8 +67,27 @@ pub struct Outcome {
 struct Peer {
     placement: Placement,
     link: Option<Link>,
+    binding: Binding,
     incoming: Option<Incoming>,
     loss: Option<String>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Binding {
+    #[default]
+    Unregistered,
+    Open(BindingId),
+    Closing(BindingId),
+    Closed(BindingId),
+}
+
+impl Binding {
+    fn matches(self, expected: BindingId) -> bool {
+        match self {
+            Self::Open(id) | Self::Closing(id) | Self::Closed(id) => id == expected,
+            Self::Unregistered => false,
+        }
+    }
 }
 
 fn activation(config: &Config) -> Result<Activation> {
@@ -87,20 +108,28 @@ struct Host {
     lifetime: Lifetime,
     peers: Vec<Peer>,
     fm: Option<Link>,
+    fm_binding: Binding,
+    activation_drain: Option<handover::ActivationDrain>,
+    fm_candidate: Option<Link>,
     fm_incoming: Option<Incoming>,
     offline_reply: Option<handover::OfflineReply>,
     add_replica_submissions: u64,
+    reply_attempt: Option<(ActionId, ActionKind)>,
+    #[cfg(feature = "kind-faults")]
+    held_peer_reply: Option<ActionId>,
+    build_reply_writes: u64,
+    configuration_reply_writes: u64,
+    configuration_replays: u64,
     activate_submissions: u64,
     last_activate_generation: Option<i64>,
     activation_replays: u64,
+    early_activation_held: bool,
     get_lsn_submissions: u64,
     fm_loss: Option<String>,
-    node: Option<Node>,
+    unattached: Option<Box<Node>>,
+    node: Option<ControlledNode>,
     store: Option<Arc<Store>>,
-    adapter: Adapter,
-    ingress: Ingress,
-    upload: LfumUploadState,
-    description: Option<NodeDescription>,
+    next_offer: usize,
     bootstrapped: bool,
     error: Option<String>,
     targets: Targets,
@@ -130,7 +159,7 @@ impl Host {
                     .map(Arc::new)
             })
             .transpose()?;
-        let ingress = config.ingress()?;
+        config.ingress()?;
         let mut routes = vec![Target::new(
             config.fm.identity.native()?,
             wire::Role::Node,
@@ -166,6 +195,7 @@ impl Host {
             .map(|placement| Peer {
                 placement,
                 link: None,
+                binding: Binding::Unregistered,
                 incoming: None,
                 loss: None,
             })
@@ -175,20 +205,28 @@ impl Host {
             config,
             peers,
             fm: None,
+            fm_binding: Binding::Unregistered,
+            activation_drain: None,
+            fm_candidate: None,
             fm_incoming: None,
             offline_reply: None,
             add_replica_submissions: 0,
+            reply_attempt: None,
+            #[cfg(feature = "kind-faults")]
+            held_peer_reply: None,
+            build_reply_writes: 0,
+            configuration_reply_writes: 0,
+            configuration_replays: 0,
             activate_submissions: 0,
             last_activate_generation: None,
             activation_replays: 0,
+            early_activation_held: false,
             get_lsn_submissions: 0,
             fm_loss: None,
             node: None,
+            unattached: None,
             store: None,
-            adapter: Adapter::default(),
-            ingress,
-            upload: LfumUploadState::default(),
-            description: None,
+            next_offer: 0,
             bootstrapped: false,
             error: None,
             targets,
@@ -203,7 +241,9 @@ impl Host {
     fn fail(&mut self, error: String) {
         if self.error.is_none() {
             if self.lifetime == Lifetime::DisposablePair {
-                if let Some(node) = &self.node {
+                if let Some(node) = &mut self.node {
+                    node.fence_failure();
+                } else if let Some(node) = &self.unattached {
                     node.stop_admission();
                 }
             }
@@ -231,33 +271,10 @@ impl Host {
         })
     }
 
-    fn observe_channels(&mut self, stopping: bool) -> Result<()> {
-        if let Some(error) = self.fm.as_ref().and_then(|link| link.terminal_error()) {
-            channel_loss(&mut self.fm_loss, "FM", error, stopping)?;
-        }
-        for peer in &mut self.peers {
-            if let Some(error) = peer.link.as_ref().and_then(|link| link.terminal_error()) {
-                channel_loss(
-                    &mut peer.loss,
-                    &format!("peer {}", peer.placement.identity.id),
-                    error,
-                    stopping,
-                )?;
-            }
-        }
-        Ok(())
-    }
-
     fn status(&self, stage: &str, outcome: Option<&Outcome>) -> Result<()> {
-        let snapshot = self.node.as_ref().map(|node| {
-            node.snapshot(
-                self.config
-                    .partition_id()
-                    .expect("validated partition")
-                    .guid
-                    .0,
-            )
-        });
+        let snapshot = self.node.as_ref().map(ControlledNode::snapshot);
+        let local = self.node.as_ref().map(ControlledNode::local_status);
+        let pending = self.node.as_ref().map(ControlledNode::pending);
         let state = snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.committed.as_ref());
@@ -274,11 +291,11 @@ impl Host {
             "fm_connected": self.fm.as_ref().is_some_and(Self::live),
             "fm_instance": self.node.as_ref().map(|node| node.fm_session().source.instance),
             "peers_connected": self.peers.iter().filter(|peer| peer.link.as_ref().is_some_and(Self::live)).count(),
-            "application_pid": self.node.as_ref().and_then(|node| node.activation().process_status()).map(|process| process.pid),
-            "runtime_root": self.node.as_ref().and_then(|node| node.activation().root()),
-            "host_replacement": self.node.as_ref().and_then(|node| node.host_replacements().last()),
-            "host_replacement_count": self.node.as_ref().map_or(0, Node::host_replacement_count),
-            "retired_applications": self.node.as_ref().map(|node| node.host_replacements().iter().map(|replacement|
+            "application_pid": self.node.as_ref().and_then(ControlledNode::process_status).map(|process| process.pid),
+            "runtime_root": local.as_ref().and_then(|s| s.runtime_root),
+            "host_replacement": local.as_ref().and_then(|s| s.host_replacements.last()),
+            "host_replacement_count": local.as_ref().map_or(0, |s| s.host_replacement_count),
+            "retired_applications": local.as_ref().map(|s| s.host_replacements.iter().map(|replacement|
                 serde_json::json!({
                     "pid": replacement.old_app_pid, "host_id": replacement.old_host,
                     "reaped": replacement.old_app_reaped, "group_drained": replacement.old_group_drained,
@@ -287,7 +304,7 @@ impl Host {
             "replica_id": state.map(|state| state.body.replica.id),
             "replica_instance": state.map(|state| state.body.replica.instance),
             "replica_epoch": state.map(|state| state.body.unit.current),
-            "registered": self.node.as_ref().is_some_and(|node| node.package_registration().registered),
+            "registered": local.as_ref().is_some_and(|s| s.package_registered),
             "replica_phase": state.map(|state| format!("{:?}", state.phase)),
             "replica_role": state.map(|state| state.body.replica.current_role),
             "local_configuration_complete": state.is_some_and(|state| state.reconfiguration.as_ref()
@@ -310,35 +327,57 @@ impl Host {
                     "receive": state.receive.generation,
                     "send": state.send.generation,
                     "upload_pending": state.upload_pending,
-                    "pending_uploads": node.pending_lfum_uploads(),
+                    "pending_uploads": pending.as_ref().map(|p| p.uploads),
                 })
             }),
             "service_endpoint": state.map(|state| &state.body.replica.service_endpoint),
             "replication_endpoint": state.map(|state| &state.body.replica.replication_endpoint),
-            "pending_commands": self.node.as_ref().map_or(0, Node::pending_commands),
-            "adapter_pending": self.adapter.pending(), "semantic_pending": self.adapter.semantic_pending(),
-            "adapter_error": self.adapter.error(), "peer_error": self.adapter.peer_error(),
-            "peer_command_error": self.adapter.peer_command_error(),
+            "pending_commands": local.as_ref().map_or(0, |s| s.pending_commands),
+            "adapter_pending": pending.as_ref().map_or(0, |p| p.tracked),
+            "semantic_pending": pending.as_ref().map_or(0, |p| p.semantic),
+            "adapter_error": self.fm_loss, "peer_error": self.peers.iter().find_map(|p| p.loss.as_ref()),
+            "peer_command_error": self.node.as_ref().and_then(ControlledNode::peer_command_error),
             "control_error": self.control_error(),
             "error": self.error.as_deref().or(self.control_error()), "cleanup": outcome,
         });
+        if let (Some(p), Some(node)) = (&pending, &self.node) {
+            #[cfg(feature = "kind-faults")]
+            if let Some(reply) = p
+                .actions
+                .iter()
+                .find(|a| Some(a.id) == self.held_peer_reply)
+            {
+                if let fube_node::control::dispatch::Destination::Peer(target) = &reply.destination
+                {
+                    status["held_peer_reply"] = serde_json::json!({
+                        "id": format!("{:?}", reply.id), "operation": reply.operation,
+                        "kind": format!("{:?}", reply.kind), "target": target,
+                    });
+                }
+            }
+            status["control_pending"] = serde_json::json!({
+                "external": p.external, "command_receipts": p.command_receipts,
+                "fm_replies": node.pending_fm_replies().count(),
+                "offline_reply_suppressed": self.offline_reply.as_ref().is_some_and(|r| r.buffered),
+                "effect_receipts": p.effect_receipts, "closing": p.closing,
+                "generation_exchanges": p.generation_exchanges, "held_replies": p.held_replies,
+                "held_input": self.held_input(), "uncertain": p.uncertain.len(),
+                "in_flight": p.in_flight.is_some(), "executing": p.executing,
+            });
+            status["fm_quiescent"] = (p.drained && self.held_input() == 0).into();
+        }
         if let (Some(node), Some(state)) = (&self.node, state) {
             if stage == "running" && snapshot.as_ref().is_some_and(|s| !s.fenced) {
                 if let Some(reply) = &self.offline_reply {
                     status["offline_reply"] = reply
-                        .evidence(node, &self.config, state, self.adapter.replies())
+                        .evidence(node, &self.config, state)
                         .unwrap_or_default();
                 }
             }
             let queued_replies = |body: &Configuration| {
-                self.adapter
-                    .replies()
-                    .iter()
-                    .filter(|item| {
-                        matches!(&item.effect, ra::Effect::DoReconfigurationReply(reply)
-                        if reply.error == 0 && reply.unit == body.unit
-                            && reply.replicas == body.replicas)
-                    })
+                let expected = handover::success(body);
+                node.pending_fm_replies()
+                    .filter(|item| item.matches_reconfiguration(&expected))
                     .count()
             };
             if let Some(configuration) = &state.reconfiguration {
@@ -347,15 +386,18 @@ impl Host {
                     status["queued_configuration_replies"] = queued_replies(current).into();
                 }
             }
-            status["fm_quiescent"] = self.adapter.fm_quiescent(node).into();
             if let Some(swap) = state.swap.as_ref().filter(|s| s.failover) {
                 status["failover_activation_acks"] = swap.activated.len().into();
                 status["queued_failover_replies"] = queued_replies(&swap.body).into();
             }
             status["add_replica_submissions"] = self.add_replica_submissions.into();
+            status["build_reply_writes"] = self.build_reply_writes.into();
+            status["configuration_reply_writes"] = self.configuration_reply_writes.into();
+            status["configuration_replays"] = self.configuration_replays.into();
             status["activate_submissions"] = self.activate_submissions.into();
             status["last_activate_generation"] = self.last_activate_generation.into();
             status["activation_replays"] = self.activation_replays.into();
+            status["early_activation_held"] = self.early_activation_held.into();
             status["get_lsn_submissions"] = self.get_lsn_submissions.into();
             status["remote_builds"] = state.remote_idles.iter().filter_map(|remote| {
                 let request = remote.fm_request.as_ref()?;
@@ -367,8 +409,8 @@ impl Host {
                 Some(serde_json::json!({
                     "replica_id": request.replica.id, "replica_instance": request.replica.instance,
                     "epoch": request.unit.current, "result": build.result,
-                    "queued_replies": self.adapter.replies().iter().filter(|item| {
-                        matches!(&item.effect, ra::Effect::AddReplicaReply(body) if Some(body) == reply.as_ref())
+                    "queued_replies": node.pending_fm_replies().filter(|item| {
+                        reply.as_ref().is_some_and(|body| item.matches_add_replica(body))
                     }).count(),
                 }))
             }).collect();
@@ -416,13 +458,6 @@ impl Host {
                 .targets
                 .connect(&self.peers[index].placement.identity.native()?, deadline)
                 .await?;
-            if let Some(error) = self
-                .adapter
-                .peer_error()
-                .or(self.adapter.peer_command_error())
-            {
-                return Err(format!("original peer work failed: {error}"));
-            }
             self.peers[index].link = Some(link);
         }
         while self.peers.iter().any(|peer| peer.link.is_none()) {
@@ -478,6 +513,23 @@ impl Host {
             .targets
             .bootstrap_fresh(&self.config.fm.identity.native()?, &up, deadline)
             .await?;
+        self.create_node(local).await?;
+        self.unattached
+            .as_ref()
+            .expect("fresh Node")
+            .apply_fresh_node_up_ack(&ack, &generation)
+            .map_err(err)?;
+        self.attach(up.node)?;
+        self.bootstrapped = true;
+        self.status("running", None)?;
+        emit(
+            &mut std::io::stdout().lock(),
+            &serde_json::json!({"event": "running", "status": self.config.run_directory.join("status.json")}),
+        )?;
+        Ok(())
+    }
+
+    async fn create_node(&mut self, local: NodeInstance) -> Result<()> {
         self.store = Some(Arc::new(
             Store::new(Box::new(MemoryBackend::new()), Settings::default())
                 .await
@@ -510,8 +562,7 @@ impl Host {
             fm_authority,
         )
         .map_err(err)?;
-        self.node = Some(node);
-        let node = self.node.as_mut().expect("original Node owner");
+        let node = self.unattached.insert(Box::new(node));
         if !self.config.peers.is_empty() {
             node.bind_peers(
                 self.config
@@ -522,22 +573,34 @@ impl Host {
             )
             .map_err(err)?;
         }
-        node.apply_fresh_node_up_ack(&ack, &generation)
-            .map_err(err)?;
+        Ok(())
+    }
+
+    fn attach(&mut self, description: NodeDescription) -> Result<()> {
+        let ingress = self.config.ingress()?;
+        let (node, binding) = ControlledNode::new(
+            *self.unattached.take().expect("fresh Node"),
+            ingress,
+            description,
+            self.fm.as_ref().expect("bootstrapped FM"),
+        )
+        .map_err(|error| {
+            self.unattached = Some(error.node);
+            error.reason
+        })?;
+        self.fm_binding = Binding::Open(binding);
+        let node = self.node.insert(node);
+        for peer in &mut self.peers {
+            let link = peer.link.as_ref().expect("connected peer");
+            peer.binding = Binding::Open(
+                node.register_peer(&peer.placement.identity.native()?, link.clone())?,
+            );
+        }
         node.start(
             &self.config.package,
             &self.config.application,
             &self.config.parameters,
         )
-        .map_err(err)?;
-        self.bootstrapped = true;
-        self.description = Some(up.node);
-        self.status("running", None)?;
-        emit(
-            &mut std::io::stdout().lock(),
-            &serde_json::json!({"event": "running", "status": self.config.run_directory.join("status.json")}),
-        )?;
-        Ok(())
     }
 
     fn drive_node(&mut self, stopping: bool) -> Result<()> {
@@ -545,249 +608,28 @@ impl Host {
         // drive polls the owned child even before registration or after IPC loss.
         let result = node.drive();
         if self.lifetime == Lifetime::DisposablePair {
-            if let Some(process) = node.activation().process_status() {
+            if let Some(process) = node.process_status() {
                 if process.exit_observed && !(stopping && process.termination_requested) {
                     return Err(format!("paired application exited: pid={}", process.pid));
                 }
             }
         }
-        result.map_err(err)
-    }
-
-    async fn step(&mut self, stopping: bool) -> Result<()> {
-        let empty_before_drive = self.adapter.replies().is_empty();
-        self.drive_node(stopping)?;
-        self.observe_channels(stopping)?;
-        if !stopping && self.replacement.events.is_some() {
-            self.advance_replacement().await?;
-            self.advance_handover().await;
-        }
-        let control_unknown = self.error.is_some() || self.control_error().is_some();
-        let node = self.node.as_mut().expect("retained Node");
-        if let Some(description) = &self.description {
-            tokio::select! {
-                biased;
-                reply = self.upload.receive() => {
-                    self.upload.complete(node, reply, Instant::now())?;
-                }
-                _ = std::future::ready(()) => {}
-            }
-            if !stopping && !control_unknown {
-                self.upload.advance(
-                    node,
-                    description,
-                    self.fm.as_ref().filter(|link| Self::live(link)),
-                    Instant::now(),
-                )?;
-            }
-        }
-        self.adapter.capture(node);
-        // Retain timer-driven Activate retries and delayed replies until
-        // the successor's exact replay has been submitted to the RA.
-        let hold_peers = self.handover.waiting_for_activation_replay();
-        let target = self
-            .adapter
-            .peer_replies()
-            .front()
-            .filter(|_| !hold_peers)
-            .and_then(|reply| peer_target(&reply.effect));
-        let selected = target.and_then(|target| {
-            self.peers.iter().position(|peer| {
-                peer.placement
-                    .identity
-                    .native()
-                    .is_ok_and(|identity| &identity == target)
-            })
-        });
-        let fm = self.fm.as_ref().filter(|link| Self::live(link));
-        if self.lifetime == Lifetime::DisposablePair {
-            handover::OfflineReply::observe(
-                &mut self.offline_reply,
-                empty_before_drive,
-                fm.is_some(),
-                self.adapter.replies(),
-                || node.fm_session(),
-            );
-        }
-        self.adapter
-            .advance_with_peer(
-                node,
-                fm,
-                selected
-                    .and_then(|index| self.peers[index].link.as_ref())
-                    .filter(|link| Self::live(link)),
-                selected
-                    .map(|index| self.peers[index].placement.identity.native())
-                    .transpose()?
-                    .as_ref(),
-            )
-            .await?;
-        let pause_admission = control_unknown && !stopping;
-        if pause_admission && self.lifetime == Lifetime::FixedNode {
-            return Ok(());
-        }
-        for peer in &mut self.peers {
-            let Some(link) = peer.link.as_ref().filter(|link| Self::live(link)) else {
-                continue;
-            };
-            if self.adapter.peer_commands().len() == 32 {
-                break;
-            }
-            if peer.incoming.is_none() {
-                match link
-                    .receive_checked(Instant::now() + Duration::from_millis(1))
-                    .await
-                {
-                    Ok(incoming) => peer.incoming = incoming,
-                    Err(wire::ReceiveError::Transport(error)) => {
-                        channel_loss(
-                            &mut peer.loss,
-                            &format!("peer {}", peer.placement.identity.id),
-                            error,
-                            stopping,
-                        )?;
-                        if !stopping && self.lifetime == Lifetime::FixedNode {
-                            return Ok(());
-                        }
-                        continue;
-                    }
-                    Err(wire::ReceiveError::Invalid(error))
-                        if self.lifetime == Lifetime::DisposablePair
-                            && kuberic_fm::closed_one_way(link, &error) =>
-                    {
-                        continue
-                    }
-                    Err(wire::ReceiveError::Invalid(error)) => return Err(error),
-                }
-            }
-            // Complete the bounded wire handoff before its handler expires.
-            // Keep the original frame on this peer until RA admission resumes.
-            if pause_admission || hold_peers {
-                continue;
-            }
-            if let Some(incoming) = peer.incoming.take() {
-                match self.ingress.peer_incoming(
-                    node,
-                    &peer.placement.identity.native()?,
-                    &incoming,
-                    stopping,
-                )? {
-                    Some(id) => {
-                        match incoming.action()?.as_str() {
-                            "Activate" => {
-                                self.activate_submissions =
-                                    self.activate_submissions.saturating_add(1);
-                                self.last_activate_generation = decode_activate(&incoming.message)
-                                    .ok()
-                                    .map(|(_, header)| header.number.generation);
-                            }
-                            "GetLSN" => {
-                                self.get_lsn_submissions =
-                                    self.get_lsn_submissions.saturating_add(1)
-                            }
-                            _ => {}
-                        }
-                        self.adapter.track_peer_command(id)?;
-                    }
-                    None => peer.incoming = Some(incoming),
-                }
-            }
-        }
-        if pause_admission || self.adapter.acknowledgements().len() == 32 {
-            return Ok(());
-        }
-        if self.handover.negotiating() && node.generation_state().upload_pending {
-            return Ok(());
-        }
-        if let Some(link) = self.fm.as_ref().filter(|link| Self::live(link)) {
-            if self.fm_incoming.is_none() {
-                match link
-                    .receive_checked(Instant::now() + Duration::from_millis(1))
-                    .await
-                {
-                    Ok(incoming) => self.fm_incoming = incoming,
-                    Err(wire::ReceiveError::Transport(error)) => {
-                        channel_loss(&mut self.fm_loss, "FM", error, stopping)?;
-                        return Ok(());
-                    }
-                    Err(wire::ReceiveError::Invalid(error)) => return Err(error),
-                }
-            }
-            if let Some(mut incoming) = self.fm_incoming.take() {
-                let transition = if self.handover.negotiating() {
-                    match self.handover.transition(node, &incoming, &self.config) {
-                        Ok(next) => Some(next),
-                        Err(reason) => {
-                            self.fm_loss = Some(reason);
-                            link.retire();
-                            return Ok(());
-                        }
-                    }
-                } else {
-                    None
-                };
-                if !stopping {
-                    if let Some(admission) = self
-                        .handover
-                        .generation(&self.ingress, node, link, &mut incoming)
-                        .await?
-                    {
-                        match admission {
-                            Admission::Retained => self.fm_incoming = Some(incoming),
-                            Admission::Submitted(_) => {
-                                if let Some(next) = transition {
-                                    self.handover = next;
-                                }
-                            }
-                        }
-                        return Ok(());
-                    }
-                }
-                if self.adapter.reject_deprecated(node, &incoming)? {
-                    return Ok(());
-                }
-                match self.ingress.fm_incoming(node, link, &incoming, stopping)? {
-                    Admission::Retained => self.fm_incoming = Some(incoming),
-                    Admission::Submitted(acknowledgement) => {
-                        if matches!(
-                            self.handover,
-                            handover::Handover::Replay(handover::Replay::Activation)
-                        ) {
-                            self.activation_replays = self.activation_replays.saturating_add(1);
-                        }
-                        if let Some(next) = transition {
-                            self.handover = next;
-                        }
-                        if incoming.action()? == "AddReplica" {
-                            self.add_replica_submissions =
-                                self.add_replica_submissions.saturating_add(1);
-                        }
-                        if let Some(acknowledgement) = acknowledgement {
-                            self.adapter.track_acknowledgement(acknowledgement)?;
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
+        result
     }
 
     async fn close_replica(&mut self, deadline: Instant) -> Result<()> {
-        let partition = self.config.partition_id()?;
         let graceful = deadline.min(Instant::now() + Duration::from_secs(8));
         let mut requested = false;
         loop {
             let node = self.node.as_mut().expect("retained Node");
-            match node.snapshot(partition.guid.0).committed {
-                Some(state) if state.phase == ra::Phase::Closed && node.pending_commands() == 0 => {
-                    break
-                }
+            let pending = node.local_status().pending_commands;
+            match node.snapshot().committed {
+                Some(state) if state.phase == ra::Phase::Closed && pending == 0 => break,
                 Some(state) if !requested && state.phase != ra::Phase::Closing => {
-                    node.close(partition.clone(), ra::CloseMode::Close)
-                        .map_err(err)?;
+                    node.close(ra::CloseMode::Close)?;
                     requested = true;
                 }
-                None if node.pending_commands() == 0 => break,
+                None if pending == 0 => break,
                 _ => {}
             }
             if Instant::now() >= graceful {
@@ -800,35 +642,54 @@ impl Host {
     }
 
     async fn cleanup_node(&mut self, deadline: Instant) -> Result<()> {
-        let Some(node) = &self.node else {
+        if let Some(node) = &mut self.unattached {
+            // No application or ordinary RA work can start before attachment.
+            if !node.terminate().map_err(err)? {
+                return Err("unattached Node termination incomplete".into());
+            }
+            return node
+                .close_executor(deadline.saturating_duration_since(Instant::now()))
+                .await
+                .map_err(err);
+        }
+        // begin_shutdown rejects even an already accepted, unapplied proposal.
+        if self.error.is_none() {
+            if let Err(error) = self.settle_generation(deadline).await {
+                self.fail(error);
+            }
+        }
+        let Some(node) = &mut self.node else {
             return Ok(());
         };
-        let app_pid = node
-            .activation()
-            .process_status()
-            .map(|process| process.pid);
-        let root = node.activation().root().map(Path::to_path_buf);
+        node.begin_shutdown(deadline);
+        let app_pid = node.process_status().map(|process| process.pid);
+        let root = node.local_status().runtime_root.map(Path::to_path_buf);
         let failed_pair = self.lifetime == Lifetime::DisposablePair && self.error.is_some();
         if !failed_pair {
-            self.close_replica(deadline).await?;
+            if let Err(error) = self.close_replica(deadline).await {
+                self.fail(error);
+            }
         }
         loop {
             let node = self.node.as_mut().expect("retained Node");
-            let terminated = match node.terminate() {
-                Ok(terminated) => terminated,
-                Err(fube_node::local::Error::Activation(fube_hosting::local::LocalError::Busy)) => {
-                    false
-                }
-                Err(error) => return Err(err(error)),
-            };
-            if terminated && node.quiescent() {
+            if node.terminate()?
+                && node
+                    .try_close_executor(
+                        deadline
+                            .saturating_duration_since(Instant::now())
+                            .min(Duration::from_secs(3)),
+                    )
+                    .await?
+            {
                 break;
             }
-            if failed_pair {
-                // Drain local Hosting releases without dispatching or admitting repairs.
-                node.drive().map_err(err)?;
-            } else {
-                self.step(true).await?;
+            node.drive()?;
+            // A failed control exchange must not strand a Hosting release.
+            if let Err(error) = node.collect(Instant::now()) {
+                self.fail(error);
+            }
+            if let Err(error) = self.poll_events() {
+                self.fail(error);
             }
             if Instant::now() >= deadline {
                 return Err("original Node physical cleanup incomplete".into());
@@ -836,18 +697,10 @@ impl Host {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
         let node = self.node.as_ref().expect("retained Node");
-        node.close_executor(
-            deadline
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_secs(3)),
-        )
-        .await
-        .map_err(err)?;
-        let cleanup = node.activation().cleanup_status();
+        let cleanup = node.cleanup_status();
         if !cleanup.directory_released
             || !cleanup.logical_retired
             || node
-                .activation()
                 .process_status()
                 .is_some_and(|process| !process.reaped || !process.group_drained)
             || root.is_some_and(|root| root.exists())
@@ -864,7 +717,6 @@ impl Host {
         if let Err(error) = &node_result {
             self.fail(error.clone());
             if let Some(node) = &mut self.node {
-                node.stop_admission();
                 if let Err(error) = node.terminate() {
                     self.fail(format!("physical retirement: {error:?}"));
                 }
@@ -885,37 +737,30 @@ impl Host {
         } else {
             true
         };
-        if let Err(error) = self.observe_channels(true) {
+        let channels = self.close_channels(deadline).await;
+        let channels_closed = channels.is_ok();
+        if let Err(error) = channels {
             self.fail(error);
         }
-        let mut channels_closed = true;
-        for link in self
-            .fm
-            .iter()
-            .chain(self.peers.iter().filter_map(|peer| peer.link.as_ref()))
-            .chain(self.replacement.candidate.iter())
-        {
-            link.retire();
-            if let Err(error) = link.closed(deadline).await {
-                channels_closed = false;
-                self.adapter.record_error(format!(
-                    "original control Channel cleanup failed: {error:?}"
-                ));
-            }
-        }
-        if !channels_closed {
-            self.fail("original control Channel cleanup incomplete".into());
-        }
-        let pending_work = self.adapter.pending()
-            + self.adapter.semantic_pending()
+        let pending_work = self.held_input()
             + self.node.as_ref().map_or(0, |node| {
-                node.external_pending().len() + node.pending_lfum_uploads()
+                let p = node.pending();
+                p.tracked
+                    + p.semantic
+                    + p.external
+                    + p.uploads
+                    + p.command_receipts
+                    + p.effect_receipts
+                    + p.generation_exchanges
+                    + p.held_replies
+                    + p.closing
             });
+        let acquired = self.node.is_some() || self.unattached.is_some();
         Outcome {
             clean: node_result.is_ok() && store_closed && channels_closed && self.error.is_none(),
-            activation_acquired: self.node.is_some(),
-            application_cleaned: self.node.is_some() && node_result.is_ok(),
-            executor_closed: self.node.is_some() && node_result.is_ok(),
+            activation_acquired: acquired,
+            application_cleaned: acquired && node_result.is_ok(),
+            executor_closed: acquired && node_result.is_ok(),
             store_closed,
             channels_closed,
             pending_work,
@@ -1033,11 +878,14 @@ async fn run_inner(
         }
     }
     drop(authority);
-    if let handover::Handover::Connecting(task, _, _) = &mut owner.handover {
+    if let handover::Handover::Connecting(task, ..) = &mut owner.handover {
         task.abort();
         if let Ok(Ok((link, _))) = task.await {
             link.retire();
-            owner.fm = Some(link);
+            owner.fm_candidate = Some(link);
+        }
+        if let Err(error) = owner.cancel_permit() {
+            owner.fail(error);
         }
     }
     if let Err(error) = owner.status("stopping", None) {

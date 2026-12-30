@@ -137,11 +137,26 @@ async fn rebuild(interrupt_copy: bool) {
         assert_eq!(peer["building"], true);
         assert_eq!(peer["configured"], false);
         if interrupt_copy {
+            let assignment = cluster.status().unwrap()["pair_replacement"].clone();
+            assert_eq!(
+                assignment["replacement"],
+                serde_json::to_value(&fresh.placement).unwrap()
+            );
             fresh.crash_host();
             assert_eq!(reap(&mut cluster.nodes[victim]).await.signal(), Some(9));
             wait_application_stopped(fresh.application).await;
             let blocked = cluster.until_failed().await;
             assert!(blocked["service_endpoint"].is_null());
+            assert_eq!(blocked["pair_replacement"], assignment);
+            assert!(
+                blocked["error"].as_str().unwrap().contains(&format!(
+                    "replacement replica {}/{} on {}",
+                    fresh.placement.replica_id,
+                    fresh.placement.replica_instance,
+                    fresh.placement.identity.id
+                )),
+                "{blocked}"
+            );
             assert_eq!(
                 blocked["completed_configuration"],
                 degraded["completed_configuration"]

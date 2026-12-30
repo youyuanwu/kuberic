@@ -3108,6 +3108,16 @@ impl State {
             ensure!(loss.node == node, "another pair failed before repair");
             return Ok(&loss.unit);
         }
+        if let Some(pair) = self
+            .replacement()
+            .filter(|p| p.replacement == self.config.nodes[node])
+        {
+            let target = &pair.replacement;
+            bail!(
+                "replacement replica {}/{} on {} unavailable before admission was confirmed; cannot allocate another pair",
+                target.replica_id, target.replica_instance, target.identity.id
+            );
+        }
         ensure!(
             self.phase() == Phase::Serving && self.pending.is_none(),
             "pair loss requires stable Serving membership"

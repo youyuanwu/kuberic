@@ -1,7 +1,7 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use kube::CustomResourceExt;
-use kuberic_kind_tests::{driver, host::Cluster, Scenario};
+use kuberic_kind_tests::{driver, host::Cluster, CatchupCut, ConfigurationCut, PeerCut, Scenario};
 
 #[derive(Parser)]
 struct Arguments {
@@ -46,6 +46,10 @@ enum Operation {
             conflicts_with = "active_promotion"
         )]
         late_promotion: bool,
+        #[arg(long, value_enum, requires = "pending_promotion", conflicts_with_all = ["active_promotion", "late_promotion"])]
+        catchup: Option<CatchupCut>,
+        #[arg(long, value_enum, requires = "pending_promotion", conflicts_with_all = ["active_promotion", "late_promotion", "catchup"])]
+        peer_reply: Option<PeerCut>,
         #[arg(long, requires = "disposable_pairs", conflicts_with_all = ["healthy_fm_restart", "after_secondary_removal", "after_primary_removal"])]
         admission_restart: bool,
         #[arg(long, requires = "admission_restart", conflicts_with = "activation_restart", value_parser = ["original", "promoted"])]
@@ -58,8 +62,14 @@ enum Operation {
         build_restart: bool,
         #[arg(long, requires = "build_restart")]
         active_copy: bool,
+        #[arg(long, requires = "build_restart", conflicts_with = "active_copy")]
+        lost_build_reply: bool,
+        #[arg(long, value_enum, requires = "disposable_pairs", conflicts_with_all = ["healthy_fm_restart", "after_secondary_removal", "after_primary_removal", "admission_restart", "build_restart"])]
+        lost_configuration_reply: Option<ConfigurationCut>,
         #[arg(long, conflicts_with_all = ["early_delete", "staggered_shutdown", "primary_app_failover", "secondary_app_repair", "hold_copy", "switchover", "node_authority"])]
         disposable_pairs: bool,
+        #[arg(long, requires = "disposable_pairs", conflicts_with_all = ["healthy_fm_restart", "after_secondary_removal", "after_primary_removal", "admission_restart", "build_restart", "lost_configuration_reply"])]
+        replacement_loss: bool,
         #[arg(long, conflicts_with_all = ["staggered_shutdown", "primary_app_failover", "secondary_app_repair"])]
         early_delete: bool,
         #[arg(long, conflicts_with_all = ["primary_app_failover", "secondary_app_repair"])]
@@ -89,6 +99,12 @@ enum Operation {
         #[arg(long)]
         node_index: usize,
     },
+    CrashIdleHost {
+        #[arg(long)]
+        cohort: String,
+        #[arg(long)]
+        node_index: usize,
+    },
     InspectNode {
         #[arg(long)]
         cohort: String,
@@ -102,6 +118,14 @@ enum Operation {
         node_index: usize,
     },
     CopyBarrier {
+        #[arg(long, value_enum, conflicts_with_all = ["activation", "promotion", "current_configuration", "admission", "removal", "build_replay", "configuration_replay", "catchup"])]
+        peer_reply: Option<PeerCut>,
+        #[arg(long, value_enum, conflicts_with_all = ["activation", "promotion", "current_configuration", "admission", "removal", "build_replay", "configuration_replay"])]
+        catchup: Option<CatchupCut>,
+        #[arg(long, value_enum, conflicts_with_all = ["activation", "promotion", "current_configuration", "admission", "removal", "build_replay"])]
+        configuration_replay: Option<ConfigurationCut>,
+        #[arg(long, conflicts_with_all = ["activation", "promotion", "current_configuration", "admission", "removal"])]
+        build_replay: bool,
         #[arg(long, conflicts_with_all = ["activation", "promotion", "current_configuration", "admission"])]
         removal: bool,
         #[arg(long, conflicts_with_all = ["activation", "promotion", "current_configuration"])]
@@ -152,13 +176,18 @@ async fn main() -> Result<()> {
             pending_promotion,
             active_promotion,
             late_promotion,
+            catchup,
+            peer_reply,
             admission_restart,
             late_admission,
             activation_restart,
             after_promotion,
             build_restart,
             active_copy,
+            lost_build_reply,
+            lost_configuration_reply,
             disposable_pairs,
+            replacement_loss,
             early_delete,
             staggered_shutdown,
             primary_app_failover,
@@ -167,12 +196,16 @@ async fn main() -> Result<()> {
             switchover,
             node_authority,
         } => {
-            let scenario = if after_promotion {
+            let scenario = if let Some(cut) = lost_configuration_reply {
+                Scenario::LostConfigurationReply(cut)
+            } else if after_promotion {
                 Scenario::PromotedActivationFmRestart
             } else if activation_restart {
                 Scenario::ActivationFmRestart
             } else if active_copy {
                 Scenario::ActiveCopyFmRestart
+            } else if lost_build_reply {
+                Scenario::LostBuildReplyFmRestart
             } else if build_restart {
                 Scenario::BuildFmRestart
             } else if late_admission.as_deref() == Some("promoted") {
@@ -181,6 +214,10 @@ async fn main() -> Result<()> {
                 Scenario::LateAdmissionFmRestart
             } else if admission_restart {
                 Scenario::AdmissionFmRestart
+            } else if let Some(cut) = peer_reply {
+                Scenario::PeerPromotionFmRestart(cut)
+            } else if let Some(cut) = catchup {
+                Scenario::CatchupFmRestart(cut)
             } else if late_promotion {
                 Scenario::LatePromotionFmRestart
             } else if active_promotion {
@@ -201,6 +238,8 @@ async fn main() -> Result<()> {
                 Scenario::RepairedFmRestart
             } else if healthy_fm_restart {
                 Scenario::HealthyFmRestart
+            } else if replacement_loss {
+                Scenario::ReplacementLoss
             } else if disposable_pairs {
                 Scenario::DisposablePairs
             } else if node_authority {
@@ -232,6 +271,9 @@ async fn main() -> Result<()> {
         Operation::CrashSecondaryApp { cohort, node_index } => {
             driver::crash_secondary_app(&serde_json::from_str(&cohort)?, node_index)?;
         }
+        Operation::CrashIdleHost { cohort, node_index } => {
+            driver::crash_idle_host(&serde_json::from_str(&cohort)?, node_index)?;
+        }
         Operation::InspectNode { cohort, node_index } => {
             println!(
                 "{}",
@@ -245,6 +287,10 @@ async fn main() -> Result<()> {
             );
         }
         Operation::CopyBarrier {
+            peer_reply,
+            catchup,
+            configuration_replay,
+            build_replay,
             removal,
             admission,
             activation,
@@ -262,7 +308,15 @@ async fn main() -> Result<()> {
                     node_index,
                     hold,
                     release,
-                    if removal {
+                    if let Some(cut) = peer_reply {
+                        driver::Barrier::PeerReply(cut)
+                    } else if let Some(cut) = catchup {
+                        driver::Barrier::Catchup(cut)
+                    } else if let Some(cut) = configuration_replay {
+                        driver::Barrier::ConfigurationReplay(cut)
+                    } else if build_replay {
+                        driver::Barrier::BuildReplay
+                    } else if removal {
                         driver::Barrier::Removal
                     } else if admission {
                         driver::Barrier::Admission

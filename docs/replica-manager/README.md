@@ -70,8 +70,8 @@ adds real-cluster qualification for behavior the local fixtures cannot prove.
   operator commits its decisions. A candidate recommendation from an RA
   is evidence for another FM decision, not permission to change membership.
 - **Kuberic Node** observes the parent, authorizes routes and supervises
-  the pair. The pinned fube provides `ControlledNode` for native dispatch;
-  Kuberic still uses `Adapter` until the [migration](fube-replica-host.md#migration-and-acceptance).
+  the pair. Both Node lifetimes use fube's [ControlledNode](fube-replica-host.md)
+  for native dispatch.
 - **Fube RA** continues to run the [swap](../../fube/crates/libs/fube-ra/src/swap.rs)
   and [membership](../../fube/crates/libs/fube-ra/src/reconfiguration.rs)
   state machines. Keep peer progress queries, history comparison,

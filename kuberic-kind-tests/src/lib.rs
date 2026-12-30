@@ -6,6 +6,76 @@ mod deployed;
 pub mod driver;
 pub mod host;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum PeerCut {
+    Election,
+    Deactivation,
+    Activation,
+}
+
+impl PeerCut {
+    fn argument(self) -> &'static str {
+        match self {
+            Self::Election => "election",
+            Self::Deactivation => "deactivation",
+            Self::Activation => "activation",
+        }
+    }
+
+    fn reply(self) -> &'static str {
+        match self {
+            Self::Election => "GetLsnReply",
+            Self::Deactivation => "DeactivateReply",
+            Self::Activation => "ActivateReply",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum CatchupCut {
+    Install,
+    Quorum,
+}
+
+impl CatchupCut {
+    fn argument(self) -> &'static str {
+        match self {
+            Self::Install => "install",
+            Self::Quorum => "quorum",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum ConfigurationCut {
+    Removal,
+    Promotion,
+    Admission,
+    PromotedAdmission,
+}
+
+impl ConfigurationCut {
+    fn argument(self) -> &'static str {
+        match self {
+            Self::Removal => "removal",
+            Self::Promotion => "promotion",
+            Self::Admission => "admission",
+            Self::PromotedAdmission => "promoted-admission",
+        }
+    }
+
+    fn primary(self) -> usize {
+        match self {
+            Self::Removal | Self::Admission => 1,
+            Self::Promotion | Self::PromotedAdmission => 0,
+        }
+    }
+
+    fn admission(self) -> bool {
+        matches!(self, Self::Admission | Self::PromotedAdmission)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scenario {
     Bootstrap,
@@ -14,6 +84,7 @@ pub enum Scenario {
     StaggeredShutdown,
     PrimaryAppFailover,
     DisposablePairs,
+    ReplacementLoss,
     HealthyFmRestart,
     RepairedFmRestart,
     SecondaryRepairedFmRestart,
@@ -22,9 +93,13 @@ pub enum Scenario {
     LateRemovalFmRestart,
     PendingPromotionFmRestart,
     ActivePromotionFmRestart,
+    CatchupFmRestart(CatchupCut),
+    PeerPromotionFmRestart(PeerCut),
     LatePromotionFmRestart,
     RemovedPrimaryFmRestart,
     BuildFmRestart,
+    LostBuildReplyFmRestart,
+    LostConfigurationReply(ConfigurationCut),
     ActiveCopyFmRestart,
     ActivationFmRestart,
     PromotedActivationFmRestart,
@@ -41,12 +116,25 @@ impl Scenario {
         self == Self::HealthyFmRestart
             || self.expects_refusal()
             || self.activation_slots().is_some()
-            || self.interrupts_repair()
+            || self.holds_repair_commit()
+            || self == Self::LostBuildReplyFmRestart
+            || self.lost_configuration().is_some()
             || self.removed_slot().is_some()
             || self.restart_after_repair()
     }
 
-    fn interrupts_repair(self) -> bool {
+    fn replays_build(self) -> bool {
+        matches!(self, Self::BuildFmRestart | Self::LostBuildReplyFmRestart)
+    }
+
+    fn lost_configuration(self) -> Option<ConfigurationCut> {
+        match self {
+            Self::LostConfigurationReply(cut) => Some(cut),
+            _ => None,
+        }
+    }
+
+    fn holds_repair_commit(self) -> bool {
         matches!(
             self,
             Self::PendingRemovalFmRestart
@@ -78,6 +166,9 @@ impl Scenario {
     }
 
     fn held_copy_slots(self) -> Option<(usize, usize)> {
+        if let Some(cut) = self.lost_configuration().filter(|cut| cut.admission()) {
+            return Some((1 - cut.primary(), cut.primary()));
+        }
         self.activation_slots()
             .or_else(|| self.late_admission_slots())
     }
@@ -85,6 +176,8 @@ impl Scenario {
     fn promotion_barrier(self) -> Option<driver::Barrier> {
         match self {
             Self::ActivePromotionFmRestart => Some(driver::Barrier::Promotion),
+            Self::CatchupFmRestart(cut) => Some(driver::Barrier::Catchup(cut)),
+            Self::PeerPromotionFmRestart(cut) => Some(driver::Barrier::PeerReply(cut)),
             Self::LatePromotionFmRestart => Some(driver::Barrier::CurrentConfiguration),
             _ => None,
         }
@@ -92,6 +185,9 @@ impl Scenario {
 
     fn pending_removal(self) -> bool {
         self.promotion_barrier().is_some()
+            || self
+                .lost_configuration()
+                .is_some_and(|cut| !cut.admission())
             || matches!(
                 self,
                 Self::PendingRemovalFmRestart
@@ -111,28 +207,35 @@ impl Scenario {
 
     fn removed_slot(self) -> Option<usize> {
         match self {
+            Self::LostConfigurationReply(cut) if !cut.admission() => Some(1 - cut.primary()),
             Self::RemovedSecondaryFmRestart
             | Self::PendingRemovalFmRestart
             | Self::LateRemovalFmRestart => Some(0),
             Self::RemovedPrimaryFmRestart
             | Self::PendingPromotionFmRestart
             | Self::ActivePromotionFmRestart
+            | Self::CatchupFmRestart(_)
+            | Self::PeerPromotionFmRestart(_)
             | Self::LatePromotionFmRestart => Some(1),
             _ => None,
         }
     }
 
     fn secondary_first(self) -> bool {
-        matches!(
-            self,
-            Self::SecondaryRepairedFmRestart
-                | Self::RemovedSecondaryFmRestart
-                | Self::PendingRemovalFmRestart
-                | Self::LateRemovalFmRestart
-                | Self::ActiveCopyFmRestart
-                | Self::LateAdmissionFmRestart
-                | Self::ActivationFmRestart
-        )
+        self.lost_configuration()
+            .is_some_and(|cut| cut.primary() == 1)
+            || matches!(
+                self,
+                Self::SecondaryRepairedFmRestart
+                    | Self::ReplacementLoss
+                    | Self::RemovedSecondaryFmRestart
+                    | Self::PendingRemovalFmRestart
+                    | Self::LateRemovalFmRestart
+                    | Self::LostBuildReplyFmRestart
+                    | Self::ActiveCopyFmRestart
+                    | Self::LateAdmissionFmRestart
+                    | Self::ActivationFmRestart
+            )
     }
 
     fn restart_after_repair(self) -> bool {
@@ -143,7 +246,7 @@ impl Scenario {
     }
 
     fn disposable_pairs(self) -> bool {
-        self == Self::DisposablePairs || self.restarts_fm()
+        matches!(self, Self::DisposablePairs | Self::ReplacementLoss) || self.restarts_fm()
     }
 
     pub fn name(self) -> &'static str {
@@ -154,6 +257,7 @@ impl Scenario {
             Self::StaggeredShutdown => "staggered-shutdown",
             Self::PrimaryAppFailover => "primary-app-failover",
             Self::DisposablePairs => "disposable-pairs",
+            Self::ReplacementLoss => "replacement-loss",
             Self::HealthyFmRestart => "healthy-fm-restart",
             Self::RepairedFmRestart => "repaired-fm-restart",
             Self::SecondaryRepairedFmRestart => "secondary-repaired-fm-restart",
@@ -162,9 +266,21 @@ impl Scenario {
             Self::LateRemovalFmRestart => "late-removal-fm-restart",
             Self::PendingPromotionFmRestart => "pending-promotion-fm-restart",
             Self::ActivePromotionFmRestart => "active-promotion-fm-restart",
+            Self::CatchupFmRestart(CatchupCut::Install) => "catchup-install-fm-restart",
+            Self::CatchupFmRestart(CatchupCut::Quorum) => "catchup-quorum-fm-restart",
+            Self::PeerPromotionFmRestart(PeerCut::Election) => "election-fm-restart",
+            Self::PeerPromotionFmRestart(PeerCut::Deactivation) => "deactivation-fm-restart",
+            Self::PeerPromotionFmRestart(PeerCut::Activation) => "promotion-activation-fm-restart",
             Self::LatePromotionFmRestart => "late-promotion-fm-restart",
             Self::RemovedPrimaryFmRestart => "removed-primary-fm-restart",
             Self::BuildFmRestart => "build-fm-restart",
+            Self::LostBuildReplyFmRestart => "lost-build-reply-fm-restart",
+            Self::LostConfigurationReply(cut) => match cut {
+                ConfigurationCut::Removal => "lost-removal-reply-fm-restart",
+                ConfigurationCut::Promotion => "lost-promotion-reply-fm-restart",
+                ConfigurationCut::Admission => "lost-admission-reply-fm-restart",
+                ConfigurationCut::PromotedAdmission => "lost-promoted-admission-reply-fm-restart",
+            },
             Self::ActiveCopyFmRestart => "active-copy-fm-restart",
             Self::ActivationFmRestart => "activation-fm-restart",
             Self::PromotedActivationFmRestart => "promoted-activation-fm-restart",

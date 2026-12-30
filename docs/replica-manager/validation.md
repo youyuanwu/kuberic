@@ -99,10 +99,10 @@ in the current fixed-Node profile or evidence that an RA store is required.
 - [x] **ControlledNode API availability:** [fube `691f1c3`](fube-node-compatibility.md#what-the-new-pin-covers)
   provides lifecycle observations, typed executor close, exact FM reply
   matching and an irreversible local failure fence.
-- [ ] **ControlledNode adoption:** replace `Adapter` and run the
-  [downstream acceptance gate](fube-node-compatibility.md#downstream-acceptance-gate).
-  Neither the upstream fixtures nor the `Adapter` results below establish
-  three-Node parity with the new owner.
+- [x] **ControlledNode adoption:** [both Node lifetimes](../../kuberic-node/src/dispatch.rs)
+  use a single owner after fresh NodeUp. Run the
+  [downstream acceptance gate](fube-node-compatibility.md#downstream-acceptance-gate)
+  for changes to dispatch, recovery or cleanup.
 - [x] **Standalone FM:** isolate loss to one pair from stable membership.
   [State tests](../../kuberic-tests/tests/reconciliation.rs) permute report,
   EOF and termination. [Wire tests](../../kuberic-tests/tests/wire.rs) lose
@@ -128,6 +128,11 @@ in the current fixed-Node profile or evidence that an RA store is required.
   exercises application and RA host loss, kubelet termination, changed
   Pod IPs, scoped Node API access, two rebuilds and live ClusterIP routing.
   It requires an intact supervisor, a running operator and healthy workers.
+- [x] **Replacement host loss during copy (refusal only):** [KinD](../../kuberic-kind-tests/README.md#replacement-loss-during-copy)
+  kills the bound Idle's RA host after Secondary loss. Retain the two voters,
+  assignment and failed resources with routing disabled. Check the original
+  survivors after the copy callback deadline. The [FM state test](../../kuberic-tests/tests/reconciliation.rs)
+  also rejects staged build and admission replies after a disconnect.
 - [x] **Healthy FM restart:** the [KinD restart journeys](../../kuberic-kind-tests/README.md#healthy-fm-restart)
   restart once after initial admission, first Primary repair or first
   Secondary repair. They preserve all three current replicas, the Primary
@@ -139,6 +144,12 @@ in the current fixed-Node profile or evidence that an RA store is required.
   It restarts the operator, checks the committed Primary and both surviving
   processes, and requires one admission followed by successful promotion of
   the rebuilt member and further writes.
+- [x] **Configuration reply written but not processed:** [KinD](../../kuberic-kind-tests/README.md#configuration-reply-written-before-fm-exit)
+  pauses the old FM at `End` during Secondary removal, Primary promotion
+  and admission under either Primary. Release the callback with the old
+  socket open and require the original owner to drain before FM exit.
+  Require one exact successor replay, no new election and no repeated
+  build or activation for an already completed admission.
 - [x] **Secondary removal before status commit:** [KinD](../../kuberic-kind-tests/README.md#restart-during-the-secondary-removal-status-commit)
   rejects the first owner's two-voter write. Keep the original bindings
   and accepted three-voter loss until both survivors prove removal. Require
@@ -154,6 +165,13 @@ in the current fixed-Node profile or evidence that an RA store is required.
   rejects the original owner's two-voter write after a completed swap.
   Require the same winner, progress, endpoint and `GetLSN` counts across
   takeover, followed by cold replacement, a second failover and writes.
+- [x] **FM exit during promotion peer exchanges (refusal only):**
+  [KinD](../../kuberic-kind-tests/README.md#restart-during-promotion-peer-exchanges)
+  withholds `GetLSNReply`, `DeactivateReply` or `ActivateReply` before send. Release the
+  gate after disconnect and verify the exact pending action and both
+  generation-one sessions survive refusal. Require no listener during
+  election and read-only access during deactivation and activation.
+  A completed Secondary must not count as an acknowledgement at the candidate.
 - [x] **FM exit during Primary role change (refusal only):** [KinD](../../kuberic-kind-tests/README.md#restart-during-primary-role-change)
   holds the candidate at `Catchup` until its handover is refused. The
   callback then returns but the swap stops at `Deactivate`. Both survivors
@@ -161,6 +179,12 @@ in the current fixed-Node profile or evidence that an RA store is required.
   The candidate serves the acknowledged value directly but rejects a
   write. The Service stays disabled and the parent retains the original
   loss, three voters and failed Pod.
+- [x] **FM exit during promotion catch-up (refusal only):**
+  [KinD](../../kuberic-kind-tests/README.md#restart-during-promotion-catch-up)
+  holds replica-set installation and the quorum wait separately. Require
+  an open listener that refuses reads and writes, followed by read-only
+  access at `Deactivate`. Preserve both original progress samples and
+  generation-one sessions without another election or allocation.
 - [x] **FM exit during the final promotion callback (refusal only):**
   [KinD](../../kuberic-kind-tests/README.md#restart-during-the-final-promotion-callback)
   holds `End` after peer activation. The candidate refuses writes until
@@ -171,6 +195,10 @@ in the current fixed-Node profile or evidence that an RA store is required.
   holds the Primary's copy-state enumeration across restart. Completion
   leaves an unsent reply on the fenced session. No additional `AddReplica`
   submission, vote, new allocation or client routing is allowed.
+- [x] **Build reply written but not processed:** [KinD](../../kuberic-kind-tests/README.md#restart-after-build-completion)
+  stops FM 1 before releasing the original Primary's copy stream. Require
+  one completed reply write and a drained owner before killing FM 1.
+  FM 2 must recover by exact replay without enumerating copy state again.
 - [x] **Build completed before admission intent:** [KinD](../../kuberic-kind-tests/README.md#restart-after-build-completion)
   rejects the first `admitRepair` write after Primary replacement. The
   successor must recover the build result, admit that Idle once and
@@ -295,7 +323,10 @@ requires confirmed predecessor closure. `pending_fm_replies()` allows
 exact typed comparisons, not request-to-link provenance or retirement.
 Its [two-Node tests](../../fube/docs/cluster/ExternalRaDispatch.md#implementation-and-acceptance)
 distinguish written-but-unapplied build replay from an unsent reply after
-active copy. These do not replace the Kuberic process and KinD journeys.
+active copy. The three-Node KinD cases exercise both outcomes with the
+same initial Secondary loss, replacement and parent authority. The Node's
+`build_reply_writes` counts only `Written` events for an `AddReplicaReply`
+action ID. Neither that counter nor an empty queue proves FM receipt.
 
 Do not intercept `take_effect_receipts()` in Kuberic. It drains the whole
 batch and cannot restore unrelated receipts on rejection. `retire_peer`
@@ -306,8 +337,8 @@ Never fabricate an ACK or move an old attempt onto a new link.
 **Local qualification, not an authorization API.** The
 [Node](../../kuberic-node/src/handover.rs) records `offline_reply` only
 when a previously empty FM queue gains a single result and the drive
-loop offers no FM link. Offering a link invalidates the observation
-before the adapter runs. Validate the observed session against the
+loop offers no FM link. A route, attempted send or buffered receipt
+invalidates the observation. Validate the observed session against the
 configured incarnation and proposed, receive and send generations, and
 the dispatch against the exact partition and live Primary. For a build
 check `RemoteIdle` and the retained successful build. For configuration
@@ -318,10 +349,14 @@ do not add those counts. This does **not** prove the
 original request's transport provenance, an empty hidden backlog, or
 current parent authority. It is never read by the recovery decision.
 
-**Controlled migration gate.** Withhold the first FM reply while another
+**Controlled owner gate.** Withhold the first FM reply while another
 arrives. The second can remain in the Node even when only one action is
 visible. Suppress the stamp if either receipt count is nonzero, including
-when a backlog appears after capture. Revoke a lost FM binding before
+when a backlog appears after capture. Late promotion and removal can
+leave additional receipts behind an exact successful configuration reply.
+[KinD](../../kuberic-kind-tests/src/host.rs) checks that the collected
+reply still matches the committed result, the original generation remains
+blocked, and the stamp is absent in that case. Revoke a lost FM binding before
 `advance` and verify that valid offline build, promotion and configuration
 results keep their original action IDs through refusal. Test an obsolete
 head separately; its retirement while active is not a delivery receipt.
@@ -359,7 +394,9 @@ a successful availability test.
 | Replacement fails before admission | Do not count its vote or reuse its identity. Block further allocation until retirement and a new allocation fence are defined. |
 | B.1 loses volatile state after A.1+B.1 acknowledge X; A.1 then disappears | B.2+C.1 must not elect a Primary or claim X survived. |
 | FM dies after promotion, before C is committed | Recover the exact result from original participants or block. A role label alone is insufficient. |
+| FM dies with a progress, deactivation or activation reply still on the surviving Secondary | Block at the original promotion stage. Do not count the reply, rerun the election or advance the swap. |
 | FM dies during the candidate's Primary callback | Block without a completed swap. Check direct access separately from Service routing; a successful read is not write authority. |
+| FM dies during catch-up installation or quorum wait | Reject takeover despite the open listener. Verify direct reads become available only after catch-up and writes stay blocked. |
 | FM dies after peer activation, during the final configuration callback | Keep the unsent swap result and original loss. A blocked FM can coexist with a writable native Primary. |
 | One pair dies and FM restarts before repair | Fence old FM sessions, account for the absent binding and resume with original survivors or block. No dependency on a dead RA's ACK. |
 | Coordinator dies during demotion, GetLSN, catch-up, deactivation, activation or final reply | Test each stage separately, then with FM restart. No rollback to C, blind epoch advance or reuse of a lost vote. |

@@ -31,9 +31,12 @@ when an explicit target directory is set, separate from the outer test
 runner's lock. Image staging uses that same target root. Only staged executables and sample manifests enter Docker's
 build context. Each scenario gets its own namespace, service account, Role,
 RoleBinding and non-restarting driver Job. Successful lifecycle namespaces
-are deleted. The [late removal](#restart-during-the-final-secondary-removal-callback),
+are deleted. The [replacement loss](#replacement-loss-during-copy),
+[late removal](#restart-during-the-final-secondary-removal-callback),
 [active-copy](#restart-during-active-copy),
+[promotion peer exchanges](#restart-during-promotion-peer-exchanges),
 [role change](#restart-during-primary-role-change),
+[promotion catch-up](#restart-during-promotion-catch-up),
 [late promotion](#restart-during-the-final-promotion-callback) and
 [late admission](#restart-during-the-final-admission-callback) refusal tests
 retain their blocked sets until the owned cluster is deleted.
@@ -92,6 +95,22 @@ becomes Primary on the second cycle. Final cleanup is matched to the last
 cohort, not the original Pod names. Only the host injects faults; the driver
 has no workload mutation privileges.
 
+## Replacement loss during copy
+
+`replacement_loss_during_copy` crashes a Secondary application, then
+holds the original Primary's copy stream for the newly bound Idle. With
+the build still pending, the host kills that Idle's RA host. Release the
+copy stream after FM disconnect unless it was already cancelled, then
+check both survivors beyond the eight-second callback deadline. The
+operator stays up. The parent must enter `Blocked`, disable the
+client Service and retain the same two voters, removal epoch, retirement
+record and replacement binding without accepting `admitRepair`.
+
+The host checks the supervisor crash report against the targeted application
+and placement, and verifies the failed Pod, its finalizer and its mounted
+ConfigMap are retained. This is a refusal, not a second repair or a normal
+teardown. The owned cluster's deletion removes the blocked namespace.
+
 ## Healthy FM restart
 
 ```sh
@@ -135,13 +154,39 @@ the same retained predecessor and no replacement. Normal repair must then
 preserve the Primary endpoint and writes, and the rebuilt member must
 take over after a subsequent Primary crash.
 
+## Configuration reply written before FM exit
+
+The `lost_removal_reply_fm_restart`, `lost_promotion_reply_fm_restart`,
+`lost_admission_reply_fm_restart` and `lost_promoted_admission_reply_fm_restart`
+cases hold the final current-configuration callback at `End`. The host
+stops the operator, checks that it is stopped, then releases the callback
+with generation one's socket still connected. Before killing the operator,
+require native completion at the same epoch, a new `DoReconfigurationReply`
+write and no outstanding work. The old FM cannot process the result.
+No admission policy rejects a status write in these cases.
+
+The successor must replay the retained configuration exactly once on the
+Primary and commit the accepted intent. Compare survivor processes, endpoints
+and `GetLSN` counts across restart. A promoted Primary must retain its original
+election progress. Neither admission case may repeat build or activation.
+After removal or promotion the normal repair must still replace the failed
+pair. All four cases exercise another Primary loss, writes and teardown.
+
+```sh
+cargo test --locked -p kuberic-kind-tests --test kind lost_ -- --ignored --test-threads=2
+```
+
 ## Offline reply checks
 
 The active-copy, late-removal, late-promotion and both late-admission
-journeys require a single [offline reply observation](../docs/replica-manager/validation.md#reply-retirement-review)
-on the original Primary session after the callback returns. Check the
-kind, old FM instance and generation, current replica epoch and operation.
-No other Node may report one. The unfinished Primary role change is the
+journeys require one exact collected result on the original Primary session
+after the callback returns, with no in-flight or uncertain write. When both
+receipt counts have stayed zero, require the [offline reply observation](../docs/replica-manager/validation.md#reply-retirement-review)
+with the kind, old FM instance and generation, replica epoch and operation.
+When receipts are buffered behind that head or `offline_reply_suppressed`
+records a previous backlog for it, require the observation to be absent;
+the typed result and refusal checks still apply. No other Node may
+report one. The unfinished Primary role change is the
 negative control: no successful result exists even after callback release.
 All of these journeys still require refusal, not a new delivery.
 
@@ -170,6 +215,36 @@ epoch before replacement. The host compares the promoted endpoint, both
 progress samples and `GetLSN` counts across restart and repair. A second
 Primary crash must promote the rebuilt member and preserve writes.
 
+## Restart during promotion peer exchanges
+
+`peer_election_fm_restart` holds the surviving Secondary's `GetLSNReply`.
+The candidate has only its own progress sample, so its Primary role in
+the RA does not imply an elected winner. Require a refused connection
+to its Pod, not a timeout. `peer_deactivation_fm_restart` holds
+`DeactivateReply` after both samples and catch-up. The candidate is at
+`Deactivate` and the survivor at `Deactivated`. A direct read must return
+the acknowledged value, but a write must fail.
+
+`peer_activation_fm_restart` holds the surviving Secondary's `ActivateReply`.
+The Secondary has completed the swap locally, but the candidate is still at
+`Activate` with no activation acknowledgement. Require the same read-only
+access as at `Deactivate`, not the write access of a finished promotion.
+This is not activation of a freshly built Idle during repair admission.
+
+The KinD image enables the Node's off-by-default `kind-faults` feature.
+The host arms a temporary file in the surviving Node's run directory
+before crashing the Primary. It delays the selected offer before the
+controlled owner starts a send; neither process nor lease renewal is
+paused. After the original FM disconnects, remove the gate and require
+the same action ID, operation and peer destination to remain pending.
+All three cases retain the original voters, accepted loss and failed Pod with
+the Service disabled. The gate is not a recovery record or a production
+Node option.
+
+```sh
+cargo test --locked -p kuberic-kind-tests --test kind peer_ -- --ignored --test-threads=2
+```
+
 ## Restart during Primary role change
 
 `active_promotion_fm_restart` enables pending-promotion recovery without
@@ -187,6 +262,25 @@ retained. Once the candidate reaches `Deactivate`, a direct Pod read must
 return the acknowledged value with `write=ReconfigurationPending`. A
 direct write must return `ERR NotPrimary` and leave the next read unchanged.
 Do not remove finalizers to simulate successful teardown.
+
+## Restart during promotion catch-up
+
+`catchup_install_fm_restart` holds the candidate's replicator just before
+installing its catch-up configuration. `catchup_quorum_fm_restart` lets
+installation finish and holds the subsequent wait for write quorum.
+Both callbacks are inside the RA's `Catchup` stage, after the application
+has opened its Primary listener. Neither is a completed promotion.
+
+The driver probes that listener directly while the callback is held.
+Both reads and writes must return `ERR NotPrimary`. Release only after
+the original FM disconnects and the candidate refuses handover. At
+`Deactivate` the last acknowledged value must be readable, but a write
+must still fail. Check the original election progress, survivor processes,
+failed Pod and pending loss as in the Primary role-change case.
+
+```sh
+cargo test --locked -p kuberic-kind-tests --test kind catchup_ -- --ignored --test-threads=2
+```
 
 ## Restart during the final promotion callback
 
@@ -222,6 +316,14 @@ and its processes.
 
 ## Restart after build completion
 
+`lost_build_reply_fm_restart` holds the original Primary's copy stream
+after Secondary loss. The host stops the operator process and verifies
+its stopped state before releasing copy. With the old socket still open,
+the Primary must finish the build, write one `AddReplicaReply` and drain.
+The host re-arms the copy barrier, then kills the stopped operator. The
+successor must replay the request and admit the same Idle without touching
+the barrier. No admission policy or change to the operator is needed.
+
 `build_fm_restart` rejects only the original operator's `admitRepair`
 status write with a temporary policy scoped to the sample set. The host
 waits for that rejection, proving the old FM received the native build
@@ -230,7 +332,9 @@ The host checks the same processes, endpoints and replica identities
 before and after restart, with just one epoch increment and the bound
 Idle becoming Secondary. The driver verifies promotion and further writes
 after another Primary crash. This does not simulate loss during active copy
-or a reply still queued at the Node.
+or a reply still queued at the Node. Both restart cases require exactly
+one additional `AddReplica` submission and one additional completed reply
+write on the Primary, with no build traffic on either other Node.
 
 ## Restart during Secondary activation
 
@@ -241,12 +345,16 @@ one acknowledgement at the Primary and a completed surviving Secondary.
 It kills the operator, waits for generation two on the Primary and disabled
 client routing, then releases the callback.
 
+`early_activation_fm_restart` releases the callback after the disconnected
+Primary drains, while it still has generation one. It requires the Primary
+to transfer the delayed reply into fube's hold before dialing the successor.
+
 `promoted_activation_fm_restart` arms the first candidate's copy-state
 barrier before crashing the original Primary. After promotion it holds
 the replacement's role callback as above. The host requires the same
 promoted endpoint, completed swap and election progress across restart.
 
-Both journeys require the same three processes, one accepted FM activation
+All three journeys require the same three processes, one accepted FM activation
 replay on the Primary and no new `GetLSN` or `AddReplica` submissions.
 Only the replacement may receive another `Activate`, and it must receive
 one in the successor generation. The native retry timer can produce more

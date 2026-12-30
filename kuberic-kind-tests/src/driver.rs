@@ -16,7 +16,7 @@ use tokio::{
     time::Instant,
 };
 
-use crate::Scenario;
+use crate::{CatchupCut, ConfigurationCut, PeerCut, Scenario};
 
 const BUDGET: Duration = Duration::from_secs(180);
 pub const COPY_CONTROL_ROOT: &str = "/run/fube/qualification";
@@ -122,11 +122,25 @@ pub async fn probe_node_authority(
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Barrier {
     Copy,
+    BuildReplay,
+    ConfigurationReplay(ConfigurationCut),
     Activation,
     Promotion,
+    Catchup(CatchupCut),
+    PeerReply(PeerCut),
     CurrentConfiguration,
     Admission,
     Removal,
+}
+
+impl Barrier {
+    pub(crate) fn promotion_slot(self) -> usize {
+        if matches!(self, Self::PeerReply(_)) {
+            2
+        } else {
+            0
+        }
+    }
 }
 
 pub fn copy_barrier(
@@ -139,6 +153,48 @@ pub fn copy_barrier(
     ensure!(!(hold && release), "conflicting copy barrier actions");
     let status = inspect_node(cohort, node_index)?;
     let config = resources::runner_config(cohort, node_index)?;
+    if let Barrier::PeerReply(cut) = barrier {
+        let fm = cohort.fm_config()?;
+        let gate = config
+            .run_directory
+            .join(format!("kind-{}.block", cut.reply()));
+        let reply = &status["held_peer_reply"];
+        ensure!(
+            cohort.allocation.spec.disposable_pairs
+                && node_index == barrier.promotion_slot()
+                && fm.primary_index()? == 1
+                && fm.nodes.iter().all(|n| n.identity.instance == 1)
+                && status["replica_role"] == 3
+                && status["fm_instance"] == 1,
+            "not the surviving Secondary of the first promotion: {status}"
+        );
+        if hold {
+            ensure!(
+                status["fm_connected"] == true
+                    && reply.is_null()
+                    && status["primary_swap_stage"].is_null()
+                    && !gate.try_exists()?,
+                "promotion reply gate was not initially clear: {status}"
+            );
+            std::fs::write(&gate, b"hold before peer send")?;
+        } else if release {
+            ensure!(
+                status["fm_connected"] == false
+                    && reply["kind"] == cut.reply()
+                    && reply["target"]
+                        == serde_json::to_value(
+                            fm.nodes[0].identity.native().map_err(anyhow::Error::msg)?
+                        )?,
+                "peer reply was not fenced on its original session: {status}"
+            );
+            std::fs::remove_file(&gate)?;
+        }
+        return Ok(serde_json::json!({
+            "event": "copy_barrier", "set_uid": cohort.allocation.resource_uid,
+            "pod_uid": cohort.bindings[node_index].pod_uid, "node_index": node_index,
+            "held": gate.try_exists()? && reply["kind"] == cut.reply(), "status": status,
+        }));
+    }
     let root = std::path::PathBuf::from(
         status["runtime_root"]
             .as_str()
@@ -153,22 +209,50 @@ pub fn copy_barrier(
         cohort.allocation.spec.service.application_type,
         cohort.allocation.spec.service.application_number,
     ));
+    let connected_release = matches!(barrier, Barrier::ConfigurationReplay(_));
+    let barrier = match barrier {
+        Barrier::ConfigurationReplay(cut) => {
+            ensure!(
+                node_index == cut.primary(),
+                "wrong configuration replay target"
+            );
+            match cut {
+                ConfigurationCut::Removal => Barrier::Removal,
+                ConfigurationCut::Promotion => Barrier::CurrentConfiguration,
+                ConfigurationCut::Admission | ConfigurationCut::PromotedAdmission => {
+                    Barrier::Admission
+                }
+            }
+        }
+        other => other,
+    };
     let activation = barrier == Barrier::Activation;
     let admission = barrier == Barrier::Admission;
     let removal = barrier == Barrier::Removal;
-    let promotion = matches!(barrier, Barrier::Promotion | Barrier::CurrentConfiguration);
+    let promotion = matches!(
+        barrier,
+        Barrier::Promotion | Barrier::Catchup(_) | Barrier::CurrentConfiguration
+    );
     if removal || admission || promotion || (activation && config.node.identity.instance == 2) {
         let (name, stage) = match barrier {
             Barrier::Promotion => ("local-primary-role", "Catchup"),
+            Barrier::Catchup(CatchupCut::Install) => ("local-catchup-install", "Catchup"),
+            Barrier::Catchup(CatchupCut::Quorum) => ("local-catchup", "Catchup"),
             Barrier::CurrentConfiguration | Barrier::Admission | Barrier::Removal => {
                 ("local-current-configuration", "End")
             }
             Barrier::Activation => ("local-secondary-role", "Secondary"),
-            Barrier::Copy => unreachable!(),
+            Barrier::Copy
+            | Barrier::BuildReplay
+            | Barrier::ConfigurationReplay(_)
+            | Barrier::PeerReply(_) => {
+                unreachable!()
+            }
         };
         let gate = work.join(format!("{name}.block"));
         let held = work.join(format!("{name}.held"));
         let released = work.join(format!("{name}.release"));
+        let installed = work.join("local-catchup-install.installed");
         ensure!(
             cohort.allocation.spec.disposable_pairs
                 && if removal {
@@ -207,6 +291,7 @@ pub fn copy_barrier(
                         && status["primary_swap_stage"].is_null()
                 }) && !gate.exists()
                     && !held.exists()
+                    && (barrier != Barrier::Catchup(CatchupCut::Install) || !installed.exists())
                     && !released.exists(),
                 "not the original role before transition: {status}"
             );
@@ -215,14 +300,15 @@ pub fn copy_barrier(
             ensure!(
                 held.exists()
                     && !released.exists()
-                    && status["fm_connected"] == false
+                    && (barrier != Barrier::Catchup(CatchupCut::Install) || !installed.exists())
+                    && status["fm_connected"] == connected_release
                     && status["fm_instance"] == 1
                     && if promotion {
                         status["primary_swap_stage"] == stage && status["replica_role"] == 4
                     } else {
                         status["local_configuration_stage"] == stage
                     },
-                "configuration callback did not span the original FM disconnect: {status}"
+                "unexpected configuration callback or original FM session: {status}"
             );
             std::fs::write(&released, b"finish original configuration callback")?;
             std::fs::remove_file(gate)?;
@@ -231,6 +317,7 @@ pub fn copy_barrier(
             "event": "copy_barrier", "set_uid": cohort.allocation.resource_uid,
             "pod_uid": cohort.bindings[node_index].pod_uid, "node_index": node_index,
             "held": held.exists() && !released.exists(), "status": status,
+            "installed": installed.exists(),
         }));
     }
     if cohort.allocation.spec.disposable_pairs {
@@ -253,9 +340,25 @@ pub fn copy_barrier(
         let held = work.join("local-copy-state.held");
         let retired = work.join("local-copy-state.retired");
         let gate = work.join("local-copy-state.block");
+        let released = work.join("local-copy-state.release");
+        let replay = barrier == Barrier::BuildReplay;
         if hold {
+            if replay && cohort.fm_config()?.nodes[0].identity.instance == 2 {
+                // After the original stream drains, trap any second enumeration.
+                ensure!(
+                    status["fm_instance"] == 1
+                        && status["fm_connected"] == true
+                        && status["fm_quiescent"] == true
+                        && std::fs::read_to_string(&retired)? == "completed"
+                        && !gate.exists(),
+                    "original build did not drain before replay"
+                );
+                std::fs::remove_file(&released)?;
+                std::fs::remove_file(&held)?;
+                std::fs::remove_file(&retired)?;
+            }
             ensure!(
-                !held.exists() && !retired.exists() && !gate.exists(),
+                !held.exists() && !retired.exists() && !gate.exists() && !released.exists(),
                 "stale copy-state barrier"
             );
             std::fs::write(&gate, b"hold original provider stream")?;
@@ -263,21 +366,19 @@ pub fn copy_barrier(
             ensure!(
                 held.exists()
                     && !retired.exists()
-                    && status["fm_connected"] == activation
+                    && status["fm_connected"] == (activation || replay)
                     && status["fm_instance"] == 1,
                 "unexpected FM session at copy release"
             );
-            std::fs::write(
-                work.join("local-copy-state.release"),
-                b"finish original provider stream",
-            )?;
-            std::fs::remove_file(gate)?;
+            std::fs::write(&released, b"finish original provider stream")?;
+            std::fs::remove_file(&gate)?;
         }
         return Ok(serde_json::json!({
             "event": "copy_barrier", "set_uid": cohort.allocation.resource_uid,
             "pod_uid": cohort.bindings[node_index].pod_uid, "node_index": node_index,
             "held": held.exists() && !retired.exists(), "status": status,
-            "retired": std::fs::read_to_string(retired).ok(),
+            "retired": std::fs::read_to_string(&retired).ok(),
+            "armed": gate.exists() && !held.exists() && !retired.exists() && !released.exists(),
         }));
     }
     let controls = std::path::Path::new(COPY_CONTROL_ROOT);
@@ -312,6 +413,10 @@ pub fn crash_secondary_app(cohort: &FrozenCohort, node_index: usize) -> Result<(
     crash_application(cohort, node_index, 3, "secondary_app_crashed", false)
 }
 
+pub fn crash_idle_host(cohort: &FrozenCohort, node_index: usize) -> Result<()> {
+    crash_application(cohort, node_index, 2, "idle_host_crashed", true)
+}
+
 fn crash_application(
     cohort: &FrozenCohort,
     node_index: usize,
@@ -325,6 +430,16 @@ fn crash_application(
         "fault target does not have the expected native role"
     );
     let config = resources::runner_config(cohort, node_index)?;
+    if role == 2 {
+        ensure!(
+            config.node.identity.instance == 2
+                && status["replica_id"] == config.node.replica_id
+                && status["replica_instance"] == config.node.replica_instance
+                && status["local_configuration_stage"].is_null()
+                && status["fm_connected"] == true,
+            "fault target is not the opened replacement Idle: {status}"
+        );
+    }
     let pid = status["application_pid"]
         .as_u64()
         .context("original application PID")?;
