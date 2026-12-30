@@ -272,11 +272,20 @@ peer link nor a queued reply proves that the candidate applied the result.
 |---|---|---|
 | `GetLSNReply` | `GetLsn`, local progress only, no endpoint | Connection refused despite the RA's Primary role |
 | `DeactivateReply` | `Deactivate`, both progress samples and an endpoint; the other voter is `Deactivated` | Acknowledged value readable, writes refused |
+| `ActivateReply` | `Activate`, zero activation acknowledgements; the other voter is `Complete` but still owns the reply | Acknowledged value readable, writes refused |
 
-In both cases the successor must retain the accepted loss, original three
-voters and failed Pod. It cannot rerun the election, activate the survivor
-or allocate a replacement. These cases do not qualify a network partition
+The successor must retain the accepted loss, original three voters and
+failed Pod. It cannot rerun the election, advance activation or allocate
+a replacement. These cases do not qualify a network partition
 or a lost reply that has already been submitted to transport.
+
+**Promotion and repair admission use different `Activate` exchanges.**
+In a promotion, the outstanding acknowledgement belongs to an original
+voter in a two-survivor swap. The [controlled owner](../../fube/crates/libs/fube-node/src/control/controlled/bindings.rs)
+rejects an incomplete swap before considering activation continuation.
+The [repair exception](#interrupted-secondary-activation) requires a
+committed Primary, an `admitRepair` intent and the exact built replacement.
+It cannot supply the missing acknowledgement for a new Primary.
 
 ### Unfinished Primary role change
 

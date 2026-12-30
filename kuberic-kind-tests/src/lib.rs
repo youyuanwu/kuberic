@@ -10,6 +10,7 @@ pub mod host;
 pub enum PeerCut {
     Election,
     Deactivation,
+    Activation,
 }
 
 impl PeerCut {
@@ -17,6 +18,7 @@ impl PeerCut {
         match self {
             Self::Election => "election",
             Self::Deactivation => "deactivation",
+            Self::Activation => "activation",
         }
     }
 
@@ -24,6 +26,7 @@ impl PeerCut {
         match self {
             Self::Election => "GetLsnReply",
             Self::Deactivation => "DeactivateReply",
+            Self::Activation => "ActivateReply",
         }
     }
 }
@@ -267,6 +270,7 @@ impl Scenario {
             Self::CatchupFmRestart(CatchupCut::Quorum) => "catchup-quorum-fm-restart",
             Self::PeerPromotionFmRestart(PeerCut::Election) => "election-fm-restart",
             Self::PeerPromotionFmRestart(PeerCut::Deactivation) => "deactivation-fm-restart",
+            Self::PeerPromotionFmRestart(PeerCut::Activation) => "promotion-activation-fm-restart",
             Self::LatePromotionFmRestart => "late-promotion-fm-restart",
             Self::RemovedPrimaryFmRestart => "removed-primary-fm-restart",
             Self::BuildFmRestart => "build-fm-restart",

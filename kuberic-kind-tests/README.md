@@ -225,13 +225,19 @@ to its Pod, not a timeout. `peer_deactivation_fm_restart` holds
 `Deactivate` and the survivor at `Deactivated`. A direct read must return
 the acknowledged value, but a write must fail.
 
+`peer_activation_fm_restart` holds the surviving Secondary's `ActivateReply`.
+The Secondary has completed the swap locally, but the candidate is still at
+`Activate` with no activation acknowledgement. Require the same read-only
+access as at `Deactivate`, not the write access of a finished promotion.
+This is not activation of a freshly built Idle during repair admission.
+
 The KinD image enables the Node's off-by-default `kind-faults` feature.
 The host arms a temporary file in the surviving Node's run directory
 before crashing the Primary. It delays the selected offer before the
 controlled owner starts a send; neither process nor lease renewal is
 paused. After the original FM disconnects, remove the gate and require
 the same action ID, operation and peer destination to remain pending.
-Both cases retain the original voters, accepted loss and failed Pod with
+All three cases retain the original voters, accepted loss and failed Pod with
 the Service disabled. The gate is not a recovery record or a production
 Node option.
 

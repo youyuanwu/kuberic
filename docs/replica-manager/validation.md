@@ -165,12 +165,13 @@ in the current fixed-Node profile or evidence that an RA store is required.
   rejects the original owner's two-voter write after a completed swap.
   Require the same winner, progress, endpoint and `GetLSN` counts across
   takeover, followed by cold replacement, a second failover and writes.
-- [x] **FM exit during election or deactivation (refusal only):**
+- [x] **FM exit during promotion peer exchanges (refusal only):**
   [KinD](../../kuberic-kind-tests/README.md#restart-during-promotion-peer-exchanges)
-  withholds `GetLSNReply` or `DeactivateReply` before send. Release the
+  withholds `GetLSNReply`, `DeactivateReply` or `ActivateReply` before send. Release the
   gate after disconnect and verify the exact pending action and both
   generation-one sessions survive refusal. Require no listener during
-  election and read-only access during deactivation.
+  election and read-only access during deactivation and activation.
+  A completed Secondary must not count as an acknowledgement at the candidate.
 - [x] **FM exit during Primary role change (refusal only):** [KinD](../../kuberic-kind-tests/README.md#restart-during-primary-role-change)
   holds the candidate at `Catchup` until its handover is refused. The
   callback then returns but the swap stops at `Deactivate`. Both survivors
@@ -393,7 +394,7 @@ a successful availability test.
 | Replacement fails before admission | Do not count its vote or reuse its identity. Block further allocation until retirement and a new allocation fence are defined. |
 | B.1 loses volatile state after A.1+B.1 acknowledge X; A.1 then disappears | B.2+C.1 must not elect a Primary or claim X survived. |
 | FM dies after promotion, before C is committed | Recover the exact result from original participants or block. A role label alone is insufficient. |
-| FM dies with a progress or deactivation reply still on the surviving Secondary | Block at the original election stage. Do not count the reply, rerun the election or begin activation. |
+| FM dies with a progress, deactivation or activation reply still on the surviving Secondary | Block at the original promotion stage. Do not count the reply, rerun the election or advance the swap. |
 | FM dies during the candidate's Primary callback | Block without a completed swap. Check direct access separately from Service routing; a successful read is not write authority. |
 | FM dies during catch-up installation or quorum wait | Reject takeover despite the open listener. Verify direct reads become available only after catch-up and writes stay blocked. |
 | FM dies after peer activation, during the final configuration callback | Keep the unsent swap result and original loss. A blocked FM can coexist with a writable native Primary. |

@@ -1529,25 +1529,29 @@ impl Cluster {
                     "unexpected promotion session at slot {index}: {status}"
                 );
                 if let Barrier::PeerReply(cut) = barrier {
-                    let election = cut == PeerCut::Election;
                     let reply = &status["held_peer_reply"];
                     let progress = &status["failover_progress"];
                     let stage = &status["primary_swap_stage"];
+                    let (candidate_stage, survivor_stage) = match cut {
+                        PeerCut::Election => ("GetLsn", None),
+                        PeerCut::Deactivation => ("Deactivate", Some("Deactivated")),
+                        PeerCut::Activation => ("Activate", Some("Complete")),
+                    };
                     ensure!(
                         status["configuration_replays"] == 0
+                            && status["activation_replays"] == 0
                             && status["queued_failover_replies"].as_u64().unwrap_or(0) == 0
                             && if candidate {
                                 status["replica_role"] == 4
+                                    && stage == candidate_stage
                                     && status["failover_activation_acks"] == 0
                                     && progress["local"] == 1
                                     && reply.is_null()
-                                    && if election {
-                                        stage == "GetLsn"
-                                            && progress["remote"] == json!([])
+                                    && if cut == PeerCut::Election {
+                                        progress["remote"] == json!([])
                                             && status["service_endpoint"] == ""
                                     } else {
-                                        stage == "Deactivate"
-                                            && progress["remote"] == json!([1])
+                                        progress["remote"] == json!([1])
                                             && status["service_endpoint"]
                                                 == format!(
                                                     "{}:{}",
@@ -1564,11 +1568,9 @@ impl Cluster {
                                     && reply["id"].is_string()
                                     && reply["operation"].is_u64()
                                     && status["fm_quiescent"] == false
-                                    && if election {
-                                        stage.is_null()
-                                    } else {
-                                        stage == "Deactivated"
-                                    }
+                                    && stage == &json!(survivor_stage)
+                                    && (cut != PeerCut::Activation
+                                        || status["last_activate_generation"] == 1)
                             },
                         "wrong interrupted peer exchange at slot {index}: {status}"
                     );

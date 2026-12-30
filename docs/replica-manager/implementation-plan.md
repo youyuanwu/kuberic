@@ -238,34 +238,21 @@ support the first replacement while the original or promoted Primary lacks
 only its activation reply. Other intermediate stages, candidate redirection,
 multiple repairs, switchover and teardown remain unsupported.
 
-**Active copy: refusal qualified.** The original build can finish after
-disconnect but its [unsent reply](validation.md#unsent-build-reply-at-handover)
-prevents Primary handover. Preserve this refusal during migration.
+### Remaining recovery blockers
 
-**Interrupted promotion: refusal before native completion.** The
-candidate can report Primary and later open a listener without completing
-the swap. [Direct access](reconfiguration.md#unfinished-primary-role-change)
-depends on whether [catch-up](reconfiguration.md#interrupted-promotion-catch-up)
-has finished. [Missing peer replies](reconfiguration.md#missing-promotion-peer-replies)
-at `GetLSN` and `Deactivate` also block takeover. These are refusal cases,
-not continuation of the old election.
+The following cases **block safely** on the current pin. They do not all
+need the same fix. Keep the refusal cases as negative controls.
 
-**Late promotion: control refusal with a live writer.** The final callback
-can complete after FM disconnect. The [unsent promotion reply](reconfiguration.md#late-promotion-with-an-unsent-reply)
-prevents takeover even though direct writes commit. Build replay does
-not cover this result.
+| Interruption | What prevents recovery | Required before enabling continuation |
+|---|---|---|
+| [Copy finishes after FM loss](validation.md#unsent-build-reply-at-handover) | The Primary still owns an unsent successful build reply. | First review a build-only operation in the controlled owner that proves original delivery ownership and rejects ambiguous work atomically. Then require exact replay without another copy. |
+| Final `End` callback during [removal](reconfiguration.md#late-secondary-removal-with-an-unsent-reply), [promotion](reconfiguration.md#late-promotion-with-an-unsent-reply) or [admission](reconfiguration.md#late-admission-with-an-unsent-reply) | Handover was already refused when the final reply became available. Direct writes can commit despite disabled routing. | Kuberic must bound the wait and revalidate the same owner, intent and bindings. Separately prove [configuration reply ownership](validation.md#unsent-configuration-reply-at-handover) and preserve all acknowledged writes. |
+| Promotion during [role change](reconfiguration.md#unfinished-primary-role-change), [catch-up](reconfiguration.md#interrupted-promotion-catch-up) or [peer exchange](reconfiguration.md#missing-promotion-peer-replies) | No completed swap exists to replay. Even a Secondary at `Complete` can own an unsent `ActivateReply`. | Define native continuation for the exact stage, participants, progress and outstanding messages. Neither FM reply retirement nor the repair-admission activation exception can complete an election. |
+| [Replacement fails before admission](reconfiguration.md#replacement-loss-during-copy) | The two voters and failed successor binding are still authoritative. | Define a separate Kuberic retirement and allocation decision. Neither a timeout nor the original predecessor's exit authorizes reuse. |
 
-**Late repair admission: control refusal with a live writer.** For both
-the original and promoted Primary, the bound replacement applies direct
-writes before and after the [final admission callback](reconfiguration.md#late-admission-with-an-unsent-reply)
-returns. Both Secondaries can reconnect. The Primary retains one unsent
-result, so the parent keeps the two voters, intent and binding.
-
-**Late Secondary removal: control refusal with a live writer.** The
-[original Primary](reconfiguration.md#late-secondary-removal-with-an-unsent-reply)
-commits direct writes while the last update is held and after refusal.
-Only the surviving Secondary reconnects. The parent retains the failed
-Pod, its ConfigMap and the three-voter loss; no replacement is allocated.
+The [unequal-progress experiment](validation.md#required-variant-responsive-survivors-with-unequal-progress)
+is a separate fixture gap: withholding a `GetLSNReply` does not produce
+two responsive voters with different progress. Do not treat it as an RA defect.
 
 **Reply retirement remains unsupported.** The
 [review](validation.md#reply-retirement-review) separates a matching
@@ -273,6 +260,8 @@ native result from proof of delivery ownership. `offline_reply` records
 local observations only. `ControlledNode` tracks attempts and buffered
 receipts but does not establish the originating session of delayed RA
 results. Do not discard or retarget the queue.
+
+### Qualified dispatch and replay
 
 **Configured-link dispatch.** Both Node lifetimes use `ControlledNode` at
 `691f1c308477750d0589c497587e455464fe698c` ([youyuanwu/fube#138](https://github.com/youyuanwu/fube/pull/138)).
@@ -303,7 +292,7 @@ or permit takeover while `End` is still in progress.
 
 | Phase | Start only after | Required result |
 |---|---|---|
-| 5 (remaining). FM restart | Verified observation/replay for each additional cut | Qualify interrupted promotions and active copy without duplicating work or reallocating the successor. |
+| 5 (remaining). FM restart | Resolve the relevant [recovery blocker](#remaining-recovery-blockers) | Demonstrate safe continuation without repeating completed work or reallocating the successor. |
 | 6. Advanced failures | Phase 5 and explicit fencing and supersession rules | Qualify partitions, stale reads, coordinator loss during swap and combined failures against the [interruption matrix](validation.md#interruption-matrix). |
 | 7. Persistent applications | Phase 5 and a provider-specific [recovery evidence contract](reconstruction.md#persistent-applications-are-a-separate-contract) | Validate exclusive storage ownership, history and copy state before rejoin. Do not infer RA authority from a checkpoint. |
 

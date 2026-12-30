@@ -201,7 +201,9 @@ impl Host {
                 #[cfg(feature = "kind-faults")]
                 if matches!(
                     offer.kind,
-                    ActionKind::GetLsnReply | ActionKind::DeactivateReply
+                    ActionKind::GetLsnReply
+                        | ActionKind::DeactivateReply
+                        | ActionKind::ActivateReply
                 ) && self
                     .config
                     .run_directory

@@ -208,6 +208,15 @@ fn peer_deactivation_fm_restart_refuses_promotion_without_the_survivor_reply() {
 
 #[test]
 #[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn peer_activation_fm_restart_refuses_promotion_despite_a_completed_secondary() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::PeerPromotionFmRestart(PeerCut::Activation))
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
 fn catchup_install_fm_restart_refuses_promotion_before_replica_set_installation() {
     Cluster::from_env()
         .unwrap()

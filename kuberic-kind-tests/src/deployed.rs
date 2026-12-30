@@ -1256,9 +1256,7 @@ async fn interrupted_repair(
                             candidate_access(&cohort, CandidateAccess::NoListener).await?;
                         } else if matches!(scenario, Scenario::CatchupFmRestart(_)) {
                             candidate_access(&cohort, CandidateAccess::CatchingUp).await?;
-                        } else if late
-                            || scenario == Scenario::PeerPromotionFmRestart(PeerCut::Deactivation)
-                        {
+                        } else if late || matches!(scenario, Scenario::PeerPromotionFmRestart(_)) {
                             candidate_access(&cohort, CandidateAccess::ReadOnly).await?;
                         }
                         let event = if let Some(primary) = scenario.final_update_primary() {
