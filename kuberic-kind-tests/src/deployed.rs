@@ -351,14 +351,15 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                 let pending_removal = missing && scenario.pending_removal();
                 let activation =
                     scenario.activation_slots() == Some((victim, primary)) && cycle == 0;
-                let interrupt_admission =
-                    (scenario.interrupts_repair() && !missing && cycle == 0) || activation;
+                let interrupt_build = scenario.replays_build() && cycle == 0;
+                let interrupt_admission = interrupt_build
+                    || (scenario == Scenario::AdmissionFmRestart && cycle == 0)
+                    || activation;
                 let admission_epoch = if secondary {
                     0x1_0000_0004
                 } else {
                     0x2_0000_0004
                 };
-                let interrupt_build = scenario == Scenario::BuildFmRestart && cycle == 0;
                 let promoted_endpoint = format!(
                     "{}:{}",
                     cohort.bindings[primary].ip, started.spec.client_port
@@ -446,10 +447,10 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                             let resumed_admission = interrupt_build
                                 && native.owner != *owner
                                 && matches!(
-                                    native.accepted,
+                                    &native.accepted,
                                     Some(kuberic_api::AcceptedNativeIntent::AdmitRepair {
-                                        configuration_epoch: 0x2_0000_0004
-                                    })
+                                        configuration_epoch
+                                    }) if *configuration_epoch == admission_epoch
                                 );
                             let original = before
                                 .native_authority
@@ -476,7 +477,7 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                                             == ControllerPhase::Restoring
                                                         && (resumed_admission
                                                             || status.configuration_epoch
-                                                                == Some(0x2_0000_0004)))))),
+                                                                == Some(admission_epoch)))))),
                                     "unfenced admission takeover: {status:?}"
                                 );
                                 if release_role && status.phase == ControllerPhase::Recovering {
@@ -536,7 +537,8 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                         == cohort.allocation.nodes[primary].node_id
                                     && if interrupt_build {
                                         replay.pending_build.is_some()
-                                            && replay.expected.configuration_epoch == 0x2_0000_0003
+                                            && replay.expected.configuration_epoch
+                                                == admission_epoch - 1
                                     } else {
                                         replay.pending_admission.is_some()
                                             && replay.expected.configuration_epoch

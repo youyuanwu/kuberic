@@ -279,13 +279,14 @@ settled for configured links. Follow the [migration sequence](fube-replica-host.
 and [API guide](fube-node-api.md). Qualify the existing three-Node
 recovery and refusal cases before extending them.
 
-**First recovery review: lost build replies.** Compare
-[native FM routing and retry](fube-replica-host.md#native-sf-semantics-come-first)
-with the [pinned adapter proposal](validation.md#unsent-build-reply-at-handover).
-Exact build replay already works on the pin. Require a demonstrated
-native mismatch before proposing a separate `fube-ra` change. If explicit
-reply retirement is retained, agree on the predecessor fence, atomic
-refusal cases and exact replay.
+**Lost build replies.** As in [native FM retry](fube-replica-host.md#native-sf-semantics-come-first),
+the successor can regenerate `AddReplica` when the first reply was written
+but never processed. [KinD](../../kuberic-kind-tests/README.md#restart-after-build-completion)
+checks that this replay does not repeat copy. It separately covers a
+reply processed before the admission intent commits. Neither case needs
+a `fube-ra` change.
+An [unsent reply](validation.md#unsent-build-reply-at-handover) still
+belongs to the predecessor. Exact replay does not authorize retirement.
 Keep [configuration replies](validation.md#unsent-configuration-reply-at-handover)
 separate: an `End` handover has already been refused by the time the
 final callback returns.

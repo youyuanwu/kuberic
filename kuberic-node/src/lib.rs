@@ -18,6 +18,7 @@ use fube_local_host::manifest::Package;
 use fube_node::{
     control::{
         controlled::{BindingId, ControlledNode},
+        dispatch::ActionId,
         wire::{self, Link, Target, Targets},
     },
     local::Node,
@@ -113,6 +114,8 @@ struct Host {
     fm_incoming: Option<Incoming>,
     offline_reply: Option<handover::OfflineReply>,
     add_replica_submissions: u64,
+    build_reply_attempt: Option<ActionId>,
+    build_reply_writes: u64,
     activate_submissions: u64,
     last_activate_generation: Option<i64>,
     activation_replays: u64,
@@ -204,6 +207,8 @@ impl Host {
             fm_incoming: None,
             offline_reply: None,
             add_replica_submissions: 0,
+            build_reply_attempt: None,
+            build_reply_writes: 0,
             activate_submissions: 0,
             last_activate_generation: None,
             activation_replays: 0,
@@ -364,6 +369,7 @@ impl Host {
                 status["queued_failover_replies"] = queued_replies(&swap.body).into();
             }
             status["add_replica_submissions"] = self.add_replica_submissions.into();
+            status["build_reply_writes"] = self.build_reply_writes.into();
             status["activate_submissions"] = self.activate_submissions.into();
             status["last_activate_generation"] = self.last_activate_generation.into();
             status["activation_replays"] = self.activation_replays.into();

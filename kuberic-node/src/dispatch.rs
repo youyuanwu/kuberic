@@ -1,7 +1,7 @@
 use super::{channel_loss, handover, wire, Binding, Host, Instant, Lifetime, Link, Result};
 use fube_node::control::{
     controlled::{Admission, BindingId, ControlEvent},
-    dispatch::{Destination, ManagerId},
+    dispatch::{ActionKind, Destination, ManagerId},
 };
 use fube_ra::protocol::decode_activate;
 use futures_util::FutureExt;
@@ -114,6 +114,7 @@ impl Host {
                 binding,
                 error,
             } => {
+                self.build_reply_attempt = None;
                 let reason = format!("uncertain write {action:?} on {binding:?}: {error}");
                 if self.fm_binding.matches(binding) {
                     self.fm_loss = Some(reason.clone());
@@ -134,8 +135,13 @@ impl Host {
                     peer.binding = Binding::Closing(id);
                 }
             }
-            // The owner settles the attempt. Neither outcome is a semantic ACK.
-            ControlEvent::NotSubmitted(_) | ControlEvent::Written(_) => {}
+            ControlEvent::NotSubmitted(_) => self.build_reply_attempt = None,
+            // A completed write is diagnostic, not an FM acknowledgement.
+            ControlEvent::Written(id) => {
+                if self.build_reply_attempt.take() == Some(id) {
+                    self.build_reply_writes = self.build_reply_writes.saturating_add(1);
+                }
+            }
             ControlEvent::ProposalApplied
             | ControlEvent::GenerationReply
             | ControlEvent::Upload(_) => {
@@ -185,6 +191,8 @@ impl Host {
                     self.offline_reply = None;
                 }
                 node.start_send(offer.id, id, wire::deadline())?;
+                self.build_reply_attempt =
+                    (offer.kind == ActionKind::AddReplicaReply).then_some(offer.id);
                 self.next_offer = index + 1;
                 break;
             }

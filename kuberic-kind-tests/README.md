@@ -226,6 +226,14 @@ and its processes.
 
 ## Restart after build completion
 
+`lost_build_reply_fm_restart` holds the original Primary's copy stream
+after Secondary loss. The host stops the operator process and verifies
+its stopped state before releasing copy. With the old socket still open,
+the Primary must finish the build, write one `AddReplicaReply` and drain.
+The host re-arms the copy barrier, then kills the stopped operator. The
+successor must replay the request and admit the same Idle without touching
+the barrier. No admission policy or change to the operator is needed.
+
 `build_fm_restart` rejects only the original operator's `admitRepair`
 status write with a temporary policy scoped to the sample set. The host
 waits for that rejection, proving the old FM received the native build
@@ -234,7 +242,9 @@ The host checks the same processes, endpoints and replica identities
 before and after restart, with just one epoch increment and the bound
 Idle becoming Secondary. The driver verifies promotion and further writes
 after another Primary crash. This does not simulate loss during active copy
-or a reply still queued at the Node.
+or a reply still queued at the Node. Both restart cases require exactly
+one additional `AddReplica` submission and one additional completed reply
+write on the Primary, with no build traffic on either other Node.
 
 ## Restart during Secondary activation
 

@@ -49,6 +49,15 @@ fn build_fm_restart_replays_completed_copy_before_admission() {
 
 #[test]
 #[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn lost_build_reply_fm_restart_replays_a_written_result_without_another_copy() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::LostBuildReplyFmRestart)
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
 fn activation_fm_restart_finishes_the_retained_admission_after_role_change() {
     Cluster::from_env()
         .unwrap()

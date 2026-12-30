@@ -122,6 +122,7 @@ pub async fn probe_node_authority(
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Barrier {
     Copy,
+    BuildReplay,
     Activation,
     Promotion,
     CurrentConfiguration,
@@ -164,7 +165,7 @@ pub fn copy_barrier(
                 ("local-current-configuration", "End")
             }
             Barrier::Activation => ("local-secondary-role", "Secondary"),
-            Barrier::Copy => unreachable!(),
+            Barrier::Copy | Barrier::BuildReplay => unreachable!(),
         };
         let gate = work.join(format!("{name}.block"));
         let held = work.join(format!("{name}.held"));
@@ -253,9 +254,25 @@ pub fn copy_barrier(
         let held = work.join("local-copy-state.held");
         let retired = work.join("local-copy-state.retired");
         let gate = work.join("local-copy-state.block");
+        let released = work.join("local-copy-state.release");
+        let replay = barrier == Barrier::BuildReplay;
         if hold {
+            if replay && cohort.fm_config()?.nodes[0].identity.instance == 2 {
+                // After the original stream drains, trap any second enumeration.
+                ensure!(
+                    status["fm_instance"] == 1
+                        && status["fm_connected"] == true
+                        && status["fm_quiescent"] == true
+                        && std::fs::read_to_string(&retired)? == "completed"
+                        && !gate.exists(),
+                    "original build did not drain before replay"
+                );
+                std::fs::remove_file(&released)?;
+                std::fs::remove_file(&held)?;
+                std::fs::remove_file(&retired)?;
+            }
             ensure!(
-                !held.exists() && !retired.exists() && !gate.exists(),
+                !held.exists() && !retired.exists() && !gate.exists() && !released.exists(),
                 "stale copy-state barrier"
             );
             std::fs::write(&gate, b"hold original provider stream")?;
@@ -263,21 +280,19 @@ pub fn copy_barrier(
             ensure!(
                 held.exists()
                     && !retired.exists()
-                    && status["fm_connected"] == activation
+                    && status["fm_connected"] == (activation || replay)
                     && status["fm_instance"] == 1,
                 "unexpected FM session at copy release"
             );
-            std::fs::write(
-                work.join("local-copy-state.release"),
-                b"finish original provider stream",
-            )?;
-            std::fs::remove_file(gate)?;
+            std::fs::write(&released, b"finish original provider stream")?;
+            std::fs::remove_file(&gate)?;
         }
         return Ok(serde_json::json!({
             "event": "copy_barrier", "set_uid": cohort.allocation.resource_uid,
             "pod_uid": cohort.bindings[node_index].pod_uid, "node_index": node_index,
             "held": held.exists() && !retired.exists(), "status": status,
-            "retired": std::fs::read_to_string(retired).ok(),
+            "retired": std::fs::read_to_string(&retired).ok(),
+            "armed": gate.exists() && !held.exists() && !retired.exists() && !released.exists(),
         }));
     }
     let controls = std::path::Path::new(COPY_CONTROL_ROOT);

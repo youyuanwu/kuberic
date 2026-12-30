@@ -171,6 +171,10 @@ in the current fixed-Node profile or evidence that an RA store is required.
   holds the Primary's copy-state enumeration across restart. Completion
   leaves an unsent reply on the fenced session. No additional `AddReplica`
   submission, vote, new allocation or client routing is allowed.
+- [x] **Build reply written but not processed:** [KinD](../../kuberic-kind-tests/README.md#restart-after-build-completion)
+  stops FM 1 before releasing the original Primary's copy stream. Require
+  one completed reply write and a drained owner before killing FM 1.
+  FM 2 must recover by exact replay without enumerating copy state again.
 - [x] **Build completed before admission intent:** [KinD](../../kuberic-kind-tests/README.md#restart-after-build-completion)
   rejects the first `admitRepair` write after Primary replacement. The
   successor must recover the build result, admit that Idle once and
@@ -295,7 +299,10 @@ requires confirmed predecessor closure. `pending_fm_replies()` allows
 exact typed comparisons, not request-to-link provenance or retirement.
 Its [two-Node tests](../../fube/docs/cluster/ExternalRaDispatch.md#implementation-and-acceptance)
 distinguish written-but-unapplied build replay from an unsent reply after
-active copy. These do not replace the Kuberic process and KinD journeys.
+active copy. The three-Node KinD cases exercise both outcomes with the
+same initial Secondary loss, replacement and parent authority. The Node's
+`build_reply_writes` counts only `Written` events for an `AddReplicaReply`
+action ID. Neither that counter nor an empty queue proves FM receipt.
 
 Do not intercept `take_effect_receipts()` in Kuberic. It drains the whole
 batch and cannot restore unrelated receipts on rejection. `retire_peer`

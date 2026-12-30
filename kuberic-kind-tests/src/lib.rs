@@ -25,6 +25,7 @@ pub enum Scenario {
     LatePromotionFmRestart,
     RemovedPrimaryFmRestart,
     BuildFmRestart,
+    LostBuildReplyFmRestart,
     ActiveCopyFmRestart,
     ActivationFmRestart,
     PromotedActivationFmRestart,
@@ -41,12 +42,17 @@ impl Scenario {
         self == Self::HealthyFmRestart
             || self.expects_refusal()
             || self.activation_slots().is_some()
-            || self.interrupts_repair()
+            || self.holds_repair_commit()
+            || self == Self::LostBuildReplyFmRestart
             || self.removed_slot().is_some()
             || self.restart_after_repair()
     }
 
-    fn interrupts_repair(self) -> bool {
+    fn replays_build(self) -> bool {
+        matches!(self, Self::BuildFmRestart | Self::LostBuildReplyFmRestart)
+    }
+
+    fn holds_repair_commit(self) -> bool {
         matches!(
             self,
             Self::PendingRemovalFmRestart
@@ -129,6 +135,7 @@ impl Scenario {
                 | Self::RemovedSecondaryFmRestart
                 | Self::PendingRemovalFmRestart
                 | Self::LateRemovalFmRestart
+                | Self::LostBuildReplyFmRestart
                 | Self::ActiveCopyFmRestart
                 | Self::LateAdmissionFmRestart
                 | Self::ActivationFmRestart
@@ -165,6 +172,7 @@ impl Scenario {
             Self::LatePromotionFmRestart => "late-promotion-fm-restart",
             Self::RemovedPrimaryFmRestart => "removed-primary-fm-restart",
             Self::BuildFmRestart => "build-fm-restart",
+            Self::LostBuildReplyFmRestart => "lost-build-reply-fm-restart",
             Self::ActiveCopyFmRestart => "active-copy-fm-restart",
             Self::ActivationFmRestart => "activation-fm-restart",
             Self::PromotedActivationFmRestart => "promoted-activation-fm-restart",

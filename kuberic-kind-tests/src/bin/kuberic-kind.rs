@@ -58,6 +58,8 @@ enum Operation {
         build_restart: bool,
         #[arg(long, requires = "build_restart")]
         active_copy: bool,
+        #[arg(long, requires = "build_restart", conflicts_with = "active_copy")]
+        lost_build_reply: bool,
         #[arg(long, conflicts_with_all = ["early_delete", "staggered_shutdown", "primary_app_failover", "secondary_app_repair", "hold_copy", "switchover", "node_authority"])]
         disposable_pairs: bool,
         #[arg(long, conflicts_with_all = ["staggered_shutdown", "primary_app_failover", "secondary_app_repair"])]
@@ -102,6 +104,8 @@ enum Operation {
         node_index: usize,
     },
     CopyBarrier {
+        #[arg(long, conflicts_with_all = ["activation", "promotion", "current_configuration", "admission", "removal"])]
+        build_replay: bool,
         #[arg(long, conflicts_with_all = ["activation", "promotion", "current_configuration", "admission"])]
         removal: bool,
         #[arg(long, conflicts_with_all = ["activation", "promotion", "current_configuration"])]
@@ -158,6 +162,7 @@ async fn main() -> Result<()> {
             after_promotion,
             build_restart,
             active_copy,
+            lost_build_reply,
             disposable_pairs,
             early_delete,
             staggered_shutdown,
@@ -173,6 +178,8 @@ async fn main() -> Result<()> {
                 Scenario::ActivationFmRestart
             } else if active_copy {
                 Scenario::ActiveCopyFmRestart
+            } else if lost_build_reply {
+                Scenario::LostBuildReplyFmRestart
             } else if build_restart {
                 Scenario::BuildFmRestart
             } else if late_admission.as_deref() == Some("promoted") {
@@ -245,6 +252,7 @@ async fn main() -> Result<()> {
             );
         }
         Operation::CopyBarrier {
+            build_replay,
             removal,
             admission,
             activation,
@@ -262,7 +270,9 @@ async fn main() -> Result<()> {
                     node_index,
                     hold,
                     release,
-                    if removal {
+                    if build_replay {
+                        driver::Barrier::BuildReplay
+                    } else if removal {
                         driver::Barrier::Removal
                     } else if admission {
                         driver::Barrier::Admission
