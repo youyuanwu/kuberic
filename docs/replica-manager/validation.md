@@ -256,23 +256,14 @@ exposes the queue read-only and `resume_fm_after_quiescence` rejects it.
 This is not a missing application checkpoint. Kuberic cannot safely
 retire that transport obligation with the current public API.
 
-**Deferred alternative, not part of `ControlledNode`:** add an opt-in adapter
-operation to retire exactly one unsent successful build reply on a fenced,
-closed predecessor link. Require the exact predecessor FM session, partition,
-epoch, original request and matching committed `RemoteIdle::add_reply()`.
-Check that execution and every other obligation have drained. Refuse pending
-or failed builds, removal, mismatches, duplicate replies or unrelated work
-without mutating the queue. Retire only the obsolete delivery; preserve
-the RA result, do not fabricate an ACK and do not send it on the new link.
-Normal generation negotiation, LFUM and exact request replay still apply.
-This would be additive, with no Kubernetes dependencies, wire changes,
-new persisted records or relaxation of ordinary quiescence.
-
-If pursued, first test the adapter with an unsent reply and each refusal above, then
-prove the successor's identical request emits only the retained reply,
-never `BuildIdle`. Only after a change enabling retirement, rerun the held-copy
-journey requiring one admission, promotion, acknowledged data and normal
-teardown. Keep a pending-copy refusal test.
+**Proposed logical transport gate:** [wait with the result held](fm-handover.md#first-recovery-case-completed-copy).
+Delay operator discovery independently of copy. Collect the result before
+and after confirmed predecessor closure in separate runs. The current
+fault checks held copy but does not establish that ordering. Both runs
+must allow negotiation without an unsolicited send. Require exact replay,
+one response, no second `BuildIdle`, one admission, promotion, acknowledged
+data and normal teardown. Incomplete copy must not be replayed as success.
+Keep the configured-link refusal as a control.
 
 ### Unsent configuration reply at handover
 
@@ -285,30 +276,23 @@ and `fm_quiescent == false`. Replica 30 applies LSN 2 while held and LSN 3
 after `Blocked`. The late promotion and admission cases above reproduce
 the same delivery problem with different retained requests.
 
-**Deferred alternative, not part of `ControlledNode`:** keep this distinct from retiring
-a build reply. For one fenced, closed predecessor session, allow retirement
-of exactly one unsent `DoReconfigurationReply` only after native completion.
-Match the local Primary, partition, epoch, exact retained request and
-successful result. Compare the full stable unit and active replicas,
-including endpoints and progress. A failover requires the completed swap,
-not the earlier admission record. Reject an intermediate stage, duplicate,
-in-flight send, failed reply, mismatch or any other outstanding work
-without changing the queue. Never retarget the reply or synthesize an ACK.
-
-The Node would also have to defer its handover decision at the exact
-pending `End` boundary and revalidate after completion. Retiring a reply
-alone cannot undo an already refused handover. Require a bounded wait,
-the same owner and intent, normal quiescence, generation negotiation,
-matching inventories and exact replay before committing status. Test
-each rejection above and prove replay does not repeat activation or
-election, lose direct writes or allocate another replacement.
+**Later logical transport gate:** let the connection recover without
+declaring `End` complete. Bound the callback wait and revalidate the same
+owner, intent, bindings and final native result. Match the local Primary,
+partition, epoch, retained request and stable replicas including endpoints
+and progress. A failover requires the completed swap, not the earlier
+admission record. Require generation negotiation, matching inventories
+and exact replay before committing status. A failed, ambiguous or
+intermediate result cannot qualify. Prove no repeated activation,
+election, lost direct writes or additional allocation.
 
 ### Reply retirement review
 
 **Decision: do not remove a queue entry based on a matching result.**
-The two alternatives need the same delivery checks, but different native
-completion checks. The table records the `6675652` baseline used for the
-original Kuberic experiments, not the new owner's capabilities.
+The [proposed profile](fm-handover.md#pending-work-across-an-outage) retains
+logical work from the outset. It does not reinterpret the configured
+owner's existing queue. The table records why explicit retirement in the
+original `6675652` adapter was not selected.
 
 | Evidence | Original adapter (`6675652`) | Required before explicit retirement |
 |---|---|---|
@@ -361,16 +345,12 @@ blocked, and the stamp is absent in that case. Revoke a lost FM binding before
 results keep their original action IDs through refusal. Test an obsolete
 head separately; its retirement while active is not a delivery receipt.
 
-**If explicit retirement is still needed after the dispatch review,**
-start with a build-only operation inside the adapter. Test a second
-receipt buffered behind the head, a mixed batch,
-an identical result from another session, a cancelled send, a live link
-and a changed grant. On each refusal preserve the original work. On
-success consume just the verified delivery, recheck normal quiescence
-and require replay from retained RA state. Do not generalize to
-configuration until `End` deferral and revalidation are independently
-qualified. These changes need no new wire format, Pod store or Kubernetes
-dependency in fube.
+**Logical profile regression cases:** test a second receipt behind the
+head, a mixed batch, an identical result from another operation, a
+cancelled send and a changed grant. Require bounded backpressure and
+independent negotiation, not FIFO bypass. Only the native core can
+supersede an unsubmitted result after proven replay. Preserve unresolved
+work and the binding fence on refusal.
 
 ## Interruption matrix
 
@@ -388,13 +368,13 @@ a successful availability test.
 | FM exits after native Secondary removal, before the two-voter write | Verify the retained loss, failed Pod, both inventories and original Primary's exact replay. Commit before releasing the Pod. |
 | FM exits during the final Secondary removal callback | Retain the failed pair and outstanding loss. Do not count the Secondary's completed inventory or applied writes as proof of FM acceptance. |
 | Build completes but reply is lost | Require matching replay or observation before admitting that Idle; a new Idle cannot inherit completion. |
-| FM exits while copy is active | Preserve the original build and its reply ownership. Block if the Primary cannot drain the old session. |
+| FM exits while copy is active | Preserve the original build. Configured links block on an unsent reply. The proposed logical profile must negotiate with that result held and prove exact replay without another copy. |
 | FM exits during the first replacement's Secondary callback | Require the matching activation flag, both completed Secondary views and the committed Primary's exact pending activation. After promotion also require completed failover history. Otherwise block. |
 | FM exits during the Primary's final admission update | Do not count completed Secondary views or replication progress as FM acceptance. Preserve the allocation and account for an active writer. |
 | Replacement fails before admission | Do not count its vote or reuse its identity. Block further allocation until retirement and a new allocation fence are defined. |
 | B.1 loses volatile state after A.1+B.1 acknowledge X; A.1 then disappears | B.2+C.1 must not elect a Primary or claim X survived. |
 | FM dies after promotion, before C is committed | Recover the exact result from original participants or block. A role label alone is insufficient. |
-| FM dies with a progress, deactivation or activation reply still on the surviving Secondary | Block at the original promotion stage. Do not count the reply, rerun the election or advance the swap. |
+| FM dies with a progress, deactivation or activation reply still on the surviving Secondary | Configured links block at the original stage. [Logical routing](fm-handover.md#independent-peer-progress) may carry eligible peer traffic, but cannot count an unsent reply, restart the election or declare the swap complete. |
 | FM dies during the candidate's Primary callback | Block without a completed swap. Check direct access separately from Service routing; a successful read is not write authority. |
 | FM dies during catch-up installation or quorum wait | Reject takeover despite the open listener. Verify direct reads become available only after catch-up and writes stay blocked. |
 | FM dies after peer activation, during the final configuration callback | Keep the unsent swap result and original loss. A blocked FM can coexist with a writable native Primary. |
