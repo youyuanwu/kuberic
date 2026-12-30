@@ -1,6 +1,6 @@
 #![cfg(target_os = "linux")]
 
-use kuberic_kind_tests::{host::Cluster, Scenario};
+use kuberic_kind_tests::{host::Cluster, ConfigurationCut, Scenario};
 
 #[test]
 #[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
@@ -53,6 +53,48 @@ fn lost_build_reply_fm_restart_replays_a_written_result_without_another_copy() {
     Cluster::from_env()
         .unwrap()
         .scenario(Scenario::LostBuildReplyFmRestart)
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn lost_removal_reply_fm_restart_commits_the_original_secondary_loss() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::LostConfigurationReply(ConfigurationCut::Removal))
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn lost_promotion_reply_fm_restart_preserves_the_original_election() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::LostConfigurationReply(
+            ConfigurationCut::Promotion,
+        ))
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn lost_admission_reply_fm_restart_retains_the_original_primary_and_replacement() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::LostConfigurationReply(
+            ConfigurationCut::Admission,
+        ))
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn lost_promoted_admission_reply_fm_restart_retains_the_winner_and_replacement() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::LostConfigurationReply(
+            ConfigurationCut::PromotedAdmission,
+        ))
         .unwrap();
 }
 

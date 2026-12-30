@@ -16,7 +16,7 @@ use tokio::{
     time::Instant,
 };
 
-use crate::Scenario;
+use crate::{ConfigurationCut, Scenario};
 
 const BUDGET: Duration = Duration::from_secs(180);
 pub const COPY_CONTROL_ROOT: &str = "/run/fube/qualification";
@@ -123,6 +123,7 @@ pub async fn probe_node_authority(
 pub enum Barrier {
     Copy,
     BuildReplay,
+    ConfigurationReplay(ConfigurationCut),
     Activation,
     Promotion,
     CurrentConfiguration,
@@ -154,6 +155,23 @@ pub fn copy_barrier(
         cohort.allocation.spec.service.application_type,
         cohort.allocation.spec.service.application_number,
     ));
+    let connected_release = matches!(barrier, Barrier::ConfigurationReplay(_));
+    let barrier = match barrier {
+        Barrier::ConfigurationReplay(cut) => {
+            ensure!(
+                node_index == cut.primary(),
+                "wrong configuration replay target"
+            );
+            match cut {
+                ConfigurationCut::Removal => Barrier::Removal,
+                ConfigurationCut::Promotion => Barrier::CurrentConfiguration,
+                ConfigurationCut::Admission | ConfigurationCut::PromotedAdmission => {
+                    Barrier::Admission
+                }
+            }
+        }
+        other => other,
+    };
     let activation = barrier == Barrier::Activation;
     let admission = barrier == Barrier::Admission;
     let removal = barrier == Barrier::Removal;
@@ -165,7 +183,9 @@ pub fn copy_barrier(
                 ("local-current-configuration", "End")
             }
             Barrier::Activation => ("local-secondary-role", "Secondary"),
-            Barrier::Copy | Barrier::BuildReplay => unreachable!(),
+            Barrier::Copy | Barrier::BuildReplay | Barrier::ConfigurationReplay(_) => {
+                unreachable!()
+            }
         };
         let gate = work.join(format!("{name}.block"));
         let held = work.join(format!("{name}.held"));
@@ -216,14 +236,14 @@ pub fn copy_barrier(
             ensure!(
                 held.exists()
                     && !released.exists()
-                    && status["fm_connected"] == false
+                    && status["fm_connected"] == connected_release
                     && status["fm_instance"] == 1
                     && if promotion {
                         status["primary_swap_stage"] == stage && status["replica_role"] == 4
                     } else {
                         status["local_configuration_stage"] == stage
                     },
-                "configuration callback did not span the original FM disconnect: {status}"
+                "unexpected configuration callback or original FM session: {status}"
             );
             std::fs::write(&released, b"finish original configuration callback")?;
             std::fs::remove_file(gate)?;

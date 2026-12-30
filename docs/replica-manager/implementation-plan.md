@@ -287,9 +287,13 @@ reply processed before the admission intent commits. Neither case needs
 a `fube-ra` change.
 An [unsent reply](validation.md#unsent-build-reply-at-handover) still
 belongs to the predecessor. Exact replay does not authorize retirement.
-Keep [configuration replies](validation.md#unsent-configuration-reply-at-handover)
-separate: an `End` handover has already been refused by the time the
-final callback returns.
+
+**Lost configuration replies.** After a [completed write](reconfiguration.md#configuration-reply-written-but-not-processed),
+the successor can replay the retained removal, promotion or admission
+even if the original FM never read the reply. This requires a completed
+native configuration and a drained owner. It does not extend to an
+[unsent result](validation.md#unsent-configuration-reply-at-handover)
+or permit takeover while `End` is still in progress.
 
 ## Later phases
 

@@ -135,6 +135,28 @@ the same retained predecessor and no replacement. Normal repair must then
 preserve the Primary endpoint and writes, and the rebuilt member must
 take over after a subsequent Primary crash.
 
+## Configuration reply written before FM exit
+
+The `lost_removal_reply_fm_restart`, `lost_promotion_reply_fm_restart`,
+`lost_admission_reply_fm_restart` and `lost_promoted_admission_reply_fm_restart`
+cases hold the final current-configuration callback at `End`. The host
+stops the operator, checks that it is stopped, then releases the callback
+with generation one's socket still connected. Before killing the operator,
+require native completion at the same epoch, a new `DoReconfigurationReply`
+write and no outstanding work. The old FM cannot process the result.
+No admission policy rejects a status write in these cases.
+
+The successor must replay the retained configuration exactly once on the
+Primary and commit the accepted intent. Compare survivor processes, endpoints
+and `GetLSN` counts across restart. A promoted Primary must retain its original
+election progress. Neither admission case may repeat build or activation.
+After removal or promotion the normal repair must still replace the failed
+pair. All four cases exercise another Primary loss, writes and teardown.
+
+```sh
+cargo test --locked -p kuberic-kind-tests --test kind lost_ -- --ignored --test-threads=2
+```
+
 ## Offline reply checks
 
 The active-copy, late-removal, late-promotion and both late-admission

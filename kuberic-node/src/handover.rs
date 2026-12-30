@@ -961,6 +961,8 @@ impl Host {
         if matches!(next, Handover::Active) {
             if matches!(self.handover, Handover::Replay(Replay::Activation)) {
                 self.activation_replays = self.activation_replays.saturating_add(1);
+            } else if matches!(self.handover, Handover::Replay(Replay::Configuration)) {
+                self.configuration_replays = self.configuration_replays.saturating_add(1);
             }
             node.activate_fm(id)?;
         }

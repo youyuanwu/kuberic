@@ -139,6 +139,12 @@ in the current fixed-Node profile or evidence that an RA store is required.
   It restarts the operator, checks the committed Primary and both surviving
   processes, and requires one admission followed by successful promotion of
   the rebuilt member and further writes.
+- [x] **Configuration reply written but not processed:** [KinD](../../kuberic-kind-tests/README.md#configuration-reply-written-before-fm-exit)
+  pauses the old FM at `End` during Secondary removal, Primary promotion
+  and admission under either Primary. Release the callback with the old
+  socket open and require the original owner to drain before FM exit.
+  Require one exact successor replay, no new election and no repeated
+  build or activation for an already completed admission.
 - [x] **Secondary removal before status commit:** [KinD](../../kuberic-kind-tests/README.md#restart-during-the-secondary-removal-status-commit)
   rejects the first owner's two-voter write. Keep the original bindings
   and accepted three-voter loss until both survivors prove removal. Require

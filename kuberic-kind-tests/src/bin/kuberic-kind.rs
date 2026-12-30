@@ -1,7 +1,7 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use kube::CustomResourceExt;
-use kuberic_kind_tests::{driver, host::Cluster, Scenario};
+use kuberic_kind_tests::{driver, host::Cluster, ConfigurationCut, Scenario};
 
 #[derive(Parser)]
 struct Arguments {
@@ -60,6 +60,8 @@ enum Operation {
         active_copy: bool,
         #[arg(long, requires = "build_restart", conflicts_with = "active_copy")]
         lost_build_reply: bool,
+        #[arg(long, value_enum, requires = "disposable_pairs", conflicts_with_all = ["healthy_fm_restart", "after_secondary_removal", "after_primary_removal", "admission_restart", "build_restart"])]
+        lost_configuration_reply: Option<ConfigurationCut>,
         #[arg(long, conflicts_with_all = ["early_delete", "staggered_shutdown", "primary_app_failover", "secondary_app_repair", "hold_copy", "switchover", "node_authority"])]
         disposable_pairs: bool,
         #[arg(long, conflicts_with_all = ["staggered_shutdown", "primary_app_failover", "secondary_app_repair"])]
@@ -104,6 +106,8 @@ enum Operation {
         node_index: usize,
     },
     CopyBarrier {
+        #[arg(long, value_enum, conflicts_with_all = ["activation", "promotion", "current_configuration", "admission", "removal", "build_replay"])]
+        configuration_replay: Option<ConfigurationCut>,
         #[arg(long, conflicts_with_all = ["activation", "promotion", "current_configuration", "admission", "removal"])]
         build_replay: bool,
         #[arg(long, conflicts_with_all = ["activation", "promotion", "current_configuration", "admission"])]
@@ -163,6 +167,7 @@ async fn main() -> Result<()> {
             build_restart,
             active_copy,
             lost_build_reply,
+            lost_configuration_reply,
             disposable_pairs,
             early_delete,
             staggered_shutdown,
@@ -172,7 +177,9 @@ async fn main() -> Result<()> {
             switchover,
             node_authority,
         } => {
-            let scenario = if after_promotion {
+            let scenario = if let Some(cut) = lost_configuration_reply {
+                Scenario::LostConfigurationReply(cut)
+            } else if after_promotion {
                 Scenario::PromotedActivationFmRestart
             } else if activation_restart {
                 Scenario::ActivationFmRestart
@@ -252,6 +259,7 @@ async fn main() -> Result<()> {
             );
         }
         Operation::CopyBarrier {
+            configuration_replay,
             build_replay,
             removal,
             admission,
@@ -270,7 +278,9 @@ async fn main() -> Result<()> {
                     node_index,
                     hold,
                     release,
-                    if build_replay {
+                    if let Some(cut) = configuration_replay {
+                        driver::Barrier::ConfigurationReplay(cut)
+                    } else if build_replay {
                         driver::Barrier::BuildReplay
                     } else if removal {
                         driver::Barrier::Removal

@@ -352,7 +352,12 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                 let activation =
                     scenario.activation_slots() == Some((victim, primary)) && cycle == 0;
                 let interrupt_build = scenario.replays_build() && cycle == 0;
+                let lost_admission = cycle == 0
+                    && scenario
+                        .lost_configuration()
+                        .is_some_and(|cut| cut.admission());
                 let interrupt_admission = interrupt_build
+                    || lost_admission
                     || (scenario == Scenario::AdmissionFmRestart && cycle == 0)
                     || activation;
                 let admission_epoch = if secondary {
@@ -409,7 +414,7 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                 let mut loss: Option<kuberic_operator::KubericSetStatus> = None;
                 let mut removal_committed = false;
                 let mut admission: Option<kuberic_operator::KubericSetStatus> = None;
-                let mut arm_role = activation;
+                let mut arm_role = activation || lost_admission;
                 let mut release_role = activation;
                 let promoted = loop {
                     let current = sets.get(&name).await?;

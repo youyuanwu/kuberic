@@ -114,7 +114,7 @@ impl Host {
                 binding,
                 error,
             } => {
-                self.build_reply_attempt = None;
+                self.reply_attempt = None;
                 let reason = format!("uncertain write {action:?} on {binding:?}: {error}");
                 if self.fm_binding.matches(binding) {
                     self.fm_loss = Some(reason.clone());
@@ -135,11 +135,20 @@ impl Host {
                     peer.binding = Binding::Closing(id);
                 }
             }
-            ControlEvent::NotSubmitted(_) => self.build_reply_attempt = None,
+            ControlEvent::NotSubmitted(_) => self.reply_attempt = None,
             // A completed write is diagnostic, not an FM acknowledgement.
             ControlEvent::Written(id) => {
-                if self.build_reply_attempt.take() == Some(id) {
-                    self.build_reply_writes = self.build_reply_writes.saturating_add(1);
+                if let Some((_, kind)) = self
+                    .reply_attempt
+                    .take()
+                    .filter(|(action, _)| *action == id)
+                {
+                    let count = match kind {
+                        ActionKind::AddReplicaReply => &mut self.build_reply_writes,
+                        ActionKind::DoReconfigurationReply => &mut self.configuration_reply_writes,
+                        _ => return Ok(()),
+                    };
+                    *count = count.saturating_add(1);
                 }
             }
             ControlEvent::ProposalApplied
@@ -191,8 +200,7 @@ impl Host {
                     self.offline_reply = None;
                 }
                 node.start_send(offer.id, id, wire::deadline())?;
-                self.build_reply_attempt =
-                    (offer.kind == ActionKind::AddReplicaReply).then_some(offer.id);
+                self.reply_attempt = (binding == self.fm_binding).then_some((offer.id, offer.kind));
                 self.next_offer = index + 1;
                 break;
             }

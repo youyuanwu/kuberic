@@ -182,10 +182,28 @@ Only the reply supplies progress omitted by LFUM. No progress is persisted,
 no GetLSN round is repeated, and a redirected candidate or incomplete
 failover cannot use this path.
 
+### Configuration reply written but not processed
+
+For removal, promotion and repair admission, the original Primary or
+candidate can complete `End` and write `DoReconfigurationReply` before
+the FM exits without processing it. The parent still holds C and the
+accepted T, just as when the FM processes the reply but loses the status
+write. Both cases use the same recovery path: require a drained owner,
+negotiate a successor generation, validate the participating inventories
+and replay the exact retained request. The successor needs the **new**
+native reply before committing T.
+
+The [KinD cases](../../kuberic-kind-tests/README.md#configuration-reply-written-before-fm-exit)
+use `configuration_reply_writes` to observe local transport completion
+and `configuration_replays` to count accepted completed-configuration
+replays. Neither counter grants authority. If the callback returns after
+disconnect and leaves a queued reply, the owner cannot drain; do not
+discard or retarget the result.
+
 ### Pending Secondary removal
 
 If the first Secondary removal finished natively but the parent write
-failed, C still has three voters at `0x1_0000_0002`. The accepted loss
+did not commit, C still has three voters at `0x1_0000_0002`. The accepted loss
 names the exact predecessor and T is `0x1_0000_0003` with no candidate.
 The [separate opt-in](../../kuberic-operator/README.md#restart-before-the-secondary-removal-status-commit)
 requires the dropped endpoint retained with that loss, the original failed
