@@ -727,8 +727,10 @@ impl Host {
                     None
                 };
                 if !stopping {
-                    if let Some(admission) =
-                        self.ingress.generation(node, link, &mut incoming).await?
+                    if let Some(admission) = self
+                        .handover
+                        .generation(&self.ingress, node, link, &mut incoming)
+                        .await?
                     {
                         match admission {
                             Admission::Retained => self.fm_incoming = Some(incoming),

@@ -562,6 +562,54 @@ pub(super) enum Handover {
 }
 
 impl Handover {
+    pub(super) async fn generation(
+        &self,
+        ingress: &crate::Ingress,
+        node: &Node,
+        link: &Link,
+        frame: &mut Incoming,
+    ) -> Result<Option<crate::Admission>> {
+        if !matches!(self, Self::Negotiating(_)) {
+            return ingress.generation(node, link, frame).await;
+        }
+        // Ingress::generation requires the current FM source. The recovery link
+        // is still a candidate until the RA accepts its exact GenerationUpdate.
+        if !link.is_live() || link.manager_owner()? != Owner::Fm {
+            return Err("inactive or foreign recovery link".into());
+        }
+        link.validate(&frame.message)?;
+        match frame.action()?.as_str() {
+            "GenerationProposal" => {
+                frame
+                    .reply
+                    .take()
+                    .ok_or("missing proposal response slot")?
+                    .generation_proposal(link, |header| {
+                        node.process_generation_proposal(link.remote(), &header)
+                            .map_err(err)
+                    })
+                    .await?;
+            }
+            "GenerationUpdate" => {
+                let (body, header) = decode_generation_update(&frame.message).map_err(err)?;
+                match node.process_generation_update(link.remote(), &body, &header) {
+                    Ok(ra::GenerationUpdateOutcome::UploadRequired) => {
+                        link.advance_generation(&header)
+                    }
+                    Err(fube_node::local::Error::Ra(ra::Failure::Capacity)) => {
+                        return Ok(Some(crate::Admission::Retained));
+                    }
+                    Ok(other) => {
+                        return Err(format!("successor generation was not applied: {other:?}"))
+                    }
+                    Err(error) => return Err(err(error)),
+                }
+            }
+            _ => return Err("expected successor generation exchange".into()),
+        }
+        Ok(Some(crate::Admission::Submitted(None)))
+    }
+
     pub fn request(&mut self, successor: Fm, recovery: Box<Recovery>, grant: Grant) {
         if matches!(self, Self::Original) {
             *self = Self::Requested(successor, recovery, grant);
