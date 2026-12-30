@@ -196,6 +196,22 @@ impl Host {
                 }
             };
             if let Binding::Open(id) = binding {
+                // KinD can delay one peer reply before claim without stopping
+                // the Node, its lease renewals or its FM transport.
+                #[cfg(feature = "kind-faults")]
+                if matches!(
+                    offer.kind,
+                    ActionKind::GetLsnReply | ActionKind::DeactivateReply
+                ) && self
+                    .config
+                    .run_directory
+                    .join(format!("kind-{:?}.block", offer.kind))
+                    .try_exists()
+                    .map_err(super::err)?
+                {
+                    self.held_peer_reply = Some(offer.id);
+                    continue;
+                }
                 if binding == self.fm_binding {
                     self.offline_reply = None;
                 }

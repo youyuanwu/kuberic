@@ -34,6 +34,7 @@ RoleBinding and non-restarting driver Job. Successful lifecycle namespaces
 are deleted. The [replacement loss](#replacement-loss-during-copy),
 [late removal](#restart-during-the-final-secondary-removal-callback),
 [active-copy](#restart-during-active-copy),
+[promotion peer exchanges](#restart-during-promotion-peer-exchanges),
 [role change](#restart-during-primary-role-change),
 [promotion catch-up](#restart-during-promotion-catch-up),
 [late promotion](#restart-during-the-final-promotion-callback) and
@@ -213,6 +214,30 @@ then requires the successor to commit the nominated Primary and removal
 epoch before replacement. The host compares the promoted endpoint, both
 progress samples and `GetLSN` counts across restart and repair. A second
 Primary crash must promote the rebuilt member and preserve writes.
+
+## Restart during promotion peer exchanges
+
+`peer_election_fm_restart` holds the surviving Secondary's `GetLSNReply`.
+The candidate has only its own progress sample, so its Primary role in
+the RA does not imply an elected winner. Require a refused connection
+to its Pod, not a timeout. `peer_deactivation_fm_restart` holds
+`DeactivateReply` after both samples and catch-up. The candidate is at
+`Deactivate` and the survivor at `Deactivated`. A direct read must return
+the acknowledged value, but a write must fail.
+
+The KinD image enables the Node's off-by-default `kind-faults` feature.
+The host arms a temporary file in the surviving Node's run directory
+before crashing the Primary. It delays the selected offer before the
+controlled owner starts a send; neither process nor lease renewal is
+paused. After the original FM disconnects, remove the gate and require
+the same action ID, operation and peer destination to remain pending.
+Both cases retain the original voters, accepted loss and failed Pod with
+the Service disabled. The gate is not a recovery record or a production
+Node option.
+
+```sh
+cargo test --locked -p kuberic-kind-tests --test kind peer_ -- --ignored --test-threads=2
+```
 
 ## Restart during Primary role change
 

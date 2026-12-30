@@ -115,6 +115,8 @@ struct Host {
     offline_reply: Option<handover::OfflineReply>,
     add_replica_submissions: u64,
     reply_attempt: Option<(ActionId, ActionKind)>,
+    #[cfg(feature = "kind-faults")]
+    held_peer_reply: Option<ActionId>,
     build_reply_writes: u64,
     configuration_reply_writes: u64,
     configuration_replays: u64,
@@ -210,6 +212,8 @@ impl Host {
             offline_reply: None,
             add_replica_submissions: 0,
             reply_attempt: None,
+            #[cfg(feature = "kind-faults")]
+            held_peer_reply: None,
             build_reply_writes: 0,
             configuration_reply_writes: 0,
             configuration_replays: 0,
@@ -337,6 +341,20 @@ impl Host {
             "error": self.error.as_deref().or(self.control_error()), "cleanup": outcome,
         });
         if let (Some(p), Some(node)) = (&pending, &self.node) {
+            #[cfg(feature = "kind-faults")]
+            if let Some(reply) = p
+                .actions
+                .iter()
+                .find(|a| Some(a.id) == self.held_peer_reply)
+            {
+                if let fube_node::control::dispatch::Destination::Peer(target) = &reply.destination
+                {
+                    status["held_peer_reply"] = serde_json::json!({
+                        "id": format!("{:?}", reply.id), "operation": reply.operation,
+                        "kind": format!("{:?}", reply.kind), "target": target,
+                    });
+                }
+            }
             status["control_pending"] = serde_json::json!({
                 "external": p.external, "command_receipts": p.command_receipts,
                 "fm_replies": node.pending_fm_replies().count(),

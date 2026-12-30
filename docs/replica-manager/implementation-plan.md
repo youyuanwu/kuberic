@@ -242,11 +242,13 @@ multiple repairs, switchover and teardown remain unsupported.
 disconnect but its [unsent reply](validation.md#unsent-build-reply-at-handover)
 prevents Primary handover. Preserve this refusal during migration.
 
-**Interrupted promotion: refusal during role change and catch-up.** The
+**Interrupted promotion: refusal before native completion.** The
 candidate can report Primary and later open a listener without completing
 the swap. [Direct access](reconfiguration.md#unfinished-primary-role-change)
 depends on whether [catch-up](reconfiguration.md#interrupted-promotion-catch-up)
-has finished. Qualify FM loss during `GetLSN` and `Deactivate` separately.
+has finished. [Missing peer replies](reconfiguration.md#missing-promotion-peer-replies)
+at `GetLSN` and `Deactivate` also block takeover. These are refusal cases,
+not continuation of the old election.
 
 **Late promotion: control refusal with a live writer.** The final callback
 can complete after FM disconnect. The [unsent promotion reply](reconfiguration.md#late-promotion-with-an-unsent-reply)

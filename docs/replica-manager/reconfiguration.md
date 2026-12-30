@@ -260,6 +260,24 @@ swap returning the two voters, new endpoint and initialized native progress
 allows the successor to commit T. The old Primary, three voters and pending
 intent remain unchanged until that single status write.
 
+### Missing promotion peer replies
+
+The [peer interruption cases](../../kuberic-kind-tests/README.md#restart-during-promotion-peer-exchanges)
+delay a real reply on the surviving Secondary before FM loss. Both Nodes
+remain on generation one after the successor claims the parent. Releasing
+the delay does not authorize a send on the fenced session. Neither a live
+peer link nor a queued reply proves that the candidate applied the result.
+
+| Reply withheld | Candidate evidence | Direct access during and after refusal |
+|---|---|---|
+| `GetLSNReply` | `GetLsn`, local progress only, no endpoint | Connection refused despite the RA's Primary role |
+| `DeactivateReply` | `Deactivate`, both progress samples and an endpoint; the other voter is `Deactivated` | Acknowledged value readable, writes refused |
+
+In both cases the successor must retain the accepted loss, original three
+voters and failed Pod. It cannot rerun the election, activate the survivor
+or allocate a replacement. These cases do not qualify a network partition
+or a lost reply that has already been submitted to transport.
+
 ### Unfinished Primary role change
 
 An interrupted swap is **not** the pending status commit above. With
@@ -296,8 +314,8 @@ The listener rejects both direct reads and writes while the callback is
 held. After release, the candidate reaches `Deactivate` and serves the
 last acknowledged value, but writes still fail. Neither survivor has a
 completed swap to replay. Keep both on the old generation, with routing
-disabled and the original pending loss intact. This does not qualify
-an FM exit that starts during `Deactivate` itself.
+disabled and the original pending loss intact. An FM exit that starts
+during `Deactivate` is a [separate case](#missing-promotion-peer-replies).
 
 ### Late promotion with an unsent reply
 

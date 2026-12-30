@@ -7,6 +7,28 @@ pub mod driver;
 pub mod host;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum PeerCut {
+    Election,
+    Deactivation,
+}
+
+impl PeerCut {
+    fn argument(self) -> &'static str {
+        match self {
+            Self::Election => "election",
+            Self::Deactivation => "deactivation",
+        }
+    }
+
+    fn reply(self) -> &'static str {
+        match self {
+            Self::Election => "GetLsnReply",
+            Self::Deactivation => "DeactivateReply",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum CatchupCut {
     Install,
     Quorum,
@@ -69,6 +91,7 @@ pub enum Scenario {
     PendingPromotionFmRestart,
     ActivePromotionFmRestart,
     CatchupFmRestart(CatchupCut),
+    PeerPromotionFmRestart(PeerCut),
     LatePromotionFmRestart,
     RemovedPrimaryFmRestart,
     BuildFmRestart,
@@ -151,6 +174,7 @@ impl Scenario {
         match self {
             Self::ActivePromotionFmRestart => Some(driver::Barrier::Promotion),
             Self::CatchupFmRestart(cut) => Some(driver::Barrier::Catchup(cut)),
+            Self::PeerPromotionFmRestart(cut) => Some(driver::Barrier::PeerReply(cut)),
             Self::LatePromotionFmRestart => Some(driver::Barrier::CurrentConfiguration),
             _ => None,
         }
@@ -188,6 +212,7 @@ impl Scenario {
             | Self::PendingPromotionFmRestart
             | Self::ActivePromotionFmRestart
             | Self::CatchupFmRestart(_)
+            | Self::PeerPromotionFmRestart(_)
             | Self::LatePromotionFmRestart => Some(1),
             _ => None,
         }
@@ -240,6 +265,8 @@ impl Scenario {
             Self::ActivePromotionFmRestart => "active-promotion-fm-restart",
             Self::CatchupFmRestart(CatchupCut::Install) => "catchup-install-fm-restart",
             Self::CatchupFmRestart(CatchupCut::Quorum) => "catchup-quorum-fm-restart",
+            Self::PeerPromotionFmRestart(PeerCut::Election) => "election-fm-restart",
+            Self::PeerPromotionFmRestart(PeerCut::Deactivation) => "deactivation-fm-restart",
             Self::LatePromotionFmRestart => "late-promotion-fm-restart",
             Self::RemovedPrimaryFmRestart => "removed-primary-fm-restart",
             Self::BuildFmRestart => "build-fm-restart",

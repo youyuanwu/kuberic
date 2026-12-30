@@ -11,7 +11,7 @@ use tokio::time::Instant;
 
 use crate::{
     driver::{application, wait_for_service},
-    Scenario,
+    PeerCut, Scenario,
 };
 
 pub async fn run(scenario: Scenario) -> Result<()> {
@@ -940,6 +940,7 @@ pub async fn run(scenario: Scenario) -> Result<()> {
 
 #[derive(PartialEq, Eq)]
 enum CandidateAccess {
+    NoListener,
     CatchingUp,
     ReadOnly,
     Writable,
@@ -954,6 +955,19 @@ async fn candidate_access(
         "{}:{}",
         cohort.bindings[0].ip, cohort.allocation.spec.client_port
     );
+    if access == CandidateAccess::NoListener {
+        let connection = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::net::TcpStream::connect(&candidate),
+        )
+        .await
+        .context("candidate listener probe timed out")?;
+        ensure!(
+            connection.is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused),
+            "candidate did not refuse the connection during GetLSN"
+        );
+        return Ok(());
+    }
     let read = application(&candidate, "read").await?;
     let write = application(&candidate, "write-more").await?;
     let after = application(&candidate, "read").await?;
@@ -961,6 +975,7 @@ async fn candidate_access(
         && read.trim_end().ends_with("value=acknowledged");
     ensure!(
         match access {
+            CandidateAccess::NoListener => unreachable!(),
             CandidateAccess::CatchingUp =>
                 read.trim() == "ERR NotPrimary" && write.trim() == "ERR NotPrimary" && after == read,
             CandidateAccess::Writable =>
@@ -1090,6 +1105,7 @@ async fn interrupted_repair(
     let removal = scenario == Scenario::LateRemovalFmRestart;
     let loss = promotion || removal;
     let late = scenario == Scenario::LatePromotionFmRestart;
+    let election = scenario == Scenario::PeerPromotionFmRestart(PeerCut::Election);
     let admission = scenario.late_admission_slots();
     let mut bound = None;
     let uid = &original.allocation.resource_uid;
@@ -1207,7 +1223,9 @@ async fn interrupted_repair(
                         if promotion {
                             candidate_access(
                                 &cohort,
-                                if late {
+                                if election {
+                                    CandidateAccess::NoListener
+                                } else if late {
                                     CandidateAccess::Writable
                                 } else {
                                     CandidateAccess::ReadOnly
@@ -1234,9 +1252,13 @@ async fn interrupted_repair(
                         return Ok(());
                     }
                     if !recovering {
-                        if matches!(scenario, Scenario::CatchupFmRestart(_)) {
+                        if election {
+                            candidate_access(&cohort, CandidateAccess::NoListener).await?;
+                        } else if matches!(scenario, Scenario::CatchupFmRestart(_)) {
                             candidate_access(&cohort, CandidateAccess::CatchingUp).await?;
-                        } else if late {
+                        } else if late
+                            || scenario == Scenario::PeerPromotionFmRestart(PeerCut::Deactivation)
+                        {
                             candidate_access(&cohort, CandidateAccess::ReadOnly).await?;
                         }
                         let event = if let Some(primary) = scenario.final_update_primary() {

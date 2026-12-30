@@ -13,7 +13,7 @@ use anyhow::{bail, ensure, Context, Result};
 use kube::{CustomResourceExt, ResourceExt};
 use serde_json::{json, Value};
 
-use crate::{driver::Barrier, CatchupCut, ConfigurationCut, Scenario};
+use crate::{driver::Barrier, CatchupCut, ConfigurationCut, PeerCut, Scenario};
 
 #[derive(Clone, Debug)]
 pub struct Cluster {
@@ -718,8 +718,14 @@ impl Cluster {
                                 );
                             }
                             if let Some(barrier) = scenario.promotion_barrier() {
-                                let report = self
-                                    .repair_barrier(namespace, &cohort, 0, false, false, barrier)?;
+                                let report = self.repair_barrier(
+                                    namespace,
+                                    &cohort,
+                                    barrier.promotion_slot(),
+                                    false,
+                                    false,
+                                    barrier,
+                                )?;
                                 if report["held"] != true {
                                     continue;
                                 }
@@ -874,15 +880,17 @@ impl Cluster {
                                         == Some(&self.operator_uid(namespace, 1)?),
                                 "promotion release preceded operator restart"
                             );
-                            let report =
-                                self.repair_barrier(namespace, &cohort, 0, false, false, barrier)?;
+                            let slot = barrier.promotion_slot();
+                            let report = self
+                                .repair_barrier(namespace, &cohort, slot, false, false, barrier)?;
                             if report["status"]["fm_connected"] != false
-                                || report["status"]["control_error"]
-                                    != "unresolved or conflicting Primary transition"
+                                || (!matches!(barrier, Barrier::PeerReply(_))
+                                    && report["status"]["control_error"]
+                                        != "unresolved or conflicting Primary transition")
                             {
                                 continue;
                             }
-                            self.repair_barrier(namespace, &cohort, 0, false, true, barrier)?;
+                            self.repair_barrier(namespace, &cohort, slot, false, true, barrier)?;
                             role_released = true;
                         } else if scenario == Scenario::ActiveCopyFmRestart
                             && event["event"] == "copy_release_ready"
@@ -1517,8 +1525,57 @@ impl Cluster {
                         && status["get_lsn_submissions"].is_u64()
                         && status["add_replica_submissions"].is_u64()
                         && status["activate_submissions"].is_u64()
-                        && status["replica_epoch"]["configuration"] == 0x2_0000_0003_i64
-                        && if candidate {
+                        && status["replica_epoch"]["configuration"] == 0x2_0000_0003_i64,
+                    "unexpected promotion session at slot {index}: {status}"
+                );
+                if let Barrier::PeerReply(cut) = barrier {
+                    let election = cut == PeerCut::Election;
+                    let reply = &status["held_peer_reply"];
+                    let progress = &status["failover_progress"];
+                    let stage = &status["primary_swap_stage"];
+                    ensure!(
+                        status["configuration_replays"] == 0
+                            && status["queued_failover_replies"].as_u64().unwrap_or(0) == 0
+                            && if candidate {
+                                status["replica_role"] == 4
+                                    && status["failover_activation_acks"] == 0
+                                    && progress["local"] == 1
+                                    && reply.is_null()
+                                    && if election {
+                                        stage == "GetLsn"
+                                            && progress["remote"] == json!([])
+                                            && status["service_endpoint"] == ""
+                                    } else {
+                                        stage == "Deactivate"
+                                            && progress["remote"] == json!([1])
+                                            && status["service_endpoint"]
+                                                == format!(
+                                                    "{}:{}",
+                                                    cohort.bindings[0].ip,
+                                                    cohort.allocation.spec.client_port
+                                                )
+                                    }
+                            } else {
+                                status["replica_role"] == 3
+                                    && status["get_lsn_submissions"]
+                                        .as_u64()
+                                        .is_some_and(|n| n > 0)
+                                    && reply["kind"] == cut.reply()
+                                    && reply["id"].is_string()
+                                    && reply["operation"].is_u64()
+                                    && status["fm_quiescent"] == false
+                                    && if election {
+                                        stage.is_null()
+                                    } else {
+                                        stage == "Deactivated"
+                                    }
+                            },
+                        "wrong interrupted peer exchange at slot {index}: {status}"
+                    );
+                    processes.push(reply.clone());
+                } else {
+                    ensure!(
+                        if candidate {
                             status["replica_role"] == 4
                                 && status["failover_progress"]["local"]
                                     .as_i64()
@@ -1578,8 +1635,9 @@ impl Cluster {
                                     .as_u64()
                                     .is_some_and(|n| n > 0)
                         },
-                    "unexpected interrupted election at slot {index}: {status}"
-                );
+                        "unexpected interrupted election at slot {index}: {status}"
+                    );
+                }
                 processes.push(json!([
                     status["application_pid"],
                     status["runtime_root"],
@@ -1932,7 +1990,14 @@ impl Cluster {
         } else if scenario == Scenario::LateRemovalFmRestart && event["cycle"] == 0 {
             self.repair_barrier(namespace, &cohort, 1, true, false, Barrier::Removal)?;
         } else if let Some(barrier) = scenario.promotion_barrier().filter(|_| event["cycle"] == 0) {
-            self.repair_barrier(namespace, &cohort, 0, true, false, barrier)?;
+            self.repair_barrier(
+                namespace,
+                &cohort,
+                barrier.promotion_slot(),
+                true,
+                false,
+                barrier,
+            )?;
         } else if matches!(
             scenario,
             Scenario::ActiveCopyFmRestart
@@ -2225,6 +2290,7 @@ impl Cluster {
             Barrier::Activation => arguments.push("--activation"),
             Barrier::Promotion => arguments.push("--promotion"),
             Barrier::Catchup(cut) => arguments.extend(["--catchup", cut.argument()]),
+            Barrier::PeerReply(cut) => arguments.extend(["--peer-reply", cut.argument()]),
             Barrier::CurrentConfiguration => arguments.push("--current-configuration"),
             Barrier::Admission => arguments.push("--admission"),
             Barrier::Removal => arguments.push("--removal"),
@@ -2526,6 +2592,14 @@ fn scenario_resources(
             "--catchup",
             cut.argument(),
         ],
+        Scenario::PeerPromotionFmRestart(cut) => vec![
+            "run",
+            "--disposable-pairs",
+            "--after-primary-removal",
+            "--pending-promotion",
+            "--peer-reply",
+            cut.argument(),
+        ],
         Scenario::LatePromotionFmRestart => vec![
             "run",
             "--disposable-pairs",
@@ -2715,6 +2789,7 @@ fn scenario_resources(
                             "--experimental-pending-removal-restart",
                         Scenario::PendingPromotionFmRestart
                         | Scenario::CatchupFmRestart(_)
+                        | Scenario::PeerPromotionFmRestart(_)
                         | Scenario::LatePromotionFmRestart
                         | Scenario::ActivePromotionFmRestart =>
                             "--experimental-pending-promotion-restart",
@@ -2940,6 +3015,9 @@ fn build(manifest: &str, targets: &[(&str, &str)]) -> Result<BTreeMap<String, Pa
         .env("CARGO_INCREMENTAL", "0")
         .stderr(Stdio::inherit());
     let mut packages = std::collections::BTreeSet::new();
+    if manifest == "Cargo.toml" {
+        command.args(["--features", "kuberic-node/kind-faults"]);
+    }
     for (package, _) in targets {
         if packages.insert(*package) {
             command.args(["-p", package]);

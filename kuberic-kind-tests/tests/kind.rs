@@ -1,6 +1,6 @@
 #![cfg(target_os = "linux")]
 
-use kuberic_kind_tests::{host::Cluster, CatchupCut, ConfigurationCut, Scenario};
+use kuberic_kind_tests::{host::Cluster, CatchupCut, ConfigurationCut, PeerCut, Scenario};
 
 #[test]
 #[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
@@ -185,6 +185,24 @@ fn active_promotion_fm_restart_refuses_an_unfinished_primary_role_change() {
     Cluster::from_env()
         .unwrap()
         .scenario(Scenario::ActivePromotionFmRestart)
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn peer_election_fm_restart_refuses_a_candidate_missing_the_survivor_progress() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::PeerPromotionFmRestart(PeerCut::Election))
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn peer_deactivation_fm_restart_refuses_promotion_without_the_survivor_reply() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::PeerPromotionFmRestart(PeerCut::Deactivation))
         .unwrap();
 }
 

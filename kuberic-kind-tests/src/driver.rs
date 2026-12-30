@@ -16,7 +16,7 @@ use tokio::{
     time::Instant,
 };
 
-use crate::{CatchupCut, ConfigurationCut, Scenario};
+use crate::{CatchupCut, ConfigurationCut, PeerCut, Scenario};
 
 const BUDGET: Duration = Duration::from_secs(180);
 pub const COPY_CONTROL_ROOT: &str = "/run/fube/qualification";
@@ -127,9 +127,20 @@ pub enum Barrier {
     Activation,
     Promotion,
     Catchup(CatchupCut),
+    PeerReply(PeerCut),
     CurrentConfiguration,
     Admission,
     Removal,
+}
+
+impl Barrier {
+    pub(crate) fn promotion_slot(self) -> usize {
+        if matches!(self, Self::PeerReply(_)) {
+            2
+        } else {
+            0
+        }
+    }
 }
 
 pub fn copy_barrier(
@@ -142,6 +153,48 @@ pub fn copy_barrier(
     ensure!(!(hold && release), "conflicting copy barrier actions");
     let status = inspect_node(cohort, node_index)?;
     let config = resources::runner_config(cohort, node_index)?;
+    if let Barrier::PeerReply(cut) = barrier {
+        let fm = cohort.fm_config()?;
+        let gate = config
+            .run_directory
+            .join(format!("kind-{}.block", cut.reply()));
+        let reply = &status["held_peer_reply"];
+        ensure!(
+            cohort.allocation.spec.disposable_pairs
+                && node_index == barrier.promotion_slot()
+                && fm.primary_index()? == 1
+                && fm.nodes.iter().all(|n| n.identity.instance == 1)
+                && status["replica_role"] == 3
+                && status["fm_instance"] == 1,
+            "not the surviving Secondary of the first promotion: {status}"
+        );
+        if hold {
+            ensure!(
+                status["fm_connected"] == true
+                    && reply.is_null()
+                    && status["primary_swap_stage"].is_null()
+                    && !gate.try_exists()?,
+                "promotion reply gate was not initially clear: {status}"
+            );
+            std::fs::write(&gate, b"hold before peer send")?;
+        } else if release {
+            ensure!(
+                status["fm_connected"] == false
+                    && reply["kind"] == cut.reply()
+                    && reply["target"]
+                        == serde_json::to_value(
+                            fm.nodes[0].identity.native().map_err(anyhow::Error::msg)?
+                        )?,
+                "peer reply was not fenced on its original session: {status}"
+            );
+            std::fs::remove_file(&gate)?;
+        }
+        return Ok(serde_json::json!({
+            "event": "copy_barrier", "set_uid": cohort.allocation.resource_uid,
+            "pod_uid": cohort.bindings[node_index].pod_uid, "node_index": node_index,
+            "held": gate.try_exists()? && reply["kind"] == cut.reply(), "status": status,
+        }));
+    }
     let root = std::path::PathBuf::from(
         status["runtime_root"]
             .as_str()
@@ -189,7 +242,10 @@ pub fn copy_barrier(
                 ("local-current-configuration", "End")
             }
             Barrier::Activation => ("local-secondary-role", "Secondary"),
-            Barrier::Copy | Barrier::BuildReplay | Barrier::ConfigurationReplay(_) => {
+            Barrier::Copy
+            | Barrier::BuildReplay
+            | Barrier::ConfigurationReplay(_)
+            | Barrier::PeerReply(_) => {
                 unreachable!()
             }
         };
