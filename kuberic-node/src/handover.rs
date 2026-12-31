@@ -619,6 +619,7 @@ fn build_replay_needs_the_exact_terminal_success_even_for_an_opened_idle() {
         target: opened.node.clone(),
         body: CreateReplica::new(request.clone(), Default::default()).into(),
         fm_request: Some(request.clone().into()),
+        fm_operation: Some(1),
         reply: Some(AddReplicaReply {
             unit: request.unit.clone(),
             replica: opened,
@@ -627,6 +628,7 @@ fn build_replay_needs_the_exact_terminal_success_even_for_an_opened_idle() {
         build: Some(ra::RemoteBuild {
             body: AddInstance::default().into(),
             result: None,
+            refresh_pending: false,
             detail: Default::default(),
         }),
         removal: None,

@@ -99,10 +99,9 @@ accepts writes. Test direct clients, not just the Kubernetes Service.
 ## FM restart with surviving RAs
 
 The cases below describe the pinned configured-link implementation.
-[Upstream R9](fm-handover.md#already-implemented-upstream) separates FM
-reconnection from completion of pending native work. Its live failover
-fixture keeps the old Node's links. [Recovery after Pod exit](fm-handover.md#requested-fube-changes)
-must work without those links and still prove native completion.
+[R10's logical profile](fm-handover.md#r10-recovery-contract) also supports
+replay without the terminated Node's links. Its [process coverage](fm-handover.md#upstream-process-coverage)
+does not replace qualification with real Pod loss and operator restart.
 
 ### Healthy admitted membership
 
@@ -424,7 +423,7 @@ queue, recreate the owner, forward the reply to a new FM or retry
 `AddReplica` while the original build is unresolved.
 
 See the [reproduction](validation.md#unsent-build-reply-at-handover) and
-[Kuberic integration of R9 replay](fm-handover.md#connection-lifecycle).
+[Kuberic integration of logical replay](fm-handover.md#connection-lifecycle).
 
 ### Late admission with an unsent reply
 

@@ -240,22 +240,20 @@ multiple repairs, switchover and teardown remain unsupported.
 
 ### Remaining recovery blockers
 
-The following cases **block safely** on the current pin. They do not all
+The following cases **block safely** on configured links. They do not all
 need the same fix. Keep the refusal cases as negative controls.
 
-[Upstream R9](fm-handover.md#already-implemented-upstream) already provides
-typed bindings, independent peer progress and exact held-result replay.
-Review the pin and migrate Kuberic's typed operations on configured links
-separately. For `LogicalNode`, request [membership-aware replay, fenced
-replacement and attach-first startup](fm-handover.md#requested-fube-changes).
+[The R10 pin](fm-handover.md#r10-recovery-contract) provides typed bindings,
+membership-aware replay, fenced replacement and attach-first startup.
+Migrate Kuberic's typed operations on configured links first.
 Kuberic owns [participant readiness, LFUM confirmation and source identity](fm-handover.md#kuberic-integration).
 Follow the [acceptance order](fm-handover.md#acceptance-order) before opt-in.
 
 | Interruption | What prevents recovery | Required before enabling continuation |
 |---|---|---|
-| [Copy finishes after FM loss](validation.md#unsent-build-reply-at-handover) | The Primary cannot dial until the unsent reply drains. | Exercise R9 replay with a freshly rebound peer, three matching inventory views, one copy and one admission. |
+| [Copy finishes after FM loss](validation.md#unsent-build-reply-at-handover) | The Primary cannot dial until the unsent reply drains. | Exercise logical replay with a freshly rebound peer, three consistent inventory views, one copy and one admission. |
 | Final `End` callback during [removal](reconfiguration.md#late-secondary-removal-with-an-unsent-reply), [promotion](reconfiguration.md#late-promotion-with-an-unsent-reply) or [admission](reconfiguration.md#late-admission-with-an-unsent-reply) | Handover was already refused when the final reply became available. Direct writes can commit despite disabled routing. | Bound the wait and revalidate the same owner, intent and bindings. Require [native completion and exact replay](validation.md#unsent-configuration-reply-at-handover) and preserve all acknowledged writes. |
-| Promotion during [role change](reconfiguration.md#unfinished-primary-role-change), [catch-up](reconfiguration.md#interrupted-promotion-catch-up) or [peer exchange](reconfiguration.md#missing-promotion-peer-replies) | The pinned profile stops peer traffic. R9 can finish peer phases but requires all configured links for held-result replay. | [Prove failover with the old Primary gone](fm-handover.md#upstream-regression-test). Coordinate both survivors before changing generation and require the original completed swap. |
+| Promotion during [role change](reconfiguration.md#unfinished-primary-role-change), [catch-up](reconfiguration.md#interrupted-promotion-catch-up) or [peer exchange](reconfiguration.md#missing-promotion-peer-replies) | The configured profile stops peer traffic. | Repeat [R10 failover after process exit](fm-handover.md#upstream-process-coverage) with Pod loss. Coordinate both survivors before changing generation and require the original completed swap. |
 | [Replacement fails before admission](reconfiguration.md#replacement-loss-during-copy) | The two voters and failed successor binding are still authoritative. | Define a separate Kuberic retirement and allocation decision. Neither a timeout nor the original predecessor's exit authorizes reuse. |
 
 The [unequal-progress experiment](validation.md#required-variant-responsive-survivors-with-unequal-progress)
@@ -272,7 +270,7 @@ results. Do not discard or retarget the queue.
 ### Qualified dispatch and replay
 
 **Configured-link dispatch.** Both Node lifetimes use `ControlledNode` at
-`691f1c308477750d0589c497587e455464fe698c` ([youyuanwu/fube#138](https://github.com/youyuanwu/fube/pull/138)).
+`7098c33e1ab79c9a24f1bc47e78aed062518346f` ([youyuanwu/fube#141](https://github.com/youyuanwu/fube/pull/141)).
 The [compatibility audit](fube-node-compatibility.md) maps the current
 host to the merged APIs and identifies the downstream acceptance gate.
 The [dispatch decisions](fube-replica-host.md#dispatch-decisions) are

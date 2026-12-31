@@ -60,7 +60,7 @@ adds real-cluster qualification for behavior the local fixtures cannot prove.
 | Which RA actions should Kuberic control? | [ControlledNode integration design](fube-replica-host.md) |
 | How will the Kuberic Node drive native dispatch? | [API and migration guide](fube-node-api.md) |
 | Which fube APIs are available and what remains to qualify? | [Compatibility audit and migration gates](fube-node-compatibility.md) |
-| What does logical FM recovery still need after a Pod exits? | [R9 capabilities, fube follow-up and Kuberic integration](fm-handover.md) |
+| What does logical FM recovery still need after a Pod exits? | [R10 recovery contract and Kuberic integration](fm-handover.md) |
 | Can a new RA reconstruct its state from the CRD? | [RA field inventory, cold start and replacement](reconstruction.md) |
 | What if the FM or coordinating RA dies during a transition? | [Reconfiguration and recovery](reconfiguration.md) |
 | What would demonstrate that this works? | [Failure scenarios and adoption gates](validation.md) |

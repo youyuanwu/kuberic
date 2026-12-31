@@ -4,17 +4,15 @@
 
 **Status: both Node lifetimes use `ControlledNode`.**
 [youyuanwu/fube#135](https://github.com/youyuanwu/fube/pull/135) introduced
-`fube_node::control::ControlledNode`. [youyuanwu/fube#138](https://github.com/youyuanwu/fube/pull/138),
-pinned at `691f1c308477750d0589c497587e455464fe698c`, added the
+`fube_node::control::ControlledNode`. [youyuanwu/fube#138](https://github.com/youyuanwu/fube/pull/138) added the
 [lifecycle, reply and failure-fencing APIs](fube-node-compatibility.md#what-the-new-pin-covers).
 The [Kuberic dispatch loop](../../kuberic-node/src/dispatch.rs) uses one
 owner after fresh NodeUp. This does not enable additional recovery cases.
 
-**Upstream, not pinned:** [R9](fm-handover.md#already-implemented-upstream)
-adds typed operation tables and `LogicalNode`. Its FM connection can
-recover while native callbacks and eligible peer traffic progress.
-[Disposable pair support](fm-handover.md#requested-fube-changes) still
-needs replay without a dropped peer, fenced replacement and startup parity.
+**Logical routing is pinned but not enabled.** [R10](fm-handover.md#r10-recovery-contract)
+includes typed operation tables and `LogicalNode` with replay after
+verified peer exit, fenced replacement and attach-before-start. Kuberic
+still needs to coordinate readiness across Pods before switching profiles.
 
 **Decision:** keep the drive loop in `kuberic-node-host`. Kuberic discovers
 the Failover Manager (FM) and peers, validates Kubernetes authority and
@@ -50,8 +48,8 @@ does not implement native Federation routing.
    blocks rebinding and is terminal for the disposable pair; a peer
    failure alone does not authorize replacement.
 5. **Ordering and backpressure.** One ordinary send at a time, one FM
-   reply FIFO and one shared peer reply FIFO. A stalled head can prevent
-   collection of another 32-slot batch and eventually stall local work.
+   reply FIFO and one shared peer reply FIFO. [Ordered collection](../../fube/docs/cluster/ExternalRaDispatch.md#ordering-and-capacity)
+   stops at a full destination, not at the first unsent result.
    Kuberic must bound waits, not skip the head.
 6. **Peer replacement.** Fube binds the exact incarnation and RA send
    generation. Kuberic proves termination and assignment, waits for
@@ -86,8 +84,8 @@ the receiver still wants the result.
 
 **A completed copy is not a drained transport.** The configured profile
 [requires empty reply queues at initial drain](../../fube/docs/cluster/ExternalRaDispatch.md#initial-drain-and-installation-predicates).
-The [build path](../../fube/crates/libs/fube-ra/src/peer.rs#L889-L927)
-can [regenerate success on an exact retry](../../fube/crates/libs/fube-ra/tests/entity.rs#L15686-L15767)
+The [build path](../../fube/crates/libs/fube-ra/src/peer.rs#L949-L984)
+can [regenerate success on an exact retry](../../fube/crates/libs/fube-ra/tests/entity.rs#L15784-L15865)
 without another completed copy, but rejects a changed request for the
 same lifetime. This proves neither active-copy takeover nor a need to
 add session tags to every RA effect. Review one-way loss and retry
@@ -102,7 +100,7 @@ delivery.
 
 ## Target deployment and ownership
 
-The diagram shows the target Kuberic integration with R9. `LogicalNode`
+The diagram shows the target Kuberic integration with R10. `LogicalNode`
 owns the FM connection inside the existing host process. Kuberic supplies
 discovery and authorization and drives peer link input. A logical action
 can outlive a connection. A physical attempt cannot move to another link.
@@ -209,8 +207,8 @@ refusal before mutation can be retried; a partial rebind is terminal.
 Neither a socket close nor disabled Service routing proves writer termination.
 
 After FM loss, distinguish a completed build from delivery of its result.
-The pinned profile requires a drained owner before reconnecting. In
-[R9's logical profile](fm-handover.md#connection-lifecycle), an unsubmitted
+The configured profile requires a drained owner before reconnecting. In
+[the logical profile](fm-handover.md#connection-lifecycle), an unsubmitted
 result waits in memory across reconnection. An ambiguous attempt still
 blocks affected recovery. Kuberic requires generation negotiation, local
 failover unit map (LFUM) reconciliation and exact retry of eligible work.
@@ -246,8 +244,8 @@ authority, promotion or Pod replacement. These are downstream requirements:
    continuation on both original and promoted Primaries. Active copy,
    incomplete promotion and late unsent replies must still block takeover.
 
-For R9, follow the [downstream acceptance order](fm-handover.md#acceptance-order).
-Keep the configured-link controls and require a [physical-loss regression](fm-handover.md#upstream-regression-test)
+For R10, follow the [downstream acceptance order](fm-handover.md#acceptance-order).
+Keep the configured-link controls and repeat the [physical-loss cases](fm-handover.md#upstream-process-coverage) in KinD
 before enabling logical recovery after pair loss. Do not add [reply retirement](validation.md#reply-retirement-review)
 to the configured profile or switch profiles on a running Node.
 

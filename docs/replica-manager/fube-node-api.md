@@ -2,13 +2,13 @@
 
 [Architecture and decisions](fube-replica-host.md) | [Upstream contract](../../fube/docs/cluster/ExternalRaDispatch.md) | [Recovery cases](validation.md)
 
-At fube `691f1c3`,
+At fube `7098c33`,
 [`ControlledNode`](../../fube/crates/libs/fube-node/src/control/controlled.rs)
 owns configured-link dispatch for both Kuberic Node lifetimes. The FM,
 application runtime, Kubernetes observer and supervisor remain separate.
-This guide describes that pinned API. Upstream [R9](fm-handover.md#already-implemented-upstream)
-adds `LogicalNode` as a separate attachment profile, not a mode of
-`rebind_fm`. It is not available at this pin.
+This guide describes the configured API. The pin also provides
+[`LogicalNode`](fm-handover.md#r10-recovery-contract) as a separate
+attachment profile, not a mode of `rebind_fm`. Kuberic has not enabled it.
 
 ## Bootstrap and ownership
 
@@ -93,7 +93,7 @@ Its `ActionId` is local to one owner. `BindingId` identifies one physical
 link lifetime, not just an address or incarnation. The caller never takes
 the payload or supplies a completion. There is one ordinary send in flight,
 one FM reply FIFO and one shared peer reply FIFO. Do not bypass a blocked
-head. A full receipt batch can stall local effects; record occupancy and
+head. A full destination FIFO can stall later receipts; record occupancy and
 the blocked route and enforce drain and shutdown deadlines.
 
 ### Input and events
@@ -127,7 +127,7 @@ host-held input, call `retire_peer_link(old_id, until)` and wait for
 `Closed(old_id)`. A same-incarnation reconnect needs a fresh binding;
 changing the incarnation additionally requires the native fence.
 
-Call [`replace_peer_after_fencing(&old, placement)`](../../fube/crates/libs/fube-node/src/control/controlled/bindings.rs#L210-L263).
+Call [`replace_peer_after_fencing(&old, placement)`](../../fube/crates/libs/fube-node/src/control/controlled/bindings.rs#L228-L282).
 Match `PeerReplacementError`, not a diagnostic string:
 
 - `Busy`: drive outstanding work and retry within the original deadline.
