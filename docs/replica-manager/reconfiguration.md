@@ -98,6 +98,11 @@ accepts writes. Test direct clients, not just the Kubernetes Service.
 
 ## FM restart with surviving RAs
 
+The cases below describe the pinned configured-link implementation.
+[R10's logical profile](fm-handover.md#r10-recovery-contract) also supports
+replay without the terminated Node's links. Its [process coverage](fm-handover.md#upstream-process-coverage)
+does not replace qualification with real Pod loss and operator restart.
+
 ### Healthy admitted membership
 
 The [opt-in implementation](../../kuberic-operator/README.md#healthy-fm-restart)
@@ -379,7 +384,9 @@ the reply or an RA snapshot.
 2. Check LFUM at C's epoch with no intermediate configuration. Both voters
    must agree on C. Only the Primary also reports a Ready Idle; the replacement
    reports just itself as InBuild Idle at the same replication endpoint.
-   These views establish consistency, **not** build completion.
+   [Historical SF rebuild tests](fm-handover.md#two-different-recovery-paths)
+   reconcile those views to a Ready Idle, not a voter. Kuberic uses them
+   as a consistency check and requires separate proof of build completion.
 3. Reconstruct `AddReplica` with the original empty endpoint, InBuild state
    and bound identity. Before dispatch, the Primary checks its retained
    request, successful build result and replayable reply. This guard matters:
@@ -415,7 +422,8 @@ disabled, the Idle nonvoting and C and repair unchanged. Do not clear the
 queue, recreate the owner, forward the reply to a new FM or retry
 `AddReplica` while the original build is unresolved.
 
-See the [reproduction and proposed adapter contract](validation.md#unsent-build-reply-at-handover).
+See the [reproduction](validation.md#unsent-build-reply-at-handover) and
+[Kuberic integration of logical replay](fm-handover.md#connection-lifecycle).
 
 ### Late admission with an unsent reply
 

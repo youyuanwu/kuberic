@@ -240,21 +240,27 @@ multiple repairs, switchover and teardown remain unsupported.
 
 ### Remaining recovery blockers
 
-The following cases **block safely** on the current pin. They do not all
+The following cases **block safely** on configured links. They do not all
 need the same fix. Keep the refusal cases as negative controls.
+
+[The R10 pin](fm-handover.md#r10-recovery-contract) provides typed bindings,
+membership-aware replay, fenced replacement and attach-first startup.
+Migrate Kuberic's typed operations on configured links first.
+Kuberic owns [participant readiness, LFUM confirmation and source identity](fm-handover.md#kuberic-integration).
+Follow the [acceptance order](fm-handover.md#acceptance-order) before opt-in.
 
 | Interruption | What prevents recovery | Required before enabling continuation |
 |---|---|---|
-| [Copy finishes after FM loss](validation.md#unsent-build-reply-at-handover) | The Primary still owns an unsent successful build reply. | First review a build-only operation in the controlled owner that proves original delivery ownership and rejects ambiguous work atomically. Then require exact replay without another copy. |
-| Final `End` callback during [removal](reconfiguration.md#late-secondary-removal-with-an-unsent-reply), [promotion](reconfiguration.md#late-promotion-with-an-unsent-reply) or [admission](reconfiguration.md#late-admission-with-an-unsent-reply) | Handover was already refused when the final reply became available. Direct writes can commit despite disabled routing. | Kuberic must bound the wait and revalidate the same owner, intent and bindings. Separately prove [configuration reply ownership](validation.md#unsent-configuration-reply-at-handover) and preserve all acknowledged writes. |
-| Promotion during [role change](reconfiguration.md#unfinished-primary-role-change), [catch-up](reconfiguration.md#interrupted-promotion-catch-up) or [peer exchange](reconfiguration.md#missing-promotion-peer-replies) | No completed swap exists to replay. Even a Secondary at `Complete` can own an unsent `ActivateReply`. | Define native continuation for the exact stage, participants, progress and outstanding messages. Neither FM reply retirement nor the repair-admission activation exception can complete an election. |
+| [Copy finishes after FM loss](validation.md#unsent-build-reply-at-handover) | The Primary cannot dial until the unsent reply drains. | Exercise logical replay with a freshly rebound peer, three consistent inventory views, one copy and one admission. |
+| Final `End` callback during [removal](reconfiguration.md#late-secondary-removal-with-an-unsent-reply), [promotion](reconfiguration.md#late-promotion-with-an-unsent-reply) or [admission](reconfiguration.md#late-admission-with-an-unsent-reply) | Handover was already refused when the final reply became available. Direct writes can commit despite disabled routing. | Bound the wait and revalidate the same owner, intent and bindings. Require [native completion and exact replay](validation.md#unsent-configuration-reply-at-handover) and preserve all acknowledged writes. |
+| Promotion during [role change](reconfiguration.md#unfinished-primary-role-change), [catch-up](reconfiguration.md#interrupted-promotion-catch-up) or [peer exchange](reconfiguration.md#missing-promotion-peer-replies) | The configured profile stops peer traffic. | Repeat [R10 failover after process exit](fm-handover.md#upstream-process-coverage) with Pod loss. Coordinate both survivors before changing generation and require the original completed swap. |
 | [Replacement fails before admission](reconfiguration.md#replacement-loss-during-copy) | The two voters and failed successor binding are still authoritative. | Define a separate Kuberic retirement and allocation decision. Neither a timeout nor the original predecessor's exit authorizes reuse. |
 
 The [unequal-progress experiment](validation.md#required-variant-responsive-survivors-with-unequal-progress)
 is a separate fixture gap: withholding a `GetLSNReply` does not produce
 two responsive voters with different progress. Do not treat it as an RA defect.
 
-**Reply retirement remains unsupported.** The
+**Host-side reply retirement remains unsupported.** The
 [review](validation.md#reply-retirement-review) separates a matching
 native result from proof of delivery ownership. `offline_reply` records
 local observations only. `ControlledNode` tracks attempts and buffered
@@ -264,7 +270,7 @@ results. Do not discard or retarget the queue.
 ### Qualified dispatch and replay
 
 **Configured-link dispatch.** Both Node lifetimes use `ControlledNode` at
-`691f1c308477750d0589c497587e455464fe698c` ([youyuanwu/fube#138](https://github.com/youyuanwu/fube/pull/138)).
+`7098c33e1ab79c9a24f1bc47e78aed062518346f` ([youyuanwu/fube#141](https://github.com/youyuanwu/fube/pull/141)).
 The [compatibility audit](fube-node-compatibility.md) maps the current
 host to the merged APIs and identifies the downstream acceptance gate.
 The [dispatch decisions](fube-replica-host.md#dispatch-decisions) are

@@ -3,24 +3,24 @@
 [Integration guide](fube-node-api.md) | [Ownership](fube-replica-host.md) | [Qualification](validation.md)
 
 **Runtime: `ControlledNode` is the sole dispatcher after attachment.**
-[youyuanwu/fube#138](https://github.com/youyuanwu/fube/pull/138) merged at
-`691f1c308477750d0589c497587e455464fe698c`, now pinned here. The
+The current pin is `7098c33e1ab79c9a24f1bc47e78aed062518346f`
+([youyuanwu/fube#141](https://github.com/youyuanwu/fube/pull/141)). The
 [downstream acceptance gate](#downstream-acceptance-gate) applies to both
 fixed Nodes and disposable pairs.
 
 ## What the new pin covers
 
-The pin adds four methods without changing the wire format, RA transitions
-or persisted state. The host can now observe and dispose of an attached
-Node without accessing its executor, draining receipts or running a second
-dispatcher.
+R10 includes [typed operations and logical FM routing](fm-handover.md#already-implemented-upstream).
+These do not switch the existing host to `LogicalNode`. The configured
+profile retains the four methods introduced by
+[youyuanwu/fube#138](https://github.com/youyuanwu/fube/pull/138):
 
 | `ControlledNode` API | Kuberic use |
 |---|---|
-| [`local_status()`](../../fube/crates/libs/fube-node/src/control/controlled.rs#L442-L450) | Observe registration, runtime root, replacement history and pending commands. |
-| [`try_close_executor()`](../../fube/crates/libs/fube-node/src/control/controlled.rs#L501-L508) | Distinguish a pre-close refusal from a failure after shutdown starts. |
-| [`pending_fm_replies()`](../../fube/crates/libs/fube-node/src/control/controlled.rs#L215-L221) | Match the exact collected FM results without taking their payloads. |
-| [`fence_failure()`](../../fube/crates/libs/fube-node/src/control/controlled.rs#L480-L484) | Revoke local admission permanently, including queued host replacement. |
+| [`local_status()`](../../fube/crates/libs/fube-node/src/control/controlled.rs#L453-L461) | Observe registration, runtime root, replacement history and pending commands. |
+| [`try_close_executor()`](../../fube/crates/libs/fube-node/src/control/controlled.rs#L516-L523) | Distinguish a pre-close refusal from a failure after shutdown starts. |
+| [`pending_fm_replies()`](../../fube/crates/libs/fube-node/src/control/controlled.rs#L216-L223) | Match the exact collected FM results without taking their payloads. |
+| [`fence_failure()`](../../fube/crates/libs/fube-node/src/control/controlled.rs#L495-L499) | Revoke local admission permanently, including queued host replacement. |
 
 The lower-level RA features from [youyuanwu/fube#137](https://github.com/youyuanwu/fube/pull/137)
 remain separate from this live dispatch API:
@@ -29,13 +29,13 @@ remain separate from this live dispatch API:
 |---|---|
 | [`Targets::bootstrap_ra`](../../fube/crates/libs/fube-node/src/control/wire/targets/startup.rs) and [`VolatileStartup::bootstrap_volatile`](../../fube/crates/libs/fube-node/src/local/restart.rs) | The first drives exclusive NodeUp and batched inventory on an executor. The second claims a store at a path and reconciles restart inventory; `into_node` uses the original FM source. Neither is live FM takeover. Keep `bootstrap_fresh`, the in-memory store and Kuberic's authority extension; never run both bootstraps. |
 | [Manager-specific generation and LFUM](../../fube/docs/cluster/ExternalRaDispatch.md#configured-transport-profile) | `Ingress::generation_ra` and `LfumUploadState::{advance_ra, complete_ra}` are for the original executor. They do not add an FMM binding to `ControlledNode`. Keep one ordinary FM and one upload owner. |
-| [Replica queries and fault reporting](../../fube/crates/libs/fube-node/src/control/client.rs) | `client::admit` requires `&Executor`; the [local accessor](../../fube/crates/libs/fube-node/src/local.rs#L1326-L1328) is crate-private. Use the controlled owner's lifecycle and reply views instead. |
+| [Replica queries and fault reporting](../../fube/crates/libs/fube-node/src/control/client.rs) | `client::admit` requires `&Executor`; the [local accessor](../../fube/crates/libs/fube-node/src/local.rs#L1420-L1422) is crate-private. Use the controlled owner's lifecycle and reply views instead. |
 | [Missing/closed GetLSN](../../fube/docs/cluster/RustRaPort.md#r3a-missing-and-closed-getlsn) and [data-loss reports](../../fube/docs/cluster/RustRaPort.md#r4b-phase-1-data-loss-reporting) | Missing or dropped replicas do not supply progress. `ActionKind::DataLossReport` is a one-way FM report (`DatalossReport`), not a successful configuration, an ACK or permission to declare loss. [Kuberic FM](../../kuberic-fm/src/state.rs#L1607-L1685) does not implement that recovery policy. Continue to fail closed. |
 
 ### Successor generation negotiation
 
-At this pin [`Ingress::generation`](../../fube/crates/libs/fube-node/src/control/ingress.rs#L622-L663)
-calls `generation_ra`, which [requires the active manager source](../../fube/crates/libs/fube-node/src/control/wire.rs#L419-L435).
+At this pin [`Ingress::generation`](../../fube/crates/libs/fube-node/src/control/ingress.rs#L674-L715)
+calls `generation_ra`, which [requires the active manager source](../../fube/crates/libs/fube-node/src/control/wire.rs#L248-L264).
 The authorized successor is **not** that source until its update starts
 LFUM. Passing the first successor proposal through this path failed with
 `missing original RA manager binding` in the [loopback regression](../../kuberic-node/src/authority.rs#L505-L582).
@@ -51,15 +51,15 @@ acknowledgement. `FmAuthority::source()` never reports a pending grant.
 
 ## 1. Local lifecycle observation and typed executor close
 
-`local_status()` returns a borrowed [LocalStatus](../../fube/crates/libs/fube-node/src/control/controlled.rs#L60-L70).
+`local_status()` returns a borrowed [LocalStatus](../../fube/crates/libs/fube-node/src/control/controlled.rs#L62-L72).
 Copy the fields needed across a mutable drive turn.
 
 - Read `runtime_root` and `package_registered` independently. A PID does
-  not prove registration. [Deployment reservation](../../fube/crates/libs/fube-local-host/src/deployment.rs#L34-L41)
+  not prove registration. [Deployment reservation](../../fube/crates/libs/fube-local-host/src/deployment.rs#L54-L61)
   generates a unique child of the configured parent. Copy its actual path
   before termination and verify removal, even if startup failed.
 - Read the lifetime `host_replacement_count` separately from
-  `host_replacements`, the [last 32 records](../../fube/crates/libs/fube-node/src/local.rs#L659-L668)
+  `host_replacements`, the [last 32 records](../../fube/crates/libs/fube-node/src/local.rs#L673-L685)
   in oldest-first order. Preserve the predecessor identities, PIDs, roots
   and cleanup flags. Fixed Nodes can change application hosts; disposable
   pairs must demonstrate **zero** in-place replacements.
@@ -78,17 +78,17 @@ changes between samples.
 ### Close is an operation, not a readiness flag
 
 Use `try_close_executor` after `terminate()` succeeds, passing the
-remaining budget. It maps the [local close result](../../fube/crates/libs/fube-node/src/local.rs#L3612-L3618)
+remaining budget. It maps the [local close result](../../fube/crates/libs/fube-node/src/local.rs#L3941-L3947)
 before errors are converted to strings:
 
 | Result | Meaning and caller action |
 |---|---|
 | `Ok(false)` | Only `local::Error::Busy` from the pre-close guard. Shutdown of the RA executor has not started. Drive local releases, collect and retry within the original deadline. |
 | `Ok(true)` | The executor closed successfully. This does not close the store, join channels or settle FM deliveries. |
-| `Err(error)` | Propagate any other error, including timeout or failure after entering [RA close](../../fube/crates/libs/fube-ra/src/entity.rs#L1855-L1874). Never turn an uncertain close into a retryable refusal. |
+| `Err(error)` | Propagate any other error, including timeout or failure after entering [RA close](../../fube/crates/libs/fube-ra/src/entity.rs#L1948-L1967). Never turn an uncertain close into a retryable refusal. |
 
 Do not duplicate the guard in Kuberic.
-`!pending().executing` checks [execution quiescence](../../fube/crates/libs/fube-node/src/local.rs#L1408-L1432),
+`!pending().executing` checks [execution quiescence](../../fube/crates/libs/fube-node/src/local.rs#L1512-L1536),
 not stopped producers or released Hosting usage. `pending().drained` also
 depends on transport work. Neither authorizes executor close.
 
@@ -101,7 +101,7 @@ in-flight and uncertain entries. It excludes peer work, external escrow,
 timers and uncollected receipts. `offers()` omits blocked work, while
 `pending().actions` mixes sources and cannot compare bodies.
 
-Each [FmReplyRef](../../fube/crates/libs/fube-node/src/control/controlled.rs#L72-L94)
+Each [FmReplyRef](../../fube/crates/libs/fube-node/src/control/controlled.rs#L74-L96)
 exposes the original dispatch entity via `entity()` and the owner-local
 ID, operation, kind and scope via `action()`. Use `pending().in_flight`
 and `pending().uncertain` by ID for current delivery state, not history.
@@ -115,8 +115,9 @@ and `pending().uncertain` by ID for current delivery state, not history.
   as collected entries but never as successful configuration replies.
 
 **Kuberic owns the diagnostic stamp.** A single collected reply is not
-necessarily the only reply. [Capture](../../fube/crates/libs/fube-node/src/control/dispatch/core.rs#L286-L311)
-leaves later receipts on the Node until **both** reply queues empty.
+necessarily the only reply. [Capture](../../fube/crates/libs/fube-node/src/control/dispatch/core.rs#L300-L334)
+collects an ordered prefix and leaves the suffix on the Node when a
+destination FIFO fills.
 Use the existing `PendingWork` counts, not a new upstream drain:
 
 1. Observe the transition from an empty FM reply queue to exactly one
@@ -142,17 +143,17 @@ to authorize takeover, discard, retarget or acknowledge a result.
 For a fatal disposable-pair failure,
 [Host::fail](../../kuberic-node/src/lib.rs) calls
 `fence_failure()` after attachment, before diagnostics or a cleanup
-wait. It [revokes the current lease and records terminal failure](../../fube/crates/libs/fube-node/src/local.rs#L3595-L3605)
+wait. It [revokes the current lease and records terminal failure](../../fube/crates/libs/fube-node/src/local.rs#L3910-L3920)
 for the Node lifetime. Unlike `stop_admission()`, it also prevents
-[a queued registration lookup](../../fube/crates/libs/fube-node/src/local.rs#L3041-L3055)
+[a queued registration lookup](../../fube/crates/libs/fube-node/src/local.rs#L3356-L3370)
 from launching a replacement while cleanup drives the Node.
 
 Stop new input and dispatch in Kuberic. Continue driving releases, settling
 owned attempts and joining links. The fence is idempotent; it does not
 terminate the process, revoke the FM binding or prove cleanup.
-[`begin_shutdown`](../../fube/crates/libs/fube-node/src/control/controlled.rs#L477-L498)
+[`begin_shutdown`](../../fube/crates/libs/fube-node/src/control/controlled.rs#L492-L513)
 sets the shutdown deadline and ingress policy. Neither graceful `Close`
-nor [ordinary fixed-host replacement](../../fube/crates/libs/fube-node/src/local.rs#L676-L747)
+nor [ordinary fixed-host replacement](../../fube/crates/libs/fube-node/src/local.rs#L693-L764)
 should set the terminal fence.
 
 ## Call-site audit: what stays downstream
@@ -175,8 +176,8 @@ following maps the responsibilities in `kuberic-node`. The FM and wire tests use
 
 ### Ordering invariants
 
-- **Revoke before advancing after observed FM loss.** [Adapter](../../fube/crates/libs/fube-node/src/control/mod.rs#L528-L544)
-  selects the FM head only with a supplied link. [ControlledNode](../../fube/crates/libs/fube-node/src/control/controlled.rs#L244-L271)
+- **Revoke before advancing after observed FM loss.** [Adapter](../../fube/crates/libs/fube-node/src/control/mod.rs#L553-L569)
+  selects the FM head only with a supplied link. [ControlledNode](../../fube/crates/libs/fube-node/src/control/controlled.rs#L246-L275)
   can retire an obsolete head while still in ordinary mode, even with a
   dead link. On loss or revocation call `revoke_fm` for that binding
   before the next `advance`; merely withholding a send route is insufficient.
@@ -184,7 +185,7 @@ following maps the responsibilities in `kuberic-node`. The FM and wire tests use
   [activation peer drain](fube-node-api.md#fm-handover), the old FM socket
   is retired immediately and `advance` is suspended until revocation.
 - **Authority before preparation, again before installation.** Both
-  [`prepare_fm_rebind` and `rebind_fm`](../../fube/crates/libs/fube-node/src/control/controlled/bindings.rs#L349-L435)
+  [`prepare_fm_rebind` and `rebind_fm`](../../fube/crates/libs/fube-node/src/control/controlled/bindings.rs#L371-L457)
   call `check_candidate`. Re-read the parent at the initial drain. Require
   successful `Closed` and install the *negotiation-only* grant before
   preparation. Re-read after connecting; on change or API
@@ -214,16 +215,15 @@ following maps the responsibilities in `kuberic-node`. The FM and wire tests use
   capacity or grant decisions. The existing [closed one-way workaround](../../kuberic-fm/src/runtime.rs#L90-L104)
   is a separate wire concern, not a reason to expand this change.
 
-## Evidence at the pin
+## Configured-link evidence
 
-The merge has the same source tree as the reviewed candidate `0fd2ccc`.
-The following evidence establishes API compatibility, not an end-to-end
-Kuberic migration.
+The original migration probe used `0fd2ccc`. The following evidence is
+for configured links, not end-to-end logical recovery on Kubernetes.
 
 | Scope | Evidence |
 |---|---|
-| [Fube Node tests](../../fube/crates/libs/fube-node/src/control/controlled/tests.rs#L156-L331) | History rollover, timeout after executor shutdown starts, typed result equality, offline head preservation after revocation and hidden receipt counts. |
-| [Controlled process scenarios](../../fube/crates/tools/fube-cluster/src/tests.rs#L7028-L7071) | [Attach-first startup](../../fube/crates/tools/fube-cluster/src/node/report_tests/controlled.rs#L957-L1024), generation negotiation, replay and refusal, and [the same accepted replacement with and without fencing](../../fube/crates/tools/fube-cluster/src/node/report_tests/controlled.rs#L809-L954). Only the unfenced path launches a successor. |
+| [Fube Node tests](../../fube/crates/libs/fube-node/src/control/controlled/tests.rs#L169-L343) | History rollover, timeout after executor shutdown starts, typed result equality, offline head preservation after revocation and ordered collection behind a held reply. |
+| [Controlled process scenarios](../../fube/crates/tools/fube-cluster/src/tests.rs#L7035-L7083) | [Attach-first startup](../../fube/crates/tools/fube-cluster/src/node/report_tests/controlled.rs#L1101-L1169), generation negotiation, replay and refusal, and [the same accepted replacement with and without fencing](../../fube/crates/tools/fube-cluster/src/node/report_tests/controlled.rs#L953-L1098). Only the unfenced path launches a successor. |
 | Isolated Kuberic probe on `0fd2ccc` | One 3/2-profile owner with two loopback peer bindings exercised Kuberic's `FmAuthority`, proposal, update, LFUM acknowledgement and activation. Separate runs covered real registration and cleanup after a failed launch. This was not a three-Node deployment. |
 | Kuberic runtime | The [loopback test](../../kuberic-node/src/authority.rs) exercises real binding retirement, candidate preparation, generation negotiation and correlated upload. Three-Node and Kubernetes behavior require the gate below. |
 
