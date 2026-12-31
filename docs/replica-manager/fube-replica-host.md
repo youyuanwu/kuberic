@@ -1,6 +1,6 @@
 # Integrating fube's ControlledNode into Kuberic
 
-[Configured links](#dispatch-decisions) | [Logical FM proposal](fm-handover.md) | [Node integration guide](fube-node-api.md) | [Migration](#migration-and-acceptance)
+[Configured links](#dispatch-decisions) | [Logical FM recovery after pair loss](fm-handover.md) | [Node integration guide](fube-node-api.md) | [Migration](#migration-and-acceptance)
 
 **Status: both Node lifetimes use `ControlledNode`.**
 [youyuanwu/fube#135](https://github.com/youyuanwu/fube/pull/135) introduced
@@ -10,11 +10,11 @@ pinned at `691f1c308477750d0589c497587e455464fe698c`, added the
 The [Kuberic dispatch loop](../../kuberic-node/src/dispatch.rs) uses one
 owner after fresh NodeUp. This does not enable additional recovery cases.
 
-**Proposed next profile:** generate [typed clients and server dispatch](fm-handover.md#typed-fm-and-ra-services)
-from one native operation table, then [separate FM connectivity from RA execution](fm-handover.md#proposed-logical-fm-transport).
-The Node can wait for an authorized FM route while native callbacks and
-eligible peer traffic progress. The existing configured-link profile and
-its refusal cases remain the default.
+**Upstream, not pinned:** [R9](fm-handover.md#already-implemented-upstream)
+adds typed operation tables and `LogicalNode`. Its FM connection can
+recover while native callbacks and eligible peer traffic progress.
+[Disposable pair support](fm-handover.md#requested-fube-changes) still
+needs replay without a dropped peer, fenced replacement and startup parity.
 
 **Decision:** keep the drive loop in `kuberic-node-host`. Kuberic discovers
 the Failover Manager (FM) and peers, validates Kubernetes authority and
@@ -102,11 +102,10 @@ delivery.
 
 ## Target deployment and ownership
 
-The proposed connection manager lives inside fube's transport profile
-in the existing host process. Kuberic supplies discovery and authorization;
-the connection manager does not interpret Kubernetes state. A logical
-action can outlive a connection. A physical send attempt cannot move to
-another connection.
+The diagram shows the target Kuberic integration with R9. `LogicalNode`
+owns the FM connection inside the existing host process. Kuberic supplies
+discovery and authorization and drives peer link input. A logical action
+can outlive a connection. A physical attempt cannot move to another link.
 
 ```text
 Operator reconciler ---- writes status ----> KubericSet
@@ -115,7 +114,7 @@ Operator reconciler ---- writes status ----> KubericSet
        |                        Kuberic observer + drive loop
        |                              | grants, routes  ^ events
        |                              v                 |
-       +-- native control <--> FM connection manager ---+
+       +-- native control <--> LogicalNode (FM route) --+
                                       |
                                fube dispatch core <--> peer routes <--> peer RAs
                                       |
@@ -210,8 +209,8 @@ refusal before mutation can be retried; a partial rebind is terminal.
 Neither a socket close nor disabled Service routing proves writer termination.
 
 After FM loss, distinguish a completed build from delivery of its result.
-The pinned profile requires a drained owner before reconnecting. In the
-[proposed profile](fm-handover.md#connection-lifecycle), an unsubmitted
+The pinned profile requires a drained owner before reconnecting. In
+[R9's logical profile](fm-handover.md#connection-lifecycle), an unsubmitted
 result waits in memory across reconnection. An ambiguous attempt still
 blocks affected recovery. Kuberic requires generation negotiation, local
 failover unit map (LFUM) reconciliation and exact retry of eligible work.
@@ -247,9 +246,9 @@ authority, promotion or Pod replacement. These are downstream requirements:
    continuation on both original and promoted Primaries. Active copy,
    incomplete promotion and late unsent replies must still block takeover.
 
-For the proposed profile, follow the [separate acceptance order](fm-handover.md#acceptance-order).
-Qualify connection recovery before completed-copy replay, then configuration
-and promotion. Do not add [reply retirement](validation.md#reply-retirement-review)
+For R9, follow the [downstream acceptance order](fm-handover.md#acceptance-order).
+Keep the configured-link controls and require a [physical-loss regression](fm-handover.md#upstream-regression-test)
+before enabling logical recovery after pair loss. Do not add [reply retirement](validation.md#reply-retirement-review)
 to the configured profile or switch profiles on a running Node.
 
 The boundary works when Kuberic can change FM discovery without modifying

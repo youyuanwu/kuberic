@@ -98,11 +98,11 @@ accepts writes. Test direct clients, not just the Kubernetes Service.
 
 ## FM restart with surviving RAs
 
-The cases below describe the configured-link implementation. The
-[logical FM transport proposal](fm-handover.md#connection-lifecycle)
-separates reconnection from completion of pending native work. A Node
-may wait for the operator without granting a new FM ordinary control.
-This does not change the evidence required to commit a configuration.
+The cases below describe the pinned configured-link implementation.
+[Upstream R9](fm-handover.md#already-implemented-upstream) separates FM
+reconnection from completion of pending native work. Its live failover
+fixture keeps the old Node's links. [Recovery after Pod exit](fm-handover.md#requested-fube-changes)
+must work without those links and still prove native completion.
 
 ### Healthy admitted membership
 
@@ -424,7 +424,7 @@ queue, recreate the owner, forward the reply to a new FM or retry
 `AddReplica` while the original build is unresolved.
 
 See the [reproduction](validation.md#unsent-build-reply-at-handover) and
-[proposed recovery with a held result](fm-handover.md#first-recovery-case-completed-copy).
+[Kuberic integration of R9 replay](fm-handover.md#connection-lifecycle).
 
 ### Late admission with an unsent reply
 

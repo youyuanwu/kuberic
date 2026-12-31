@@ -256,7 +256,8 @@ exposes the queue read-only and `resume_fm_after_quiescence` rejects it.
 This is not a missing application checkpoint. Kuberic cannot safely
 retire that transport obligation with the current public API.
 
-**Proposed logical transport gate:** [wait with the result held](fm-handover.md#first-recovery-case-completed-copy).
+**Kuberic gate for R9:** repeat [upstream held-result replay](fm-handover.md#already-implemented-upstream)
+with two surviving voters and a replacement Pod on a new Node incarnation.
 Delay operator discovery independently of copy. Collect the result before
 and after confirmed predecessor closure in separate runs. The current
 fault checks held copy but does not establish that ordering. Both runs
@@ -276,8 +277,10 @@ and `fm_quiescent == false`. Replica 30 applies LSN 2 while held and LSN 3
 after `Blocked`. The late promotion and admission cases above reproduce
 the same delivery problem with different retained requests.
 
-**Later logical transport gate:** let the connection recover without
-declaring `End` complete. Bound the callback wait and revalidate the same
+**Kuberic gate for R9:** repeat late `End` after physical pair loss, not
+just replica retirement on a connected host. For removal and promotion,
+require [replay without the terminated peer](fm-handover.md#requested-fube-changes).
+Bound the callback wait and revalidate the same
 owner, intent, bindings and final native result. Match the local Primary,
 partition, epoch, retained request and stable replicas including endpoints
 and progress. A failover requires the completed swap, not the earlier
@@ -289,7 +292,7 @@ election, lost direct writes or additional allocation.
 ### Reply retirement review
 
 **Decision: do not remove a queue entry based on a matching result.**
-The [proposed profile](fm-handover.md#pending-work-across-an-outage) retains
+The [R9 logical profile](fm-handover.md#already-implemented-upstream) retains
 logical work from the outset. It does not reinterpret the configured
 owner's existing queue. The table records why explicit retirement in the
 original `6675652` adapter was not selected.
@@ -368,13 +371,13 @@ a successful availability test.
 | FM exits after native Secondary removal, before the two-voter write | Verify the retained loss, failed Pod, both inventories and original Primary's exact replay. Commit before releasing the Pod. |
 | FM exits during the final Secondary removal callback | Retain the failed pair and outstanding loss. Do not count the Secondary's completed inventory or applied writes as proof of FM acceptance. |
 | Build completes but reply is lost | Require matching replay or observation before admitting that Idle; a new Idle cannot inherit completion. |
-| FM exits while copy is active | Preserve the original build. Configured links block on an unsent reply. The proposed logical profile must negotiate with that result held and prove exact replay without another copy. |
+| FM exits while copy is active | Preserve the original build. Configured links block on an unsent reply. With R9, negotiate with that result held and prove exact replay without another copy. |
 | FM exits during the first replacement's Secondary callback | Require the matching activation flag, both completed Secondary views and the committed Primary's exact pending activation. After promotion also require completed failover history. Otherwise block. |
 | FM exits during the Primary's final admission update | Do not count completed Secondary views or replication progress as FM acceptance. Preserve the allocation and account for an active writer. |
 | Replacement fails before admission | Do not count its vote or reuse its identity. Block further allocation until retirement and a new allocation fence are defined. |
 | B.1 loses volatile state after A.1+B.1 acknowledge X; A.1 then disappears | B.2+C.1 must not elect a Primary or claim X survived. |
 | FM dies after promotion, before C is committed | Recover the exact result from original participants or block. A role label alone is insufficient. |
-| FM dies with a progress, deactivation or activation reply still on the surviving Secondary | Configured links block at the original stage. [Logical routing](fm-handover.md#independent-peer-progress) may carry eligible peer traffic, but cannot count an unsent reply, restart the election or declare the swap complete. |
+| FM dies with a progress, deactivation or activation reply still on the surviving Secondary | Configured links block at the original stage. [R9 integration](fm-handover.md#connection-lifecycle) must finish the original exchange between survivors before generation updates. Do not count an unsent reply or restart the election. |
 | FM dies during the candidate's Primary callback | Block without a completed swap. Check direct access separately from Service routing; a successful read is not write authority. |
 | FM dies during catch-up installation or quorum wait | Reject takeover despite the open listener. Verify direct reads become available only after catch-up and writes stay blocked. |
 | FM dies after peer activation, during the final configuration callback | Keep the unsent swap result and original loss. A blocked FM can coexist with a writable native Primary. |

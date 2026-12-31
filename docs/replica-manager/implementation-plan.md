@@ -243,26 +243,26 @@ multiple repairs, switchover and teardown remain unsupported.
 The following cases **block safely** on the current pin. They do not all
 need the same fix. Keep the refusal cases as negative controls.
 
-Review the [typed FM and RA services](fm-handover.md#typed-fm-and-ra-services)
-and [logical transport](fm-handover.md#proposed-logical-fm-transport)
-before changing fube or its pin. [Qualify generated clients and server
-dispatch on configured links first](fm-handover.md#acceptance-order).
-Then separate physical connection recovery from pending logical work.
-Keep Kuberic's fresh generation, inventory and exact replay gates. Use
-completed copy as the first recovery case, not as a special rebind API.
+[Upstream R9](fm-handover.md#already-implemented-upstream) already provides
+typed bindings, independent peer progress and exact held-result replay.
+Review the pin and migrate Kuberic's typed operations on configured links
+separately. For `LogicalNode`, request [membership-aware replay, fenced
+replacement and attach-first startup](fm-handover.md#requested-fube-changes).
+Kuberic owns [participant readiness, LFUM confirmation and source identity](fm-handover.md#kuberic-integration).
+Follow the [acceptance order](fm-handover.md#acceptance-order) before opt-in.
 
 | Interruption | What prevents recovery | Required before enabling continuation |
 |---|---|---|
-| [Copy finishes after FM loss](validation.md#unsent-build-reply-at-handover) | The Primary cannot dial until the unsent reply drains. | Negotiate with the result held. [Reconcile exact replay](fm-handover.md#first-recovery-case-completed-copy) without repeating copy or sending two results. |
+| [Copy finishes after FM loss](validation.md#unsent-build-reply-at-handover) | The Primary cannot dial until the unsent reply drains. | Exercise R9 replay with a freshly rebound peer, three matching inventory views, one copy and one admission. |
 | Final `End` callback during [removal](reconfiguration.md#late-secondary-removal-with-an-unsent-reply), [promotion](reconfiguration.md#late-promotion-with-an-unsent-reply) or [admission](reconfiguration.md#late-admission-with-an-unsent-reply) | Handover was already refused when the final reply became available. Direct writes can commit despite disabled routing. | Bound the wait and revalidate the same owner, intent and bindings. Require [native completion and exact replay](validation.md#unsent-configuration-reply-at-handover) and preserve all acknowledged writes. |
-| Promotion during [role change](reconfiguration.md#unfinished-primary-role-change), [catch-up](reconfiguration.md#interrupted-promotion-catch-up) or [peer exchange](reconfiguration.md#missing-promotion-peer-replies) | No completed swap exists to replay. Even a Secondary at `Complete` can own an unsent `ActivateReply`. | Define native continuation for the exact stage, participants, progress and outstanding messages. Neither FM reply retirement nor the repair-admission activation exception can complete an election. |
+| Promotion during [role change](reconfiguration.md#unfinished-primary-role-change), [catch-up](reconfiguration.md#interrupted-promotion-catch-up) or [peer exchange](reconfiguration.md#missing-promotion-peer-replies) | The pinned profile stops peer traffic. R9 can finish peer phases but requires all configured links for held-result replay. | [Prove failover with the old Primary gone](fm-handover.md#upstream-regression-test). Coordinate both survivors before changing generation and require the original completed swap. |
 | [Replacement fails before admission](reconfiguration.md#replacement-loss-during-copy) | The two voters and failed successor binding are still authoritative. | Define a separate Kuberic retirement and allocation decision. Neither a timeout nor the original predecessor's exit authorizes reuse. |
 
 The [unequal-progress experiment](validation.md#required-variant-responsive-survivors-with-unequal-progress)
 is a separate fixture gap: withholding a `GetLSNReply` does not produce
 two responsive voters with different progress. Do not treat it as an RA defect.
 
-**Reply retirement remains unsupported.** The
+**Host-side reply retirement remains unsupported.** The
 [review](validation.md#reply-retirement-review) separates a matching
 native result from proof of delivery ownership. `offline_reply` records
 local observations only. `ControlledNode` tracks attempts and buffered

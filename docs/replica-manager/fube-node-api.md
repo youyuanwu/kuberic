@@ -6,8 +6,9 @@ At fube `691f1c3`,
 [`ControlledNode`](../../fube/crates/libs/fube-node/src/control/controlled.rs)
 owns configured-link dispatch for both Kuberic Node lifetimes. The FM,
 application runtime, Kubernetes observer and supervisor remain separate.
-This guide describes that pinned API. The [logical FM transport](fm-handover.md#proposed-logical-fm-transport)
-is a proposed alternative, not a mode of `rebind_fm`.
+This guide describes that pinned API. Upstream [R9](fm-handover.md#already-implemented-upstream)
+adds `LogicalNode` as a separate attachment profile, not a mode of
+`rebind_fm`. It is not available at this pin.
 
 ## Bootstrap and ownership
 
