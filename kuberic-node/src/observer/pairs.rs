@@ -13,6 +13,23 @@ pub(crate) struct Grant {
 }
 
 impl Grant {
+    pub(crate) fn recovery_scope(
+        &self,
+        recovery: &kuberic_fm::Recovery,
+    ) -> crate::Result<kuberic_fm::RecoveryScope> {
+        let owner = &self
+            .expected
+            .native_authority
+            .as_ref()
+            .ok_or("missing recovery owner")?
+            .owner;
+        self.expected
+            .cohort()
+            .ok_or("missing recovery bindings")?
+            .recovery_scope(owner, recovery)
+            .map_err(crate::err)
+    }
+
     fn new(sets: &Api<KubericSet>, set: &KubericSet) -> Self {
         Self {
             sets: Arc::new(sets.clone()),

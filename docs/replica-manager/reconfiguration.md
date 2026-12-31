@@ -119,11 +119,12 @@ after the Service is disabled and discovery points to the successor does
    requires a drained owner and a completed local configuration, authorizes
    the exact successor under RA's generation lock and dials the same FM
    Service. The application and RA stay alive.
-2. The [new FM](../../kuberic-fm/src/recovery.rs) negotiates a native generation
-   proposal and update. It checks each correlated LFUM upload against the
+2. The [new FM](../../kuberic-fm/src/recovery.rs) proposes a generation to
+   all participants and waits for [host readiness](fm-handover.md#configured-recovery-barrier)
+   before any update. It checks each correlated LFUM upload against the
    expected Node, service, partition, roles, endpoints and identities.
-   A second proposal is held until that Node's send and receive generations
-   both advance and no LFUM upload remains.
+   Each host confirms that the RA consumed the ACK, its send and receive
+   generations both advanced and no LFUM upload remains.
 3. All three inventories must agree. The FM reconstructs the admission
    request for the committed Primary, not necessarily the bootstrap
    Primary. The host compares the entire request with the completed
@@ -335,8 +336,8 @@ during `Deactivate` is a [separate case](#missing-promotion-peer-replies).
 
 At `End` the surviving Secondary has finished activation. The candidate
 has its acknowledgement but is still waiting for the replicator's
-current-configuration update. On takeover the Secondary can upload its
-stable inventory to FM 2. The candidate rejects handover because its
+current-configuration update. On takeover the Secondary can connect to
+FM 2, but cannot advance generation. The candidate rejects handover because its
 swap is not complete. While the callback is held, a direct read succeeds
 and a write is refused.
 
@@ -348,7 +349,7 @@ The candidate is no longer quiescent. This differs from a
 [lost status write](#pending-primary-promotion), where the original FM
 received the reply before exiting.
 
-FM 2 cannot prove the result from one inventory. It times out and leaves
+FM 2 cannot start the inventory round. It times out and leaves
 the original three voters, accepted loss and failed Pod intact. **A direct
 client can still commit writes** on the native two-voter configuration.
 Neither the disabled Service nor the missing reply proves that the writer
@@ -416,7 +417,7 @@ If copy finishes after disconnect, the Primary's RA records success but
 the [controlled owner](../../fube/crates/libs/fube-node/src/control/controlled.rs) queues
 `AddReplicaReply`. Without an active FM route it cannot send the reply.
 `fm_quiescent` rejects the nonempty queue. The other two Nodes
-can negotiate the successor generation, but they cannot authorize the
+cannot advance to the successor generation or authorize the
 missing Primary's replay. The FM times out and the operator keeps routing
 disabled, the Idle nonvoting and C and repair unchanged. Do not clear the
 queue, recreate the owner, forward the reply to a new FM or retry
@@ -433,11 +434,11 @@ voters, the bound successor and `admitRepair`. The Primary has **two**
 activation acknowledgements, so it cannot use the single-missing-reply
 activation path. A restart at this point is not a lost status write.
 
-Both Secondaries can upload their completed views to FM 2. The Primary
+Both Secondaries can connect to FM 2 but stay on generation one. The Primary
 rejects handover before the final callback returns. When it returns, the
 Primary reaches `Complete` with a successful `DoReconfigurationReply`
 queued on generation one. That delivery is still outstanding. Two stable
-uploads cannot authorize the three-voter status commit, another build or
+Secondary views cannot authorize the three-voter status commit, another build or
 another allocation. FM 2 times out with the original intent intact.
 
 Unlike a [change of Primary](#late-promotion-with-an-unsent-reply), this
@@ -488,7 +489,8 @@ Kubernetes record is allocated.
 2. Keep client routing disabled. The [Node](../../kuberic-node/src/handover.rs)
    waits for the replacement's original callback and peer obligations to
    [drain before handover](fube-node-api.md#fm-handover). The Primary can
-   negotiate generation two while still at `Activate`. After preparing the
+   connect while still at `Activate`, but no generation update is sent
+   before all three participants are ready. After preparing the
    successor it holds incoming activation replies and outgoing retries
    until submission of the exact successor replay. Delayed traffic remains
    subject to native generation checks; old replies are not relabelled

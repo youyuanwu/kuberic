@@ -83,6 +83,38 @@ This does not extend Kuberic's single-successor authority policy.
 
 ## Kuberic integration
 
+### Configured recovery barrier
+
+The [successor FM](../../kuberic-fm/src/recovery.rs) accepts every required
+native session **before** proposing a generation. A completed removal needs
+both survivors; build and admission also need the bound replacement. Only a
+Node that applied the proposal and settled its reply opens a temporary
+[readiness connection](../../kuberic-fm/src/readiness.rs) to the same Service.
+This ordering separates the two protocols without changing native framing,
+opening another port or guessing a Node's identity from arrival order.
+
+1. The FM checks each connection's source IP against a unique participating
+   slot. It challenges each Node separately. The Node re-reads the parent
+   and returns the challenge with its independently derived grant: parent
+   UID, holder, FM identity and generation, deployment, partition, Pod UIDs,
+   placements, local slot and exact recovery intent. All must match before
+   **any** `GenerationUpdate`. A missing Primary no longer leaves the other
+   participants on a newer generation.
+2. The FM validates and acknowledges each correlated LFUM. A fresh challenge
+   on the same connection requires an [observed upload completion](../../kuberic-node/src/dispatch.rs),
+   the matching active source and send/receive generations, no pending
+   upload and another successful parent read. A handoff of the ACK alone
+   is insufficient. The FM requires every confirmation before exact replay;
+   it never sends a second `GenerationProposal`.
+
+The Node polls these exchanges alongside the configured owner, checking
+the binding, local recovery evidence and peer inputs. The configured
+activation exception still permits only fube's validated continuation.
+The temporary channels carry neither replica data nor authority to change
+membership. They are scoped to the existing 45-second recovery budget.
+No Pod storage or Kubernetes write permission is required. This protocol
+requires matching operator and Node versions.
+
 ### Connection lifecycle
 
 Keep the [exact successor claim](../../kuberic-operator/src/reconciler.rs#L170-L230),
@@ -96,18 +128,14 @@ does not contain the live evidence needed to reconstruct the request.
    `drive` and `next_event` rather than reading the FM link a second time.
    Continue processing eligible peer traffic and supervision. Revoke stale
    grants by binding ID. Never treat an uncertain write as unsubmitted.
-2. **Coordinate before update.** Replace the [serial FM handshake](../../kuberic-fm/src/recovery.rs#L572-L652).
-   Connect and propose to all required participants first. Collect
-   readiness bound to the same owner, round, intent and participant
-   identities. Require [`inventory_ready()`][inventory] on each Node and
+2. **Coordinate before update.** Adapt the [configured barrier](#configured-recovery-barrier)
+   to the logical profile. Require [`inventory_ready()`][inventory] on each Node and
    account for host-held and in-transit peer work before **any**
    `GenerationUpdate`. A local empty queue is not distributed readiness.
    Invalidate readiness on changed evidence. Keep waiting for copy or
    `End` outside the individual wire receive deadline, within the
    [overall recovery budget](../../kuberic-fm/src/runtime.rs#L315-L347).
-3. **Confirm upload consumption.** Replace the second `GenerationProposal`
-   used as a [post-LFUM probe](../../kuberic-node/src/handover.rs#L883-L895).
-   `LogicalNode` [accepts proposals only while negotiating][admit]. Require a positive
+3. **Confirm upload consumption.** `LogicalNode` [accepts proposals only while negotiating][admit]. Require a positive
    host readiness signal for the candidate after the [matching upload
    event and transition to `Reconciling`][upload]. The FM handing off an ACK
    does not prove the Node consumed it. Signal readiness for replay only
@@ -124,15 +152,14 @@ does not contain the live evidence needed to reconstruct the request.
    the response. Preserve the [written-but-unprocessed case](reconfiguration.md#configuration-reply-written-but-not-processed).
    In either path the operator must commit the result before publishing routing.
 
-The readiness exchange between separate Pods and the FM is a **downstream
-design requirement**, not an existing fube network message. Qualify it with
-delayed, duplicated and stale signals. Do not infer readiness from socket
+The readiness exchange is a Kuberic host protocol, not a fube network
+message. Do not infer readiness from socket
 order or poll a diagnostic flag as authority. On timeout or disagreement
 preserve the accepted decision and block.
 
 **Addressing:** [the FM currently identifies a slot by source IP](../../kuberic-fm/src/recovery.rs#L572-L585).
 The [logical dial][dial] does not select a local IP like Kuberic's
-[`Targets` path](../../kuberic-node/src/handover.rs#L1270-L1287).
+[`Targets` path](../../kuberic-node/src/handover.rs#L1385-L1402).
 Verify Pod and multi-address loopback routing or establish the slot
 through an independently validated Node identity. Do not weaken source
 checks or make source-IP selection a native RA rule.
@@ -143,9 +170,9 @@ checks or make source-IP selection a native RA rule.
    payloads and holds the original `NodeUp` reply through acceptance.
    [FM observation](../../kuberic-fm/src/state.rs#L1441-L1492) checks source,
    generation and bootstrap before decisions. Retries use `NodeClient` with
-   the frozen request and generation. [Node handover](../../kuberic-node/src/handover.rs#L869-L946)
+   the frozen request and generation. [Node handover](../../kuberic-node/src/handover.rs)
    uses typed bootstrap metadata and native request decoders for exact replay.
-   Both lifetimes still use the configured post-LFUM probe.
+   Disposable-pair recovery uses the [host barrier](#configured-recovery-barrier).
 2. **Logical profile on fresh disposable pairs only.** After readiness
    coordination, repeat healthy and drained replay,
    [held copy](validation.md#unsent-build-reply-at-handover) and

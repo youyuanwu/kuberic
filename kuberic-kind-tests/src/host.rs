@@ -646,7 +646,12 @@ impl Cluster {
                                     && status["activation_acks"] == 1,
                                 "Primary completed without replacement: {status}"
                             );
-                            if status["generations"]["send"] != 2 {
+                            ensure!(
+                                status["generations"]["send"] == 1
+                                    && status["generations"]["receive"] == 1,
+                                "Primary advanced generation before the replacement was ready: {status}"
+                            );
+                            if status["fm_connected"] != true {
                                 continue;
                             }
                             self.repair_barrier(
@@ -1445,7 +1450,6 @@ impl Cluster {
                 let placement = &cohort.fm_config()?.nodes[index];
                 let fresh = scenario.late_admission_slots().map(|(slot, _)| slot);
                 let members = if fresh.is_some() { 3 } else { 2 };
-                let expected_generation = if leader { 1 } else { generation };
                 let epoch = if fresh.is_none() {
                     0x1_0000_0003_i64
                 } else if primary == 1 {
@@ -1466,9 +1470,9 @@ impl Cluster {
                                 "Complete"
                             }
                         && status["configuration_members"] == members
-                        && status["fm_instance"] == expected_generation
-                        && status["generations"]["send"] == expected_generation
-                        && status["generations"]["receive"] == expected_generation
+                        && status["fm_instance"] == 1
+                        && status["generations"]["send"] == 1
+                        && status["generations"]["receive"] == 1
                         && status["generations"]["pending_uploads"] == 0
                         && status["fm_connected"] == (generation == 1)
                         && status["host_replacement_count"] == 0
@@ -1513,11 +1517,10 @@ impl Cluster {
             if let Some(barrier) = scenario.promotion_barrier() {
                 let candidate = index == 0;
                 let late = barrier == Barrier::CurrentConfiguration;
-                let expected_generation = if late && !candidate { generation } else { 1 };
                 ensure!(
-                    status["fm_instance"] == expected_generation
-                        && status["generations"]["send"] == expected_generation
-                        && status["generations"]["receive"] == expected_generation
+                    status["fm_instance"] == 1
+                        && status["generations"]["send"] == 1
+                        && status["generations"]["receive"] == 1
                         && status["generations"]["pending_uploads"] == 0
                         && status["fm_connected"] == (generation == 1)
                         && status["host_replacement_count"] == 0
@@ -1655,13 +1658,12 @@ impl Cluster {
                 continue;
             }
             if scenario == Scenario::ActiveCopyFmRestart {
-                let expected_generation = if index == 1 { 1 } else { generation };
                 ensure!(
                     status["replica_epoch"]["configuration"] == 0x1_0000_0003_i64
                         && status["replica_role"] == [2, 4, 3][index]
-                        && status["fm_instance"] == expected_generation
-                        && status["generations"]["send"] == expected_generation
-                        && status["generations"]["receive"] == expected_generation
+                        && status["fm_instance"] == 1
+                        && status["generations"]["send"] == 1
+                        && status["generations"]["receive"] == 1
                         && status["generations"]["pending_uploads"] == 0
                         && status["add_replica_submissions"].is_u64()
                         && status["host_replacement_count"] == 0,

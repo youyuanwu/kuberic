@@ -136,6 +136,7 @@ struct Host {
     authority: Option<Arc<authority::Authority>>,
     replacement: replacement::Updates,
     handover: handover::Handover,
+    coordination: Option<handover::Coordination>,
 }
 
 impl Host {
@@ -233,6 +234,7 @@ impl Host {
             authority,
             replacement: replacement::Updates::new(events),
             handover: handover::Handover::default(),
+            coordination: None,
         };
         owner.status("starting", None)?;
         Ok(owner)

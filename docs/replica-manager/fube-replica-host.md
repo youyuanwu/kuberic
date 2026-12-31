@@ -233,7 +233,7 @@ authority, promotion or Pod replacement. These are downstream requirements:
 2. **Routing and replacement.** Register exact bindings, preserve retained
    input and test stale identities, capacity refusal and partial rebinds.
 3. **FM recovery.** Carry the existing parent rechecks across the new drain
-   and rebind boundaries. Preserve Kuberic's recovery probe, exact replay
+   and rebind boundaries. Preserve Kuberic's readiness barrier, exact replay
    checks and retained-input semantics, and test grant revocation.
 4. **Diagnostics and shutdown.** Use the [pinned lifecycle and reply APIs](fube-node-compatibility.md).
    Account for buffered receipts, fence failed pairs against queued host

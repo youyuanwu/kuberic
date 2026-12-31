@@ -6,6 +6,7 @@ mod listener;
 mod native;
 mod operations;
 mod pair;
+mod readiness;
 mod recovery;
 mod runtime;
 mod state;
@@ -19,6 +20,7 @@ pub use config::{Fm, Identity, Placement};
 pub use listener::ListenerBinding;
 pub use native::{NativeProposal, NativeWork};
 pub use pair::{pair_events, PairEvent, PairReplacement};
+pub use readiness::{Readiness, RecoveryScope};
 pub use recovery::{ActivationRecovery, Recovery, RemovedPair};
 pub use runtime::{
     closed_one_way, run, run_controlled, run_guarded, run_with_pair_events, NativeControl,

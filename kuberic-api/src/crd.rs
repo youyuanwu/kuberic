@@ -196,6 +196,32 @@ pub struct FrozenCohort {
 }
 
 impl FrozenCohort {
+    pub fn recovery_scope(
+        &self,
+        owner: &NativeOwner,
+        recovery: &kuberic_fm::Recovery,
+    ) -> Result<kuberic_fm::RecoveryScope> {
+        ensure!(
+            crate::successor_of(owner, &self.allocation.fm),
+            "invalid recovery owner"
+        );
+        let mut config = self.fm_config()?;
+        config.fm.identity.instance = owner.instance;
+        config.fm.generation = owner.generation;
+        let pods = self
+            .bindings
+            .iter()
+            .map(|b| b.pod_uid.as_str())
+            .collect::<Vec<_>>();
+        kuberic_fm::RecoveryScope::new(
+            &config,
+            recovery,
+            &self.allocation.resource_uid,
+            &owner.holder_id,
+            &pods,
+        )
+    }
+
     pub fn node_parameters(&self, index: usize) -> Result<Vec<(String, String)>> {
         let binding = self
             .bindings

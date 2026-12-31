@@ -20,7 +20,7 @@ pub struct NativeControl {
     pub work: mpsc::Sender<NativeWork>,
     pub notify: Arc<dyn Fn() -> Result<()> + Send + Sync>,
     pub pair_events: Option<mpsc::Receiver<Result<PairEvent>>>,
-    pub recovery: Option<crate::Recovery>,
+    pub recovery: Option<(crate::Recovery, crate::RecoveryScope)>,
 }
 
 struct Acceptance {
@@ -305,15 +305,17 @@ async fn drive(
     };
     let mut stopping = false;
     let mut admitted = [false; 3];
-    if let Some((recovery, resume_activation)) = acceptance.control.as_mut().and_then(|control| {
-        control
-            .recovery
-            .take()
-            .map(|r| (r, control.resume_activation))
-    }) {
+    if let Some(((recovery, scope), resume_activation)) =
+        acceptance.control.as_mut().and_then(|control| {
+            control
+                .recovery
+                .take()
+                .map(|r| (r, control.resume_activation))
+        })
+    {
         let recovered = tokio::time::timeout(
             Duration::from_secs(45),
-            recovery.negotiate(config, &listener, links, state, resume_activation),
+            recovery.negotiate(config, &listener, links, state, resume_activation, scope),
         )
         .await
         .with_context(|| {

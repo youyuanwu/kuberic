@@ -14,6 +14,7 @@ impl Host {
     }
 
     pub(super) fn revoke_fm(&mut self, until: Instant) -> Result<()> {
+        self.coordination = None;
         if let Binding::Open(id) = self.fm_binding {
             self.node
                 .as_mut()
@@ -151,11 +152,15 @@ impl Host {
                     *count = count.saturating_add(1);
                 }
             }
-            ControlEvent::ProposalApplied
-            | ControlEvent::GenerationReply
-            | ControlEvent::Upload(_) => {
-                // The handover gate checks the resulting session and outstanding exchanges.
+            ControlEvent::Upload(_) => {
+                if let handover::Handover::Updated(replay) = self.handover {
+                    let node = self.node.as_ref().expect("attached Node");
+                    if !node.generation_state().upload_pending && node.pending().uploads == 0 {
+                        self.handover = handover::Handover::Uploaded(replay);
+                    }
+                }
             }
+            ControlEvent::ProposalApplied | ControlEvent::GenerationReply => {}
         }
         Ok(())
     }
@@ -373,11 +378,21 @@ impl Host {
         }
         let node = self.node.as_mut().expect("attached Node");
         if self.handover.negotiating() {
+            if self.fm_incoming.is_some()
+                && (self.peers.iter().any(|p| p.incoming.is_some())
+                    || matches!(
+                        self.handover,
+                        handover::Handover::Proposed(_)
+                            | handover::Handover::Updated(_)
+                            | handover::Handover::Uploaded(_)
+                    ))
+            {
+                return self.block_handover("native input before recovery readiness".into());
+            }
             let pending = node.pending();
             if pending.generation_exchanges != 0
                 || pending.uploads != 0
                 || node.generation_state().upload_pending
-                || self.handover.probing()
                 || handover::local_work_pending(&pending)
             {
                 return Ok(());
@@ -386,6 +401,21 @@ impl Host {
         let Some(frame) = &self.fm_incoming else {
             return Ok(());
         };
+        if matches!(
+            self.handover,
+            handover::Handover::Ready(_) | handover::Handover::Replay(_)
+        ) {
+            match self
+                .coordination
+                .as_mut()
+                .ok_or("missing recovery grant")?
+                .authorized(id)
+            {
+                Ok(true) => {}
+                Ok(false) => return Ok(()),
+                Err(reason) => return self.block_handover(reason),
+            }
+        }
         if stopping
             && (frame.bootstrap_method() == Some(wire::BootstrapMethod::GenerationProposal)
                 || frame.is_generation_update())

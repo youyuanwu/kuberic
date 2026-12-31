@@ -197,8 +197,8 @@ following maps the responsibilities in `kuberic-node`. The FM and wire tests use
   before it is applied; an update can be accepted for rejection. Poll
   `ProposalApplied`, `GenerationReply` and `Upload`, check actual source,
   receive/send generations and outstanding exchanges. Preserve the
-  [post-upload probe](../../kuberic-fm/src/recovery.rs#L619-L659). Do not
-  submit replay while its response write is outstanding. On the Primary
+  [host readiness barrier](fm-handover.md#configured-recovery-barrier). Do not
+  submit replay until every participant confirms consumption. On the Primary
   activate only after exact replay submission; on other participants wait
   for completed negotiation. No inventory-only success.
 - **Held traffic is not a drain.** Keep reading bounded wire input while

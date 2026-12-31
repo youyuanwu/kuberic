@@ -193,7 +193,7 @@ in the current fixed-Node profile or evidence that an RA store is required.
   [KinD](../../kuberic-kind-tests/README.md#restart-during-the-final-promotion-callback)
   holds `End` after peer activation. The candidate refuses writes until
   release. Its completed reply remains queued on generation one while
-  the Secondary joins generation two. Verify native writes independently
+  the Secondary also stays on generation one. Verify native writes independently
   of the disabled Service and blocked parent.
 - [x] **FM exit during active copy (refusal only):** [KinD](../../kuberic-kind-tests/README.md#restart-during-active-copy)
   holds the Primary's copy-state enumeration across restart. Completion
@@ -260,6 +260,10 @@ exposes the queue read-only and `resume_fm_after_quiescence` rejects it.
 This is not a missing application checkpoint. Kuberic cannot safely
 retire that transport obligation with the current public API.
 
+The [configured barrier](fm-handover.md#configured-recovery-barrier) now
+leaves **all** participants on generation one when the Primary cannot
+connect, unlike the historical reproduction above.
+
 **Kuberic gate for R10:** repeat [upstream held-result replay](fm-handover.md#already-implemented-upstream)
 with two surviving voters and a replacement Pod on a new Node incarnation.
 Delay operator discovery independently of copy. Collect the result before
@@ -279,7 +283,8 @@ handover at `End`. Replica 30 negotiates generation two. Replica 20
 finishes at generation one with a matching successful `DoReconfigurationReply`
 and `fm_quiescent == false`. Replica 30 applies LSN 2 while held and LSN 3
 after `Blocked`. The late promotion and admission cases above reproduce
-the same delivery problem with different retained requests.
+the same delivery problem with different retained requests. With the
+configured barrier, no participant advances generation in these refusals.
 
 **Kuberic gate for R10:** repeat late `End` after Pod loss and operator
 restart. For removal and promotion, require

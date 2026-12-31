@@ -197,7 +197,8 @@ update at `End` after the surviving Secondary has acknowledged activation.
 Unlike the status-commit case, neither status writes nor Pod deletion are
 restricted. Kill the operator before the native reply. Verify direct writes
 at the two-voter epoch while the callback is held and after recovery blocks.
-Only the surviving Secondary must apply both writes and join generation two.
+The surviving Secondary must apply both writes. Neither survivor may advance
+generation without a ready Primary.
 
 The Primary completes with one matching successful reply still queued on
 generation one. Require disabled routing, the original three-voter parent
@@ -292,7 +293,7 @@ callback is held.
 
 After release, require both native swaps to be `Complete`, one matching
 successful `DoReconfigurationReply` queued at the generation-one candidate,
-and generation two only on the Secondary. Check that `Blocked` retains the
+and generation one on the Secondary. Check that `Blocked` retains the
 original loss and failed Pod with routing disabled. A direct write to the
 new Primary must now commit, read back and reach the surviving Secondary.
 This qualifies a **control-plane refusal with a live writer**, not recovery.
@@ -305,8 +306,8 @@ Secondary and waits for the new Idle's actual build. It kills the operator
 and releases the stream only after the original FM disconnects and the
 successor withdraws routing. The original copy must finish with exactly one
 unsent reply. The host compares process identities, roles, epochs and
-`AddReplica` submission counts, and checks that only the Idle and surviving
-Secondary completed the new generation handshake.
+`AddReplica` submission counts, and checks that the missing Primary prevents
+both the Idle and surviving Secondary from advancing generation.
 
 This journey waits for the recovery deadline. The driver requires `Blocked`
 with the missing Primary identified and the original two-member authority
@@ -342,8 +343,8 @@ write on the Primary, with no build traffic on either other Node.
 enough to arm the new Idle's `local-secondary-role` barrier. After copy
 finishes, the host requires `admitRepair`, a held application callback,
 one acknowledgement at the Primary and a completed surviving Secondary.
-It kills the operator, waits for generation two on the Primary and disabled
-client routing, then releases the callback.
+It kills the operator, waits for the Primary's successor connection and
+disabled client routing, verifies generation one, then releases the callback.
 
 `early_activation_fm_restart` releases the callback after the disconnected
 Primary drains, while it still has generation one. It requires the Primary
@@ -372,8 +373,8 @@ activation acknowledgements and two completed Secondaries.
 
 Require direct writes to commit both while the callback is held and
 after recovery blocks. Check the applied LSN for **both** the original
-Secondary and bound replacement. Only those two Nodes join generation
-two. One matching `DoReconfigurationReply` remains queued on the original
+Secondary and bound replacement. All three Nodes stay on generation
+one. One matching `DoReconfigurationReply` remains queued on the original
 Primary session. The disabled Service, two-voter parent, `admitRepair`
 and bindings must survive without another build, activation or election.
 

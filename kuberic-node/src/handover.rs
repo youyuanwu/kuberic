@@ -7,7 +7,8 @@ use fube_node::control::{
     ControlledNode,
 };
 use fube_ra::protocol::*;
-use kuberic_fm::Recovery;
+use futures_util::{future::BoxFuture, FutureExt};
+use kuberic_fm::{Readiness, Recovery};
 use tokio::time::Instant;
 
 use crate::{err, observer::pairs::Grant, ra, Binding, Config, Fm, Host, Incoming, Result};
@@ -816,6 +817,31 @@ pub(super) enum Replay {
     Build,
 }
 
+pub(super) struct Coordination {
+    binding: BindingId,
+    recovery: Box<Recovery>,
+    grant: Grant,
+    until: Instant,
+    exchange: Exchange,
+}
+
+enum Exchange {
+    Waiting,
+    Inventory(BoxFuture<'static, Result<Readiness>>),
+    Connected(Readiness),
+    Confirming(BoxFuture<'static, Result<()>>),
+    Confirmed,
+}
+
+impl Coordination {
+    pub fn authorized(&mut self, binding: BindingId) -> Result<bool> {
+        if binding != self.binding || Instant::now() >= self.until {
+            return Err("retired recovery grant".into());
+        }
+        self.grant.ready()
+    }
+}
+
 #[derive(Default)]
 pub(super) enum Handover {
     #[default]
@@ -829,8 +855,10 @@ pub(super) enum Handover {
         Grant,
     ),
     Negotiating(Replay),
+    Proposed(Replay),
+    Ready(Replay),
     Updated(Replay),
-    Probing(Replay),
+    Uploaded(Replay),
     Replay(Replay),
     Active,
     Blocked,
@@ -846,7 +874,12 @@ impl Handover {
     pub fn negotiating(&self) -> bool {
         matches!(
             self,
-            Self::Negotiating(_) | Self::Updated(_) | Self::Probing(_) | Self::Replay(_)
+            Self::Negotiating(_)
+                | Self::Proposed(_)
+                | Self::Ready(_)
+                | Self::Updated(_)
+                | Self::Uploaded(_)
+                | Self::Replay(_)
         )
     }
 
@@ -855,14 +888,12 @@ impl Handover {
             self,
             Self::Connecting(_, Replay::Activation, ..)
                 | Self::Negotiating(Replay::Activation)
+                | Self::Proposed(Replay::Activation)
+                | Self::Ready(Replay::Activation)
                 | Self::Updated(Replay::Activation)
-                | Self::Probing(Replay::Activation)
+                | Self::Uploaded(Replay::Activation)
                 | Self::Replay(Replay::Activation)
         )
-    }
-
-    pub fn probing(&self) -> bool {
-        matches!(self, Self::Probing(_))
     }
 
     // A retained frame must pass the same gate again, not the next one.
@@ -875,25 +906,12 @@ impl Handover {
         let proposal =
             incoming.bootstrap_method() == Some(wire::BootstrapMethod::GenerationProposal);
         match self {
-            Self::Negotiating(replay) if proposal => Ok(Self::Negotiating(*replay)),
-            Self::Negotiating(replay)
+            Self::Negotiating(replay) if proposal => Ok(Self::Proposed(*replay)),
+            Self::Ready(replay)
                 if incoming.is_generation_update()
                     && node.generation_state().proposed == config.generation()?.number =>
             {
                 Ok(Self::Updated(*replay))
-            }
-            Self::Updated(replay) if proposal => {
-                let generation = config.generation()?.number;
-                let state = node.generation_state();
-                if node.fm_session().source != config.fm.identity.native()?
-                    || state.receive != generation
-                    || state.send != generation
-                    || state.upload_pending
-                    || node.pending().uploads != 0
-                {
-                    return Err("FM recovery probe before correlated LFUM completion".into());
-                }
-                Ok(Self::Probing(*replay))
             }
             Self::Replay(Replay::Build) => {
                 let (body, generation) = decode_add_replica(&incoming.message).map_err(err)?;
@@ -964,12 +982,14 @@ impl Host {
                 self.configuration_replays = self.configuration_replays.saturating_add(1);
             }
             node.activate_fm(id)?;
+            self.coordination = None;
         }
         self.handover = next;
         Ok(())
     }
 
     pub(super) fn block_handover(&mut self, reason: String) -> Result<()> {
+        self.coordination = None;
         self.fm_loss = Some(reason);
         self.handover = Handover::Blocked;
         self.revoke_fm(wire::deadline())
@@ -1067,7 +1087,7 @@ impl Host {
                 if matches!(checked, Ok(false)) {
                     return Ok(());
                 }
-                let Handover::Connecting(task, replay, recovery, permit, _) =
+                let Handover::Connecting(task, replay, recovery, permit, grant) =
                     std::mem::take(&mut self.handover)
                 else {
                     unreachable!()
@@ -1098,23 +1118,120 @@ impl Host {
                 self.fm = self.fm_candidate.take();
                 self.config.fm = successor;
                 self.fm_loss = None;
+                self.coordination = Some(Coordination {
+                    binding: id,
+                    recovery,
+                    grant,
+                    until: Instant::now() + Duration::from_secs(45),
+                    exchange: Exchange::Waiting,
+                });
                 self.handover = Handover::Negotiating(replay);
             }
-            Handover::Probing(replay) => {
-                let Binding::Open(id) = self.fm_binding else {
+            Handover::Negotiating(replay)
+            | Handover::Proposed(replay)
+            | Handover::Ready(replay)
+            | Handover::Updated(replay)
+            | Handover::Uploaded(replay)
+            | Handover::Replay(replay) => {
+                let replay = *replay;
+                self.coordinate(replay)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn coordinate(&mut self, replay: Replay) -> Result<()> {
+        let round = self.coordination.as_ref().ok_or("missing recovery grant")?;
+        if self.fm_binding != Binding::Open(round.binding)
+            || Instant::now() >= round.until
+            || !self.fm.as_ref().is_some_and(Link::is_live)
+            || self.peers.iter().any(|p| p.incoming.is_some())
+            || self.recovery_replay(&round.recovery)? != replay
+        {
+            return Err("participant changed during recovery readiness".into());
+        }
+        let round = self.coordination.as_mut().unwrap();
+        let node = self.node.as_mut().expect("attached Node");
+        let pending = node.pending();
+        if pending.in_flight.is_some()
+            || !pending.uncertain.is_empty()
+            || pending.closing != 0
+            || node.peer_command_error().is_some()
+            || node.pending_fm_replies().next().is_some()
+        {
+            return Err("unsettled delivery during recovery readiness".into());
+        }
+        if pending.generation_exchanges != 0 || local_work_pending(&pending) {
+            return Ok(());
+        }
+        let generation = self.config.generation()?.number;
+        let state = node.generation_state();
+        match self.handover {
+            Handover::Proposed(_) => {
+                if state.proposed != generation
+                    || state.upload_pending
+                    || pending.uploads != 0
+                    || (replay != Replay::Activation && !pending.drained)
+                {
+                    return Err("inventory readiness outside proposed generation".into());
+                }
+                if matches!(round.exchange, Exchange::Waiting) {
+                    let scope = round.grant.recovery_scope(&round.recovery)?;
+                    let local = self.config.node.clone();
+                    let check = round.grant.read();
+                    round.exchange = Exchange::Inventory(
+                        async move {
+                            let mut channel = scope.connect(&local).await.map_err(err)?;
+                            channel.inventory(check).await.map_err(err)?;
+                            Ok(channel)
+                        }
+                        .boxed(),
+                    );
+                }
+                let Exchange::Inventory(task) = &mut round.exchange else {
+                    return Err("duplicate inventory readiness".into());
+                };
+                if let Some(result) = task.now_or_never() {
+                    round.exchange = Exchange::Connected(result?);
+                    self.handover = Handover::Ready(replay);
+                }
+            }
+            Handover::Uploaded(_) => {
+                if node.fm_session().source != self.config.fm.identity.native()?
+                    || state.receive != generation
+                    || state.send != generation
+                    || state.upload_pending
+                    || pending.uploads != 0
+                {
+                    return Err("uncorrelated recovery LFUM completion".into());
+                }
+                if matches!(round.exchange, Exchange::Connected(_)) {
+                    let Exchange::Connected(channel) =
+                        std::mem::replace(&mut round.exchange, Exchange::Waiting)
+                    else {
+                        unreachable!()
+                    };
+                    let check = round.grant.read();
+                    round.exchange = Exchange::Confirming(
+                        async move { channel.consumed(check).await.map_err(err) }.boxed(),
+                    );
+                }
+                let Exchange::Confirming(task) = &mut round.exchange else {
+                    return Err("missing readiness channel".into());
+                };
+                let Some(result) = task.now_or_never() else {
                     return Ok(());
                 };
-                let node = self.node.as_mut().expect("attached Node");
-                let pending = node.pending();
-                if pending.generation_exchanges != 0 || local_work_pending(&pending) {
-                    return Ok(());
-                }
+                result?;
+                round.exchange = Exchange::Confirmed;
                 let state = node.snapshot().committed.ok_or("missing survivor")?;
                 if state.body.replica.current_role == NativeReplicaRole::Primary {
-                    self.handover = Handover::Replay(*replay);
+                    self.handover = Handover::Replay(replay);
                 } else {
-                    node.activate_fm(id)?;
+                    node.activate_fm(round.binding)?;
                     self.handover = Handover::Active;
+                    self.coordination = None;
                 }
             }
             _ => {}
