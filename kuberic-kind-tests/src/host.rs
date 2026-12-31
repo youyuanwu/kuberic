@@ -381,7 +381,7 @@ impl Cluster {
             }
             bail!("{error:#}; failed namespace retained: {namespace}");
         }
-        if scenario.expects_refusal() || scenario == Scenario::ReplacementLoss {
+        if scenario.expects_refusal(mode.logical()) || scenario == Scenario::ReplacementLoss {
             // A blocked set cannot certify teardown. Keep its finalizers intact
             // until the owner deletes this disposable qualification cluster.
             eprintln!("Blocked repair namespace retained until cluster deletion: {namespace}");
@@ -520,6 +520,7 @@ impl Cluster {
         let mut faults = BTreeMap::<u64, Value>::new();
         let mut restored = std::collections::BTreeSet::new();
         let mut copy_released = false;
+        let mut held_promotion_reply = None;
         let mut idle_crash = None;
         let mut role_released = false;
         let mut node_access_verified = false;
@@ -771,6 +772,10 @@ impl Cluster {
                                 if report["held"] != true {
                                     continue;
                                 }
+                                if logical && matches!(barrier, Barrier::PeerReply(_)) {
+                                    held_promotion_reply =
+                                        Some(report["status"]["held_peer_reply"].clone());
+                                }
                             }
                             if let Some(cut) = scenario.lost_configuration() {
                                 let report = self.repair_barrier(
@@ -965,7 +970,24 @@ impl Cluster {
                             let slot = barrier.promotion_slot();
                             let report = self
                                 .repair_barrier(namespace, &cohort, slot, false, false, barrier)?;
-                            if report["status"]["fm_connected"] != false
+                            if logical {
+                                let other = self.inspect_survivor(namespace, &cohort, 2 - slot)?;
+                                if report["status"]["logical_route"] != "Negotiating"
+                                    || other["logical_route"] != "Negotiating"
+                                {
+                                    continue;
+                                }
+                                ensure!(
+                                    report["held"] == true
+                                        && other["generations"]["receive"] == 1
+                                        && other["generations"]["send"] == 1
+                                        && held_promotion_reply
+                                            .as_ref()
+                                            .is_none_or(|original| original
+                                                == &report["status"]["held_peer_reply"]),
+                                    "promotion escaped its original barrier: {report}; {other}"
+                                );
+                            } else if report["status"]["fm_connected"] != false
                                 || (!matches!(barrier, Barrier::PeerReply(_))
                                     && report["status"]["control_error"]
                                         != "unresolved or conflicting Primary transition")
@@ -995,6 +1017,22 @@ impl Cluster {
                         {
                             let cohort = serde_json::from_value(event["cohort"].clone())?;
                             let after = self.pair_processes(namespace, &cohort, 2, scenario)?;
+                            if let Scenario::CatchupFmRestart(cut) = scenario {
+                                let report = self.repair_barrier(
+                                    namespace,
+                                    &cohort,
+                                    0,
+                                    false,
+                                    false,
+                                    Barrier::Catchup(cut),
+                                )?;
+                                ensure!(
+                                    report["held"] == false
+                                        && (cut != CatchupCut::Install
+                                            || report["installed"] == true),
+                                    "original catch-up did not finish: {report}"
+                                );
+                            }
                             if scenario == Scenario::LostBuildReplyFmRestart && !logical {
                                 let report = self.repair_barrier(
                                     namespace,
@@ -1210,7 +1248,7 @@ impl Cluster {
             );
             return Ok(());
         }
-        if scenario.expects_refusal() {
+        if scenario.expects_refusal(logical) {
             let promotion = scenario.promotion_barrier().is_some();
             let admission = scenario.late_admission_slots().is_some();
             let expected = if promotion {
@@ -1292,6 +1330,7 @@ impl Cluster {
         ensure!(
             (!scenario.restarts_fm() || recovered)
                 && ((scenario.activation_slots().is_none()
+                    && scenario.promotion_barrier().is_none()
                     && scenario.lost_configuration().is_none())
                     || role_released),
             "missing FM restart evidence"
@@ -1435,6 +1474,30 @@ impl Cluster {
         Ok(())
     }
 
+    fn inspect_survivor(
+        &self,
+        namespace: &str,
+        cohort: &kuberic_operator::FrozenCohort,
+        index: usize,
+    ) -> Result<Value> {
+        self.original_pod(namespace, cohort, index)?;
+        Ok(serde_json::from_str(&self.kubectl(&[
+            "-n",
+            namespace,
+            "exec",
+            &cohort.allocation.nodes[index].pod_name,
+            "-c",
+            "node",
+            "--",
+            "/opt/fube/kuberic-kind",
+            "inspect-node",
+            "--cohort",
+            &serde_json::to_string(cohort)?,
+            "--node-index",
+            &index.to_string(),
+        ])?)?)
+    }
+
     fn pair_processes(
         &self,
         namespace: &str,
@@ -1449,33 +1512,18 @@ impl Cluster {
             .lost_configuration()
             .filter(|_| logical && generation == 1);
         let mut processes = Vec::new();
-        for (index, node) in cohort.allocation.nodes.iter().enumerate() {
+        for index in 0..cohort.allocation.nodes.len() {
             if missing == Some(index) {
                 continue;
             }
-            self.original_pod(namespace, cohort, index)?;
-            let status: Value = serde_json::from_str(&self.kubectl(&[
-                "-n",
-                namespace,
-                "exec",
-                &node.pod_name,
-                "-c",
-                "node",
-                "--",
-                "/opt/fube/kuberic-kind",
-                "inspect-node",
-                "--cohort",
-                &serde_json::to_string(cohort)?,
-                "--node-index",
-                &index.to_string(),
-            ])?)?;
+            let status = self.inspect_survivor(namespace, cohort, index)?;
             if logical {
                 ensure!(
                     status["logical_route"] == "Active",
                     "logical owner not active: {status}"
                 );
             }
-            if scenario.expects_refusal() {
+            if scenario.expects_refusal(logical) {
                 let expected = match scenario {
                     Scenario::ActiveCopyFmRestart if index == 1 => Some("build"),
                     Scenario::LatePromotionFmRestart if index == 0 => Some("promotion"),
@@ -1604,6 +1652,53 @@ impl Cluster {
             if let Some(barrier) = scenario.promotion_barrier() {
                 let candidate = index == 0;
                 let late = barrier == Barrier::CurrentConfiguration;
+                if logical {
+                    // Compare the original survivors across promotion and the
+                    // separate admission epoch, not the replaced Primary slot.
+                    processes.push(json!([
+                        status["application_pid"],
+                        status["runtime_root"],
+                        status["replica_id"],
+                        status["replica_instance"],
+                        status["replication_endpoint"],
+                        status["get_lsn_submissions"]
+                    ]));
+                    ensure!(
+                        status["logical_replays"] == u64::from(candidate && generation == 2)
+                            && status["build_callbacks"] == u64::from(candidate && generation == 2),
+                        "unexpected promotion replay or replacement copy: {status}"
+                    );
+                    if generation == 2 {
+                        ensure!(
+                            status["fm_instance"] == 2
+                                && status["generations"]["send"] == 2
+                                && status["generations"]["receive"] == 2
+                                && status["generations"]["pending_uploads"] == 0
+                                && status["control_unknown"] == false
+                                && status["host_replacement_count"] == 0
+                                && status["peers_connected"] == 2
+                                && status["held_peer_reply"].is_null()
+                                && status["queued_failover_replies"] == 0
+                                && status["replica_epoch"]["configuration"] == 0x2_0000_0004_i64
+                                && status["local_configuration_complete"] == true
+                                && status["configuration_members"] == 3
+                                && status["replica_role"] == if candidate { 4 } else { 3 }
+                                && status["primary_swap_stage"] == "Complete"
+                                && (!candidate
+                                    || (status["failover_progress"]
+                                        == json!({"local":1,"remote":[1]})
+                                        && status["failover_activation_acks"] == 1
+                                        && status["service_endpoint"]
+                                            == format!(
+                                                "{}:{}",
+                                                cohort.bindings[0].ip,
+                                                cohort.allocation.spec.client_port
+                                            ))),
+                            "incomplete logical promotion or readmission: {status}"
+                        );
+                        continue;
+                    }
+                }
                 ensure!(
                     status["fm_instance"] == 1
                         && status["generations"]["send"] == 1
@@ -1613,7 +1708,7 @@ impl Cluster {
                         && status["host_replacement_count"] == 0
                         && status["peers_connected"] == 1
                         && status["get_lsn_submissions"].is_u64()
-                        && status["add_replica_submissions"].is_u64()
+                        && (logical || status["add_replica_submissions"].is_u64())
                         && status["activate_submissions"].is_u64()
                         && status["replica_epoch"]["configuration"] == 0x2_0000_0003_i64,
                     "unexpected promotion session at slot {index}: {status}"
@@ -1664,7 +1759,9 @@ impl Cluster {
                             },
                         "wrong interrupted peer exchange at slot {index}: {status}"
                     );
-                    processes.push(reply.clone());
+                    if !logical {
+                        processes.push(reply.clone());
+                    }
                 } else {
                     ensure!(
                         if candidate {
@@ -1729,6 +1826,9 @@ impl Cluster {
                         },
                         "unexpected interrupted election at slot {index}: {status}"
                     );
+                }
+                if logical {
+                    continue;
                 }
                 processes.push(json!([
                     status["application_pid"],
@@ -2929,7 +3029,7 @@ fn scenario_resources(
             } else if scenario.holds_repair_commit()
                 || scenario.replays_build()
                 || scenario.lost_configuration().is_some()
-                || scenario.expects_refusal()
+                || scenario.active_interruption()
             {
                 json!([
                     "run",

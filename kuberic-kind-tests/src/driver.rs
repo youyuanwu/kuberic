@@ -179,8 +179,13 @@ pub fn copy_barrier(
             std::fs::write(&gate, b"hold before peer send")?;
         } else if release {
             ensure!(
-                status["fm_connected"] == false
-                    && reply["kind"] == cut.reply()
+                (if cohort.allocation.spec.logical_fm {
+                    status["logical_route"] == "Negotiating"
+                        && status["generations"]["send"] == 1
+                        && status["generations"]["receive"] == 1
+                } else {
+                    status["fm_connected"] == false
+                }) && reply["kind"] == cut.reply()
                     && reply["target"]
                         == serde_json::to_value(
                             fm.nodes[0].identity.native().map_err(anyhow::Error::msg)?
@@ -301,7 +306,12 @@ pub fn copy_barrier(
                 held.exists()
                     && !released.exists()
                     && (barrier != Barrier::Catchup(CatchupCut::Install) || !installed.exists())
-                    && if (connected_release || activation) && cohort.allocation.spec.logical_fm {
+                    && if promotion && !connected_release && cohort.allocation.spec.logical_fm {
+                        status["logical_route"] == "Negotiating"
+                            && status["generations"]["send"] == 1
+                            && status["generations"]["receive"] == 1
+                    } else if (connected_release || activation) && cohort.allocation.spec.logical_fm
+                    {
                         status["logical_route"] != "Active"
                     } else {
                         status["fm_connected"] == connected_release

@@ -114,7 +114,7 @@ pub enum Scenario {
 impl Scenario {
     fn restarts_fm(self) -> bool {
         self == Self::HealthyFmRestart
-            || self.expects_refusal()
+            || self.active_interruption()
             || self.activation_slots().is_some()
             || self.holds_repair_commit()
             || self == Self::LostBuildReplyFmRestart
@@ -144,10 +144,14 @@ impl Scenario {
         )
     }
 
-    fn expects_refusal(self) -> bool {
+    fn active_interruption(self) -> bool {
         self == Self::ActiveCopyFmRestart
             || self.promotion_barrier().is_some()
             || self.final_update_primary().is_some()
+    }
+
+    fn expects_refusal(self, logical: bool) -> bool {
+        self.active_interruption() && !(logical && self.promotion_barrier().is_some())
     }
 
     fn final_update_primary(self) -> Option<usize> {

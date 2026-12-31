@@ -1209,6 +1209,21 @@ impl Host {
             if matches!(self.handover, Handover::Replay(_)) {
                 return self.finish_logical_replay();
             }
+            // GetLSN installs the new epoch on the Secondary before Deactivate
+            // creates its swap. A quiet link in between is not a stable LFUM.
+            if matches!(round.exchange, Exchange::Waiting)
+                && round.recovery.pending_removal.is_some()
+                && round.recovery.primary_removed()
+                && self.config.node.identity.id != round.recovery.expected.primary_node_id
+                && owner.control().snapshot().committed.is_some_and(|state| {
+                    state.swap.is_none()
+                        && state.body.replica.current_role == NativeReplicaRole::Secondary
+                        && state.body.unit.current.configuration
+                            == round.recovery.expected.configuration_epoch
+                })
+            {
+                return Ok(());
+            }
             if !owner.inventory_ready()
                 || self.peers.iter().any(|p| p.incoming.is_some())
                 || owner.pending().closing != 0

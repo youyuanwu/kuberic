@@ -136,6 +136,12 @@ candidate. It does not rerun the election or accept a redirected winner.
 The failed Pod stays retained and routing stays disabled until the two-voter
 configuration and new Primary commit together.
 
+With `spec.logicalFm: true`, the original survivors can finish their
+in-progress [promotion exchanges, role change and catch-up](../kuberic-kind-tests/README.md#logical-promotion-recovery)
+while the new FM waits. The first candidate must still finish the original
+swap before either Node can upload inventory. A pending callback or a
+queued peer reply is not a vote. Configured links still block at these cuts.
+
 **`Blocked` does not mean the writer stopped.** An
 [unfinished role change](../docs/replica-manager/reconfiguration.md#unfinished-primary-role-change)
 can expose a direct Pod listener with reads granted and writes pending.

@@ -4,6 +4,60 @@ use kuberic_kind_tests::{host::Cluster, CatchupCut, ConfigurationCut, PeerCut, S
 
 #[test]
 #[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn logical_promotion_resumes_from_the_original_election_reply() {
+    Cluster::from_env()
+        .unwrap()
+        .logical_scenario(Scenario::PeerPromotionFmRestart(PeerCut::Election))
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn logical_promotion_resumes_from_the_original_deactivation_reply() {
+    Cluster::from_env()
+        .unwrap()
+        .logical_scenario(Scenario::PeerPromotionFmRestart(PeerCut::Deactivation))
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn logical_promotion_resumes_from_the_original_activation_reply() {
+    Cluster::from_env()
+        .unwrap()
+        .logical_scenario(Scenario::PeerPromotionFmRestart(PeerCut::Activation))
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn logical_promotion_finishes_the_original_primary_role_change() {
+    Cluster::from_env()
+        .unwrap()
+        .logical_scenario(Scenario::ActivePromotionFmRestart)
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn logical_promotion_finishes_catchup_installation() {
+    Cluster::from_env()
+        .unwrap()
+        .logical_scenario(Scenario::CatchupFmRestart(CatchupCut::Install))
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn logical_promotion_finishes_catchup_quorum_wait() {
+    Cluster::from_env()
+        .unwrap()
+        .logical_scenario(Scenario::CatchupFmRestart(CatchupCut::Quorum))
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
 fn logical_fm_healthy_restart_preserves_the_original_replicas() {
     Cluster::from_env()
         .unwrap()

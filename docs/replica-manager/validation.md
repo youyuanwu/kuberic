@@ -170,21 +170,26 @@ in the current fixed-Node profile or evidence that an RA store is required.
   rejects the original owner's two-voter write after a completed swap.
   Require the same winner, progress, endpoint and `GetLSN` counts across
   takeover, followed by cold replacement, a second failover and writes.
-- [x] **FM exit during promotion peer exchanges (refusal only):**
+- [x] **Logical promotion recovery:** [KinD](../../kuberic-kind-tests/README.md#logical-promotion-recovery)
+  interrupts the three peer replies, role change, catch-up installation
+  and quorum wait. Require both survivors to finish the original swap,
+  retain the election and replay one result before cold replacement.
+  The configured-link cases below remain refusal controls.
+- [x] **FM exit during promotion peer exchanges (configured refusal):**
   [KinD](../../kuberic-kind-tests/README.md#restart-during-promotion-peer-exchanges)
   withholds `GetLSNReply`, `DeactivateReply` or `ActivateReply` before send. Release the
   gate after disconnect and verify the exact pending action and both
   generation-one sessions survive refusal. Require no listener during
   election and read-only access during deactivation and activation.
   A completed Secondary must not count as an acknowledgement at the candidate.
-- [x] **FM exit during Primary role change (refusal only):** [KinD](../../kuberic-kind-tests/README.md#restart-during-primary-role-change)
+- [x] **FM exit during Primary role change (configured refusal):** [KinD](../../kuberic-kind-tests/README.md#restart-during-primary-role-change)
   holds the candidate at `Catchup` until its handover is refused. The
   callback then returns but the swap stops at `Deactivate`. Both survivors
   remain at generation one with unchanged election and build counts.
   The candidate serves the acknowledged value directly but rejects a
   write. The Service stays disabled and the parent retains the original
   loss, three voters and failed Pod.
-- [x] **FM exit during promotion catch-up (refusal only):**
+- [x] **FM exit during promotion catch-up (configured refusal):**
   [KinD](../../kuberic-kind-tests/README.md#restart-during-promotion-catch-up)
   holds replica-set installation and the quorum wait separately. Require
   an open listener that refuses reads and writes, followed by read-only
@@ -387,7 +392,7 @@ a successful availability test.
 | FM dies after promotion, before C is committed | Recover the exact result from original participants or block. A role label alone is insufficient. |
 | FM dies with a progress, deactivation or activation reply still on the surviving Secondary | Configured links block at the original stage. [R10 integration](fm-handover.md#connection-lifecycle) must finish the original exchange between survivors before generation updates. Do not count an unsent reply or restart the election. |
 | FM dies during the candidate's Primary callback | Block without a completed swap. Check direct access separately from Service routing; a successful read is not write authority. |
-| FM dies during catch-up installation or quorum wait | Reject takeover despite the open listener. Verify direct reads become available only after catch-up and writes stay blocked. |
+| FM dies during catch-up installation or quorum wait | An open listener grants neither reads nor writes. Configured links block; logical links must finish the original swap before inventory and replay. |
 | FM dies after peer activation, during the final configuration callback | Keep the unsent swap result and original loss. A blocked FM can coexist with a writable native Primary. |
 | One pair dies and FM restarts before repair | Fence old FM sessions, account for the absent binding and resume with original survivors or block. No dependency on a dead RA's ACK. |
 | Coordinator dies during demotion, GetLSN, catch-up, deactivation, activation or final reply | Test each stage separately, then with FM restart. No rollback to C, blind epoch advance or reuse of a lost vote. |

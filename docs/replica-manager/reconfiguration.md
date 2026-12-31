@@ -268,6 +268,18 @@ intent remain unchanged until that single status write.
 
 ### Missing promotion peer replies
 
+**Logical links.** The [logical promotion tests](../../kuberic-kind-tests/README.md#logical-promotion-recovery)
+release each held reply while both survivors are negotiating. Eligible
+peer traffic continues on the original generation. `GetLSN` can install
+the new epoch on the Secondary before `Deactivate` creates its local
+swap. During that gap the Secondary can be idle with only the previous
+completed configuration. The [host](../../kuberic-node/src/handover.rs)
+waits within the original recovery deadline rather than reporting that
+view or rejecting the pending promotion. It still requires the exact
+completed failover, both progress samples at the candidate, agreement of
+the two inventories and replay of the candidate's final result.
+
+**Configured links.**
 The [peer interruption cases](../../kuberic-kind-tests/README.md#restart-during-promotion-peer-exchanges)
 delay a real reply on the surviving Secondary before FM loss. Both Nodes
 remain on generation one after the successor claims the parent. Releasing
@@ -300,10 +312,11 @@ the candidate's application callback held, its RA reports Primary at
 `Catchup` with both progress samples but no service endpoint. The other
 survivor has installed the requested epoch for `GetLSN` and still retains
 the previous completed configuration. Neither can prove a completed swap.
-The [Node handover checks](../../kuberic-node/src/handover.rs) reject both
-views before generation negotiation.
+The configured [Node handover checks](../../kuberic-node/src/handover.rs)
+reject both views. The logical profile can negotiate while waiting for
+the role callback and the remaining peer exchanges to complete.
 
-Releasing the callback after refusal opens a listener and advances the
+On configured links, releasing the callback after refusal opens a listener and advances the
 candidate to `Deactivate`, not `Complete`. The old FM is disconnected;
 the new one cannot replay the result. Keep the loss, three voters and
 failed Pod. Do not retry the election, advertise the endpoint or allocate
@@ -323,7 +336,7 @@ must install the catch-up replica set and wait for write quorum before
 returning the result to the RA. An endpoint and two election samples
 are not evidence that either step finished.
 
-The [two catch-up cases](../../kuberic-kind-tests/README.md#restart-during-promotion-catch-up)
+The [two configured catch-up cases](../../kuberic-kind-tests/README.md#restart-during-promotion-catch-up)
 stop the FM separately during installation and during the quorum wait.
 The listener rejects both direct reads and writes while the callback is
 held. After release, the candidate reaches `Deactivate` and serves the
@@ -331,6 +344,10 @@ last acknowledged value, but writes still fail. Neither survivor has a
 completed swap to replay. Keep both on the old generation, with routing
 disabled and the original pending loss intact. An FM exit that starts
 during `Deactivate` is a [separate case](#missing-promotion-peer-replies).
+
+With logical routing, release the original callback after the successor
+connects. The candidate must finish catch-up, deactivation and activation
+on generation one before the successor can reconcile the completed swap.
 
 ### Late promotion with an unsent reply
 

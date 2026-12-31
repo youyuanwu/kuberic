@@ -218,6 +218,10 @@ Primary crash must promote the rebuilt member and preserve writes.
 
 ## Restart during promotion peer exchanges
 
+The following three sections describe the configured-link refusal controls.
+For the same interruption points with `spec.logicalFm: true`, see
+[logical promotion recovery](#logical-promotion-recovery).
+
 `peer_election_fm_restart` holds the surviving Secondary's `GetLSNReply`.
 The candidate has only its own progress sample, so its Primary role in
 the RA does not imply an elected winner. Require a refused connection
@@ -320,6 +324,28 @@ admission, and the replacement's role callback during activation. For
 admission and activation repeat under both the original and promoted Primary.
 
 The configured-link refusal journeys below remain separate negative controls.
+
+### Logical promotion recovery
+
+```sh
+cargo test --locked -p kuberic-kind-tests --test kind logical_promotion_ -- --ignored --test-threads=2
+```
+
+Crash the original Primary, then restart the operator with the surviving
+Secondary's `GetLSNReply`, `DeactivateReply` or `ActivateReply` held before
+send, or the candidate's role callback, catch-up installation or quorum
+wait held inside the application. The original loss and failed Pod stay
+committed, and the client Service stays disabled. Probe the candidate
+directly: no listener at election or role change, neither reads nor writes
+during catch-up, and read-only access during deactivation and activation.
+
+Release only when both survivors are negotiating with generation one still
+in effect. A held peer reply must retain its action ID, operation and
+destination. Require the same survivor processes, replica identities,
+replication endpoints and `GetLSN` counts, the original election progress,
+one superseded promotion result and a separately admitted replacement.
+The driver checks acknowledged data and subsequent writes through another
+Primary loss and verifies normal teardown.
 
 ## Restart during active copy
 

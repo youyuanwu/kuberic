@@ -164,7 +164,7 @@ preserve the accepted decision and block.
 
 **Addressing:** [the FM currently identifies a slot by source IP](../../kuberic-fm/src/recovery.rs#L572-L585).
 The [logical dial][dial] does not select a local IP like Kuberic's
-[`Targets` path](../../kuberic-node/src/handover.rs#L1469-L1496).
+[`Targets` path](../../kuberic-node/src/handover.rs#L1484-L1511).
 The opt-in is limited to Kubernetes pairs where the Pod route uses its
 assigned IP. The FM retains the original source check and validates the
 exact participant on the readiness channel and in LFUM. Standalone
@@ -187,9 +187,11 @@ multi-address loopback uses configured links; do not relax source checks.
 3. **Failover and admission parity.** For [interrupted replacement activation](reconfiguration.md#interrupted-secondary-activation),
    the logical host finishes the original peer exchange before inventory;
    it does not reuse the configured profile's intermediate-LFUM exception.
-   Retain the separate original and promoted Primary scenarios. Earlier
-   [promotion peer cuts](reconfiguration.md#missing-promotion-peer-replies)
-   still need dedicated logical Pod-loss qualification.
+   Retain the separate original and promoted Primary scenarios. The
+   [logical promotion journeys](../../kuberic-kind-tests/README.md#logical-promotion-recovery)
+   also interrupt the original election, role change, catch-up, deactivation
+   and activation. Neither survivor may advance generation until both
+   retain the completed swap.
 
 [Replacement loss before admission](reconfiguration.md#replacement-loss-during-copy)
 still needs a separate Kuberic retirement and allocation decision. No
