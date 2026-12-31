@@ -2,7 +2,9 @@
 
 [Integration guide](fube-node-api.md) | [Ownership](fube-replica-host.md) | [Qualification](validation.md)
 
-**Runtime: `ControlledNode` is the sole dispatcher after attachment.**
+**Configured runtime: `ControlledNode` is the sole dispatcher after attachment.**
+The [logical profile](fm-handover.md#connection-lifecycle) instead attaches
+`LogicalNode` at startup and uses its read-only control view.
 The current pin is `7098c33e1ab79c9a24f1bc47e78aed062518346f`
 ([youyuanwu/fube#141](https://github.com/youyuanwu/fube/pull/141)). The
 [downstream acceptance gate](#downstream-acceptance-gate) applies to both
@@ -11,7 +13,7 @@ fixed Nodes and disposable pairs.
 ## What the new pin covers
 
 R10 includes [typed operations and logical FM routing](fm-handover.md#already-implemented-upstream).
-These do not switch the existing host to `LogicalNode`. The configured
+Existing sets cannot switch to `LogicalNode`. The configured
 profile retains the four methods introduced by
 [youyuanwu/fube#138](https://github.com/youyuanwu/fube/pull/138):
 
@@ -65,12 +67,12 @@ Copy the fields needed across a mutable drive turn.
   pairs must demonstrate **zero** in-place replacements.
 - `pending_commands` counts outstanding local commands, not buffered
   `command_receipts` or dispatched `tracked` work. It gates the
-  [graceful close loop](../../kuberic-node/src/lib.rs#L586-L608).
+  [graceful close loop](../../kuberic-node/src/lib.rs#L658-L681).
 
-Consumers: [Node status](../../kuberic-node/src/lib.rs#L259-L339),
+Consumers: [Node status](../../kuberic-node/src/lib.rs#L282-L357),
 [registration and root checks](../../kuberic-tests/src/process/fm.rs#L289-L320),
 [fixed-host retirement](../../kuberic-tests/tests/processes/fm.rs#L373-L453)
-and [KinD restoration](../../kuberic-kind-tests/src/host.rs#L1890-L1931).
+and [KinD restoration](../../kuberic-kind-tests/src/host.rs).
 Keep `process_status()` and `cleanup_status()` for current physical facts.
 Do not reconstruct receipts from logs, `/proc` alone, directory scans or
 changes between samples.
@@ -94,7 +96,7 @@ depends on transport work. Neither authorizes executor close.
 
 ## 2. Exact FM reply observation
 
-Use `pending_fm_replies()` for [queued result counts](../../kuberic-node/src/lib.rs#L339-L385)
+Use `pending_fm_replies()` for [queued result counts](../../kuberic-node/src/lib.rs#L391-L449)
 and the [offline observation](../../kuberic-node/src/handover.rs#L339-L500).
 It borrows the collected FM response FIFO, including retained deferred,
 in-flight and uncertain entries. It excludes peer work, external escrow,

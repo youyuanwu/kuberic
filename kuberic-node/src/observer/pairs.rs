@@ -358,6 +358,109 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn logical_redial_requires_a_fresh_matching_parent_and_keeps_the_original_generation() {
+        use crate::{handover::Handover, wire};
+        use kube::client::Body;
+        use tokio::net::TcpSocket;
+
+        for changed in [false, true] {
+            // Reserve the port without listening until the first dial has failed.
+            let socket = TcpSocket::new_v4().unwrap();
+            socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let root = tempfile::tempdir().unwrap();
+            let mut set = recovering();
+            set.spec.logical_fm = true;
+            set.spec.package_path = root.path().join("package").display().to_string();
+            let status = set.status.as_mut().unwrap();
+            let allocation = status.allocation.as_mut().unwrap();
+            allocation.spec = set.spec.clone();
+            allocation.fm.address = Some(socket.local_addr().unwrap().to_string());
+            let cohort = status.cohort().unwrap();
+            let mut config = crate::Config::for_cohort(&cohort, 1).unwrap();
+            config.run_directory = root.path().join("pod-2");
+            let mut successor = config.fm.clone();
+            successor.identity.instance += 1;
+            successor.generation += 1;
+            let recovery = kuberic_api::restart_recovery(&set).unwrap();
+            let mut next = set.clone();
+            if changed {
+                next.status
+                    .as_mut()
+                    .unwrap()
+                    .native_authority
+                    .as_mut()
+                    .unwrap()
+                    .owner
+                    .holder_id = uuid::Uuid::new_v4().to_string();
+            }
+            let mut replies = [set.clone(), next].into_iter();
+            let client = Client::new(
+                tower::service_fn(move |_: http::Request<Body>| {
+                    let body = serde_json::to_vec(&replies.next().unwrap()).unwrap();
+                    async move { Ok::<_, std::io::Error>(http::Response::new(Body::from(body))) }
+                }),
+                "test",
+            );
+            let grant = Grant::new(&Api::namespaced(client, "test"), &set);
+            let (mut host, remotes) =
+                crate::tests::starting_host_with(config, b"#!/bin/sh\nexec sleep 60\n").await;
+            host.attach(Default::default()).unwrap();
+            host.handover.request(successor, Box::new(recovery), grant);
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while !matches!(host.handover, Handover::Redial(..)) {
+                    host.poll_events().unwrap();
+                    host.advance_handover().await.unwrap();
+                    tokio::task::yield_now().await;
+                }
+                let listener = socket.listen(1).unwrap();
+                let drive = async {
+                    while !matches!(host.handover, Handover::Blocked) && host.fm_loss.is_some() {
+                        host.advance_handover().await.unwrap();
+                        host.poll_events().unwrap();
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                };
+                if changed {
+                    drive.await;
+                    assert!(matches!(host.handover, Handover::Blocked));
+                    assert!(host.fm_loss.as_ref().unwrap().contains("authority changed"));
+                } else {
+                    let (_, session) = tokio::join!(drive, async {
+                        wire::accept(
+                            listener.accept().await.unwrap().0,
+                            wire::Role::Fm,
+                            wire::deadline(),
+                        )
+                        .await
+                        .unwrap()
+                    });
+                    assert!(matches!(host.handover, Handover::Negotiating(_)));
+                    assert_eq!(
+                        host.node
+                            .as_ref()
+                            .unwrap()
+                            .generation_state()
+                            .receive
+                            .generation,
+                        1
+                    );
+                    drop(session);
+                }
+            })
+            .await
+            .unwrap();
+            let outcome = host.shutdown().await;
+            assert!(
+                outcome.channels_closed && outcome.executor_closed && outcome.application_cleaned,
+                "{outcome:?}"
+            );
+            for link in remotes {
+                link.close().await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_successful_read_cannot_be_reused_after_a_wait_or_api_failure() {
         use kube::client::Body;
         let original = recovering();

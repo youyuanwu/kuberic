@@ -8,7 +8,9 @@ owns configured-link dispatch for both Kuberic Node lifetimes. The FM,
 application runtime, Kubernetes observer and supervisor remain separate.
 This guide describes the configured API. The pin also provides
 [`LogicalNode`](fm-handover.md#r10-recovery-contract) as a separate
-attachment profile, not a mode of `rebind_fm`. Kuberic has not enabled it.
+attachment profile, not a mode of `rebind_fm`. Fresh disposable pairs can
+[opt in](../../kuberic-operator/README.md#logical-fm-routing). In that profile
+only `LogicalNode` reads FM frames; Kuberic still owns peer link input.
 
 ## Bootstrap and ownership
 

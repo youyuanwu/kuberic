@@ -48,6 +48,8 @@ impl ServiceTemplate {
 pub struct KubericSetSpec {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disposable_pairs: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub logical_fm: bool,
     #[schemars(range(min = 3, max = 3))]
     pub replicas: u32,
     pub image: String,
@@ -237,6 +239,10 @@ impl FrozenCohort {
     }
 
     pub fn fm_config(&self) -> Result<kuberic_fm::Config> {
+        ensure!(
+            !self.allocation.spec.logical_fm || self.allocation.spec.disposable_pairs,
+            "logical FM requires disposable pairs"
+        );
         ensure!(
             self.bindings.len() == 3 && self.allocation.nodes.len() == 3,
             "incomplete frozen cohort"

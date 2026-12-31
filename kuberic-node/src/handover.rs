@@ -11,7 +11,7 @@ use futures_util::{future::BoxFuture, FutureExt};
 use kuberic_fm::{Readiness, Recovery};
 use tokio::time::Instant;
 
-use crate::{err, observer::pairs::Grant, ra, Binding, Config, Fm, Host, Incoming, Result};
+use crate::{err, observer::pairs::Grant, ra, Binding, Config, Fm, Host, Incoming, Owner, Result};
 
 // A completed failover keeps the earlier admission in `reconfiguration`.
 // Only the swap intent can replay that epoch without starting new work.
@@ -311,7 +311,7 @@ fn activation_request(state: &ra::EntityState) -> Result<&Configuration> {
 }
 
 // With no retained success, even an identical AddReplica can start BuildIdle.
-fn completed_build(remote: &ra::RemoteIdle, body: &AddReplica) -> bool {
+pub(super) fn completed_build(remote: &ra::RemoteIdle, body: &AddReplica) -> bool {
     remote.target == body.replica.node
         && remote.fm_request.as_deref() == Some(body)
         && remote.build.as_ref().and_then(|b| b.result) == Some(0)
@@ -545,7 +545,7 @@ async fn collecting_a_command_receipt_cannot_restore_single_reply_evidence() {
     let Binding::Open(binding) = host.fm_binding else {
         unreachable!()
     };
-    let node = host.node.as_mut().unwrap();
+    let node = host.node.as_mut().unwrap().configured().unwrap();
     let fm = &remotes[0];
     let mut stamp: Option<OfflineReply> = None;
     for sequence in [42, 43] {
@@ -854,6 +854,7 @@ pub(super) enum Handover {
         RebindPermit,
         Grant,
     ),
+    Redial(Replay, Instant),
     Negotiating(Replay),
     Proposed(Replay),
     Ready(Replay),
@@ -874,7 +875,8 @@ impl Handover {
     pub fn negotiating(&self) -> bool {
         matches!(
             self,
-            Self::Negotiating(_)
+            Self::Redial(..)
+                | Self::Negotiating(_)
                 | Self::Proposed(_)
                 | Self::Ready(_)
                 | Self::Updated(_)
@@ -1008,6 +1010,41 @@ impl Host {
     }
 
     async fn try_handover(&mut self) -> Result<()> {
+        if self.is_logical() && matches!(self.handover, Handover::Requested(..)) {
+            self.fm_loss
+                .get_or_insert_with(|| "predecessor FM revoked".into());
+            self.lose_fm(false)?;
+            let Binding::Closed(previous) = self.fm_binding else {
+                return Ok(());
+            };
+            let Handover::Requested(_, _, grant) = &mut self.handover else {
+                unreachable!()
+            };
+            if !grant.ready()? {
+                return Ok(());
+            }
+            let Handover::Requested(successor, recovery, grant) =
+                std::mem::take(&mut self.handover)
+            else {
+                unreachable!()
+            };
+            let replay = if recovery.pending_build.is_some() {
+                Replay::Build
+            } else {
+                Replay::Configuration
+            };
+            let until = Instant::now() + Duration::from_secs(45);
+            let binding = self.grant_logical(previous, successor, until)?;
+            self.coordination = Some(Coordination {
+                binding,
+                recovery,
+                grant,
+                until,
+                exchange: Exchange::Waiting,
+            });
+            self.handover = Handover::Negotiating(replay);
+            return Ok(());
+        }
         let mut delayed = None;
         if matches!(self.handover, Handover::Requested(..)) {
             self.fm_loss
@@ -1113,6 +1150,7 @@ impl Host {
                     .node
                     .as_mut()
                     .expect("attached Node")
+                    .configured()?
                     .rebind_fm(permit, link.clone())?;
                 self.fm_binding = Binding::Open(id);
                 self.fm = self.fm_candidate.take();
@@ -1125,6 +1163,20 @@ impl Host {
                     until: Instant::now() + Duration::from_secs(45),
                     exchange: Exchange::Waiting,
                 });
+                self.handover = Handover::Negotiating(replay);
+            }
+            Handover::Redial(replay, retry) if Instant::now() >= *retry => {
+                let replay = *replay;
+                let Binding::Closed(previous) = self.fm_binding else {
+                    return Err("logical redial requires the joined predecessor".into());
+                };
+                let round = self.coordination.as_mut().ok_or("missing recovery grant")?;
+                if !round.authorized(round.binding)? {
+                    return Ok(());
+                }
+                let until = round.until;
+                let id = self.grant_logical(previous, self.config.fm.clone(), until)?;
+                self.coordination.as_mut().expect("checked grant").binding = id;
                 self.handover = Handover::Negotiating(replay);
             }
             Handover::Negotiating(replay)
@@ -1143,10 +1195,35 @@ impl Host {
 
     fn coordinate(&mut self, replay: Replay) -> Result<()> {
         let round = self.coordination.as_ref().ok_or("missing recovery grant")?;
-        if self.fm_binding != Binding::Open(round.binding)
-            || Instant::now() >= round.until
-            || !self.fm.as_ref().is_some_and(Link::is_live)
-            || self.peers.iter().any(|p| p.incoming.is_some())
+        if self.fm_binding != Binding::Open(round.binding) || Instant::now() >= round.until {
+            return Err("retired recovery grant".into());
+        }
+        let logical = self.node.as_ref().and_then(Owner::logical);
+        if let Some(owner) = logical {
+            if matches!(
+                self.handover,
+                Handover::Negotiating(_) | Handover::Updated(_)
+            ) {
+                return Ok(());
+            }
+            if matches!(self.handover, Handover::Replay(_)) {
+                return self.finish_logical_replay();
+            }
+            if !owner.inventory_ready()
+                || self.peers.iter().any(|p| p.incoming.is_some())
+                || owner.pending().closing != 0
+            {
+                // A participant can be awaiting its challenge while another
+                // finishes copy. No inventory vote has been released yet.
+                if matches!(round.exchange, Exchange::Waiting | Exchange::Inventory(_)) {
+                    return Ok(());
+                }
+                return Err("logical inventory readiness changed".into());
+            }
+        } else if !self.fm.as_ref().is_some_and(Link::is_live) {
+            return Err("lost configured recovery link".into());
+        }
+        if self.peers.iter().any(|p| p.incoming.is_some())
             || self.recovery_replay(&round.recovery)? != replay
         {
             return Err("participant changed during recovery readiness".into());
@@ -1158,7 +1235,7 @@ impl Host {
             || !pending.uncertain.is_empty()
             || pending.closing != 0
             || node.peer_command_error().is_some()
-            || node.pending_fm_replies().next().is_some()
+            || (node.logical().is_none() && node.pending_fm_replies().next().is_some())
         {
             return Err("unsettled delivery during recovery readiness".into());
         }
@@ -1172,7 +1249,9 @@ impl Host {
                 if state.proposed != generation
                     || state.upload_pending
                     || pending.uploads != 0
-                    || (replay != Replay::Activation && !pending.drained)
+                    || (node.logical().is_none()
+                        && replay != Replay::Activation
+                        && !pending.drained)
                 {
                     return Err("inventory readiness outside proposed generation".into());
                 }
@@ -1207,6 +1286,19 @@ impl Host {
                     return Err("uncorrelated recovery LFUM completion".into());
                 }
                 if matches!(round.exchange, Exchange::Connected(_)) {
+                    if let Owner::Logical(logical) = node {
+                        if !round.authorized(round.binding)? {
+                            return Ok(());
+                        }
+                        super::logical::prepare_replay(
+                            logical,
+                            &self.config,
+                            &self.peers,
+                            &round.recovery,
+                            round.binding,
+                            replay,
+                        )?;
+                    }
                     let Exchange::Connected(channel) =
                         std::mem::replace(&mut round.exchange, Exchange::Waiting)
                     else {
@@ -1226,7 +1318,9 @@ impl Host {
                 result?;
                 round.exchange = Exchange::Confirmed;
                 let state = node.snapshot().committed.ok_or("missing survivor")?;
-                if state.body.replica.current_role == NativeReplicaRole::Primary {
+                if state.body.replica.current_role == NativeReplicaRole::Primary
+                    && (node.logical().is_none() || node.pending_fm_replies().next().is_some())
+                {
                     self.handover = Handover::Replay(replay);
                 } else {
                     node.activate_fm(round.binding)?;
@@ -1386,7 +1480,7 @@ impl Host {
         let Binding::Closed(old) = self.fm_binding else {
             return Err("FM predecessor not closed".into());
         };
-        let node = self.node.as_mut().expect("started Node");
+        let node = self.node.as_mut().expect("started Node").configured()?;
         let mut next = self.config.clone();
         next.fm = successor;
         let source = next.fm.identity.native()?;
@@ -1454,6 +1548,7 @@ impl Host {
         self.node
             .as_mut()
             .expect("attached Node")
+            .configured()?
             .cancel_fm_rebind(old)
     }
 }

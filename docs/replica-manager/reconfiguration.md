@@ -99,9 +99,9 @@ accepts writes. Test direct clients, not just the Kubernetes Service.
 ## FM restart with surviving RAs
 
 The cases below describe the pinned configured-link implementation.
-[R10's logical profile](fm-handover.md#r10-recovery-contract) also supports
-replay without the terminated Node's links. Its [process coverage](fm-handover.md#upstream-process-coverage)
-does not replace qualification with real Pod loss and operator restart.
+[R10's opt-in logical profile](fm-handover.md#r10-recovery-contract) instead
+allows eligible peer work to finish before inventory and can replay a single
+held result without the terminated Node's links. See [logical KinD journeys](../../kuberic-kind-tests/README.md#logical-fm-recovery).
 
 ### Healthy admitted membership
 

@@ -30,6 +30,7 @@ pub async fn run(scenario: Scenario) -> Result<()> {
     desired.spec.image = image;
     let pairs = scenario.disposable_pairs();
     desired.spec.disposable_pairs = pairs;
+    desired.spec.logical_fm = std::env::var("KUBERIC_TEST_LOGICAL_FM").as_deref() == Ok("true");
     if scenario == Scenario::CopyHeldSecondaryRepair {
         desired.spec.package_path = "/opt/fube/gated-package".into();
         let arguments = desired

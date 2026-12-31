@@ -246,9 +246,9 @@ need the same fix. Keep the refusal cases as negative controls.
 [The R10 pin](fm-handover.md#r10-recovery-contract) provides typed bindings,
 membership-aware replay, fenced replacement and attach-first startup.
 Both configured lifetimes now use [typed FM operations](../../kuberic-fm/src/operations.rs).
-Adapt the [configured readiness and LFUM barrier](fm-handover.md#configured-recovery-barrier)
-to `LogicalNode` and verify source identity on its native dial.
-Follow the [acceptance order](fm-handover.md#acceptance-order) before opt-in.
+The opt-in [logical host](../../kuberic-node/src/logical.rs) uses the same
+[readiness and LFUM barrier](fm-handover.md#configured-recovery-barrier).
+Keep the [acceptance order](fm-handover.md#acceptance-order) for extending coverage.
 
 | Interruption | What prevents recovery | Required before enabling continuation |
 |---|---|---|

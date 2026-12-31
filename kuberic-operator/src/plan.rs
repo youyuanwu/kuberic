@@ -176,6 +176,10 @@ pub(crate) fn validate_allocation(
         );
     }
     ensure!(
+        !allocation.spec.logical_fm || allocation.spec.disposable_pairs,
+        "logical FM requires disposable pairs"
+    );
+    ensure!(
         allocation.spec.replicas == 3
             && !allocation.spec.image.is_empty()
             && allocation.spec.image.len() <= 1024

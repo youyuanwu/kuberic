@@ -301,7 +301,11 @@ pub fn copy_barrier(
                 held.exists()
                     && !released.exists()
                     && (barrier != Barrier::Catchup(CatchupCut::Install) || !installed.exists())
-                    && status["fm_connected"] == connected_release
+                    && if (connected_release || activation) && cohort.allocation.spec.logical_fm {
+                        status["logical_route"] != "Active"
+                    } else {
+                        status["fm_connected"] == connected_release
+                    }
                     && status["fm_instance"] == 1
                     && if promotion {
                         status["primary_swap_stage"] == stage && status["replica_role"] == 4
@@ -366,7 +370,11 @@ pub fn copy_barrier(
             ensure!(
                 held.exists()
                     && !retired.exists()
-                    && status["fm_connected"] == (activation || replay)
+                    && if replay && cohort.allocation.spec.logical_fm {
+                        status["logical_route"] != "Active"
+                    } else {
+                        status["fm_connected"] == (activation || replay)
+                    }
                     && status["fm_instance"] == 1,
                 "unexpected FM session at copy release"
             );

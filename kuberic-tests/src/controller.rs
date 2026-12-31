@@ -31,6 +31,7 @@ pub const NAME: &str = "sample";
 pub fn spec(package: String, client_port: u16) -> KubericSetSpec {
     KubericSetSpec {
         disposable_pairs: false,
+        logical_fm: false,
         replicas: 3,
         image: "sample:local".into(),
         package_path: package,

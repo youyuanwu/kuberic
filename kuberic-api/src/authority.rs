@@ -248,6 +248,8 @@ pub fn validate_authority(set: &KubericSet) -> Result<AuthorityProjection> {
     ensure!(
         authority.schema_version == if pairs { 2 } else { 1 }
             && set.spec.disposable_pairs == pairs
+            && set.spec.logical_fm == allocation.spec.logical_fm
+            && (!set.spec.logical_fm || pairs)
             && !holder.is_nil()
             && authority.owner.instance >= allocation.fm.instance
             && authority.owner.instance > 0

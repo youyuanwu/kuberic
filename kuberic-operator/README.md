@@ -32,6 +32,35 @@ the replacement registers empty and joins through native copy and admission.
 See the [authority protocol](../docs/replica-manager/authority.md). This
 does not cover machine loss, partitions or simultaneous crashes.
 
+## Logical FM routing
+
+With the current CRD and `--experimental-disposable-pairs`, select the
+profile on a **fresh** set:
+
+```yaml
+spec:
+  disposablePairs: true
+  logicalFm: true
+```
+
+Omitting `logicalFm` keeps configured links. The choice is frozen with
+the allocation, including for replacement Pods. It cannot be changed on
+a running set. It does not enable takeover by itself: also enable the
+healthy restart flag and the applicable repair restart flag below.
+
+Fube owns the FM connection and keeps eligible peer work running while
+the operator is absent. Before changing generation, the successor waits
+for every required Node's [inventory readiness](../docs/replica-manager/fm-handover.md#configured-recovery-barrier).
+After LFUM confirmation, one completed, unsent build or configuration
+reply can be superseded **only** by an applied exact retry with a matching
+result. A missing peer requires a verified, committed loss and the exact
+closed predecessor binding. A failed write, missing participant or expired
+grant never authorizes replay or a new assignment.
+
+`logical_route` reports the current route phase. `logical_replays` counts
+successful held-result supersessions, not writes or FM acceptance. All
+pending work is volatile. A Pod that exits still needs a fresh replacement.
+
 ## Healthy FM restart
 
 `--experimental-healthy-fm-restart` additionally requires
@@ -129,7 +158,7 @@ Only then can normal repair commit the admission intent and serve through
 the two-member quorum. An opened Idle or active copy is insufficient; see
 the [replay contract](../docs/replica-manager/reconfiguration.md#completed-build-before-admission).
 
-If the operator exits **during** copy, the original build can finish with
+On configured links, if the operator exits **during** copy, the original build can finish with
 its reply still queued on the disconnected Primary. The successor cannot
 adopt that reply. A missing Primary connection at the recovery deadline
 leaves the set `Blocked` and routing disabled. In the Primary's local
@@ -138,7 +167,7 @@ leaves the set `Blocked` and routing disabled. In the Primary's local
 These diagnostics are not a recovery store.
 
 `offline_reply` is a [read-only delivery observation](../docs/replica-manager/validation.md#reply-retirement-review)
-for disposable pairs. It identifies a single matching success first seen
+for configured disposable pairs. It identifies a single matching success first seen
 without an FM link to send on, with its operation, observed FM instance,
 generation and replica epoch. A matching queue count alone is weaker: a
 failed send can leave the reply queued. Neither signal proves which link

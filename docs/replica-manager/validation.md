@@ -101,8 +101,9 @@ in the current fixed-Node profile or evidence that an RA store is required.
   matching and an irreversible local failure fence.
 - [x] **LogicalNode API availability:** [R10](fm-handover.md#r10-recovery-contract)
   covers replay after verified peer exit, fenced replacement and attach-first startup.
-- [ ] **LogicalNode adoption:** coordinate readiness and LFUM completion
-  across Pods and run the [downstream gates](fm-handover.md#acceptance-order).
+- [x] **LogicalNode opt-in:** coordinate readiness and LFUM completion
+  across Pods and exercise [logical recovery](../../kuberic-kind-tests/README.md#logical-fm-recovery)
+  separately from the configured-link refusal controls below.
 - [x] **ControlledNode adoption:** [both Node lifetimes](../../kuberic-node/src/dispatch.rs)
   use a single owner after fresh NodeUp. Run the
   [downstream acceptance gate](fube-node-compatibility.md#downstream-acceptance-gate)
@@ -264,15 +265,12 @@ The [configured barrier](fm-handover.md#configured-recovery-barrier) now
 leaves **all** participants on generation one when the Primary cannot
 connect, unlike the historical reproduction above.
 
-**Kuberic gate for R10:** repeat [upstream held-result replay](fm-handover.md#already-implemented-upstream)
-with two surviving voters and a replacement Pod on a new Node incarnation.
-Delay operator discovery independently of copy. Collect the result before
-and after confirmed predecessor closure in separate runs. The current
-fault checks held copy but does not establish that ordering. Both runs
-must allow negotiation without an unsolicited send. Require exact replay,
-one response, no second `BuildIdle`, one admission, promotion, acknowledged
-data and normal teardown. Incomplete copy must not be replayed as success.
-Keep the configured-link refusal as a control.
+**Logical profile:** the [KinD journeys](../../kuberic-kind-tests/README.md#logical-fm-recovery)
+release the original copy while disconnected or after successor discovery.
+Both require exact replay, one response, no second `BuildIdle`, one
+admission, promotion, acknowledged data and normal teardown. Incomplete
+copy must not be replayed as success. Keep the configured-link refusal
+as a control.
 
 ### Unsent configuration reply at handover
 

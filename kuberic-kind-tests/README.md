@@ -298,6 +298,29 @@ original loss and failed Pod with routing disabled. A direct write to the
 new Primary must now commit, read back and reach the surviving Secondary.
 This qualifies a **control-plane refusal with a live writer**, not recovery.
 
+## Logical FM recovery
+
+Use the isolated cluster above and run:
+
+```sh
+cargo test --locked -p kuberic-kind-tests --test kind logical_fm_ -- --ignored --test-threads=2
+```
+
+These journeys set `spec.logicalFm` on fresh disposable pairs. The same
+operator restart flags, Pod termination proof, parent decisions and routing
+checks apply. For held results the host kills the operator **before**
+releasing the original callback, rather than stopping it with its socket
+open. Require the logical owner to supersede exactly one matching result
+at the Primary and none on the other Nodes. Copy is released separately
+while disconnected and while negotiating the successor, with both
+generations still at one. Compare the application's `build_replica` count
+before and after takeover. A separate drained-build journey expects no
+supersession. Hold the final callback during removal, promotion and
+admission, and the replacement's role callback during activation. For
+admission and activation repeat under both the original and promoted Primary.
+
+The configured-link refusal journeys below remain separate negative controls.
+
 ## Restart during active copy
 
 `active_copy_fm_restart` uses the build-restart flag but expects a safe
