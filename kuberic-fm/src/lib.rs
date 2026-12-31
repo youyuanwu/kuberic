@@ -4,6 +4,7 @@ mod authority;
 mod config;
 mod listener;
 mod native;
+mod operations;
 mod pair;
 mod recovery;
 mod runtime;

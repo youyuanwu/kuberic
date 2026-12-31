@@ -245,7 +245,7 @@ need the same fix. Keep the refusal cases as negative controls.
 
 [The R10 pin](fm-handover.md#r10-recovery-contract) provides typed bindings,
 membership-aware replay, fenced replacement and attach-first startup.
-Migrate Kuberic's typed operations on configured links first.
+Both configured lifetimes now use [typed FM operations](../../kuberic-fm/src/operations.rs).
 Kuberic owns [participant readiness, LFUM confirmation and source identity](fm-handover.md#kuberic-integration).
 Follow the [acceptance order](fm-handover.md#acceptance-order) before opt-in.
 

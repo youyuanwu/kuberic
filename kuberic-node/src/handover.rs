@@ -763,10 +763,7 @@ impl ActivationDrain {
     }
 
     pub fn retry(&self, node: &ControlledNode, link: &Link, frame: &Incoming) -> bool {
-        if self.kind != ActionKind::ActivateReply
-            || link.remote() != &self.peer
-            || frame.action().as_deref() != Ok("Activate")
-        {
+        if self.kind != ActionKind::ActivateReply || link.remote() != &self.peer {
             return false;
         }
 
@@ -875,14 +872,17 @@ impl Handover {
         incoming: &Incoming,
         config: &Config,
     ) -> Result<Self> {
-        match (self, incoming.action()?.as_str()) {
-            (Self::Negotiating(replay), "GenerationProposal") => Ok(Self::Negotiating(*replay)),
-            (Self::Negotiating(replay), "GenerationUpdate")
-                if node.generation_state().proposed == config.generation()?.number =>
+        let proposal =
+            incoming.bootstrap_method() == Some(wire::BootstrapMethod::GenerationProposal);
+        match self {
+            Self::Negotiating(replay) if proposal => Ok(Self::Negotiating(*replay)),
+            Self::Negotiating(replay)
+                if incoming.is_generation_update()
+                    && node.generation_state().proposed == config.generation()?.number =>
             {
                 Ok(Self::Updated(*replay))
             }
-            (Self::Updated(replay), "GenerationProposal") => {
+            Self::Updated(replay) if proposal => {
                 let generation = config.generation()?.number;
                 let state = node.generation_state();
                 if node.fm_session().source != config.fm.identity.native()?
@@ -895,7 +895,7 @@ impl Handover {
                 }
                 Ok(Self::Probing(*replay))
             }
-            (Self::Replay(Replay::Build), "AddReplica") => {
+            Self::Replay(Replay::Build) => {
                 let (body, generation) = decode_add_replica(&incoming.message).map_err(err)?;
                 let snapshot = node.snapshot();
                 let state = snapshot.committed.ok_or("missing Primary")?;
@@ -922,10 +922,7 @@ impl Handover {
                 }
                 Ok(Self::Active)
             }
-            (
-                Self::Replay(kind @ (Replay::Configuration | Replay::Activation)),
-                "DoReconfiguration",
-            ) => {
+            Self::Replay(kind @ (Replay::Configuration | Replay::Activation)) => {
                 let (body, generation) =
                     decode_do_reconfiguration(&incoming.message).map_err(err)?;
                 let snapshot = node.snapshot();

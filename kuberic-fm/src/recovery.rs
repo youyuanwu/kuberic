@@ -6,6 +6,7 @@ use fubst::serde::ObjectArray;
 use tokio::net::TcpListener;
 
 use crate::{
+    operations::{Command, Delivery, Evidence},
     AcceptedIntent, AuthorityProjection, CompletedConfiguration, Config, Lifetime, PairReplacement,
     PairTermination, State,
 };
@@ -657,7 +658,7 @@ impl Recovery {
             .map(|_| self.build_replay(config, &inventories))
             .transpose()?;
         let request = if let Some(build) = &build {
-            add_replica_message(&build.request, &generation)?
+            Command::AddReplica(build.request.clone())
         } else {
             let request = &replay
                 .as_ref()
@@ -666,9 +667,11 @@ impl Recovery {
             if let Some(info) = activating {
                 self.validate_activation(config, primary_index, &info, request, resume_activation)?;
             }
-            do_reconfiguration_message(request, &generation)?
+            Command::DoReconfiguration(request.clone())
         };
-        primary.send(request).await.map_err(anyhow::Error::msg)?;
+        Delivery::new(primary_index, generation, request)?
+            .send(primary, None)
+            .await?;
         let incoming = primary
             .receive(wire::deadline())
             .await
@@ -678,14 +681,15 @@ impl Recovery {
             incoming.reply.is_none() && links.iter().flatten().all(Link::is_live),
             "lost a survivor before replay"
         );
+        let (evidence, _) = Evidence::receive(primary_index, primary, incoming).await?;
         if let Some(build) = build {
-            state.restored_build(self, descriptions, build, &incoming.message)
+            state.restored_build(self, descriptions, build, evidence)
         } else {
             state.restored_configuration(
                 self,
                 descriptions,
                 replay.context("missing configuration")?,
-                &incoming.message,
+                evidence,
             )
         }
     }

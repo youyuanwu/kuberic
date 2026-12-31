@@ -3,7 +3,7 @@ use fube_node::control::{
     controlled::{Admission, BindingId, ControlEvent},
     dispatch::{ActionKind, Destination, ManagerId},
 };
-use fube_ra::protocol::decode_activate;
+use fube_ra::protocol::{decode_activate, decode_add_replica, decode_get_lsn};
 use futures_util::FutureExt;
 use std::time::Duration;
 
@@ -331,19 +331,17 @@ impl Host {
             let Some(frame) = peer.incoming.take() else {
                 continue;
             };
-            let action = frame.action()?;
-            let generation = (action == "Activate").then(|| {
-                decode_activate(&frame.message)
-                    .ok()
-                    .map(|(_, header)| header.number.generation)
-            });
+            let generation = decode_activate(&frame.message)
+                .ok()
+                .map(|(_, header)| header.number.generation);
+            let get_lsn = generation.is_none() && decode_get_lsn(&frame.message).is_ok();
             match node.admit_peer(id, frame)? {
                 Admission::Retained(frame) => peer.incoming = Some(*frame),
                 Admission::Accepted => {
                     if let Some(generation) = generation {
                         self.activate_submissions = self.activate_submissions.saturating_add(1);
-                        self.last_activate_generation = generation;
-                    } else if action == "GetLSN" {
+                        self.last_activate_generation = Some(generation);
+                    } else if get_lsn {
                         self.get_lsn_submissions = self.get_lsn_submissions.saturating_add(1);
                     }
                 }
@@ -388,10 +386,13 @@ impl Host {
         let Some(frame) = &self.fm_incoming else {
             return Ok(());
         };
-        let action = frame.action()?;
-        if stopping && matches!(action.as_str(), "GenerationProposal" | "GenerationUpdate") {
+        if stopping
+            && (frame.bootstrap_method() == Some(wire::BootstrapMethod::GenerationProposal)
+                || frame.is_generation_update())
+        {
             return Ok(());
         }
+        let add_replica = decode_add_replica(&frame.message).is_ok();
         let frame = self.fm_incoming.take().expect("checked incoming FM frame");
         let transition = if self.handover.negotiating() {
             match self.handover.transition(node, &frame, &self.config) {
@@ -404,7 +405,7 @@ impl Host {
         match node.admit_fm(id, frame)? {
             Admission::Retained(frame) => self.fm_incoming = Some(*frame),
             Admission::Accepted => {
-                if action == "AddReplica" {
+                if add_replica {
                     self.add_replica_submissions = self.add_replica_submissions.saturating_add(1);
                 }
                 if let Some(next) = transition {

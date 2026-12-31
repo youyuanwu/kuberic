@@ -13,7 +13,7 @@ The pin alone does not enable logical Failover Manager (FM) recovery.
 
 | Capability | Boundary for Kuberic |
 |---|---|
-| [Typed operation tables][contract] generate one-way FM, RA and peer bindings. Bootstrap methods have explicit correlated codecs and handlers. | Reuse the native bodies, `furpc` and `fubst`. Migrating Kuberic's remaining string dispatch is downstream work. |
+| [Typed operation tables][contract] generate one-way FM, RA and peer bindings. Bootstrap methods have explicit correlated codecs and handlers. | Both configured lifetimes use [typed FM operations](../../kuberic-fm/src/operations.rs). The standalone byte-facing `State` API still decodes native action names for callers without a `Link`. |
 | [Logical FM routing][logical] owns the FM connection, reads, retries and closure. Local execution and eligible peer traffic can progress behind bounded, unsent FM work. | Select the profile at fresh attachment. The host supplies discovery and authority and still owns peer link input. Never run two effect consumers. |
 | [Exact replay][replay] can supersede one held successful build or final configuration result. | The host authorizes the held action on the candidate binding. The [core][supersede] requires the applied retry and its matching result. Reconnection, matching bytes or a write alone do not prove completion. |
 | [R10 replay after peer exit][exited] admits one fenced loss for a completed volatile 3/2 configuration. | Kuberic verifies physical exit and committed loss. An absent link alone is insufficient. |
@@ -139,10 +139,13 @@ checks or make source-IP selection a native RA rule.
 
 ### Acceptance order
 
-1. **Configured links first.** Migrate
-   [FM observation](../../kuberic-fm/src/state.rs#L1420-L1467) and Node
-   dispatch to available typed operations without losing source, generation,
-   bootstrap or exact-intent checks. Preserve both Node lifetimes.
+1. **Configured links (implemented).** The FM consumes link-bound `FmReport`
+   payloads and holds the original `NodeUp` reply through acceptance.
+   [FM observation](../../kuberic-fm/src/state.rs#L1441-L1492) checks source,
+   generation and bootstrap before decisions. Retries use `NodeClient` with
+   the frozen request and generation. [Node handover](../../kuberic-node/src/handover.rs#L869-L946)
+   uses typed bootstrap metadata and native request decoders for exact replay.
+   Both lifetimes still use the configured post-LFUM probe.
 2. **Logical profile on fresh disposable pairs only.** After readiness
    coordination, repeat healthy and drained replay,
    [held copy](validation.md#unsent-build-reply-at-handover) and

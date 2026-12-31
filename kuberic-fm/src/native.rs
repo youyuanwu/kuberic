@@ -2,7 +2,8 @@ use anyhow::{Context, Result};
 use tokio::sync::oneshot;
 
 use crate::{
-    AuthorityProjection, Config, ObservationProposal, OperationProposal, Outbound, Status,
+    operations::Delivery, AuthorityProjection, Config, ObservationProposal, OperationProposal,
+    Status,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -12,7 +13,7 @@ pub(crate) enum NativeDecision {
     Pair(crate::PairEvent, Option<Box<crate::RemovedPair>>),
     Operation(Box<OperationProposal>),
     Observation(ObservationProposal),
-    Retry(Outbound),
+    Retry(Delivery),
 }
 
 /// Frozen native work awaiting an external authority writer's acceptance.
@@ -156,6 +157,6 @@ impl NativeWork {
 }
 
 pub(crate) struct NativeOutcome {
-    pub outbound: Vec<Outbound>,
-    pub response: Option<furpc::Message>,
+    pub outbound: Vec<Delivery>,
+    pub response: Option<Delivery>,
 }
