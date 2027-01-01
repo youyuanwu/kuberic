@@ -175,16 +175,18 @@ These diagnostics are not a recovery store.
 ## Restart during Idle retirement
 
 Use `--experimental-idle-retirement-restart` with
-`--experimental-healthy-fm-restart` and the current generated CRD. This
-covers the first failed replacement after the Primary completed its native
-removal and drained the reply. With the failed Pod retained, the operator
-may have exited before or after committing `idleRemoved: true`.
+`--experimental-healthy-fm-restart` and the current generated CRD. The
+successor rechecks A.2's recorded physical exit and both live voters.
+The Primary must have drained its FM route and prove one of two cases:
 
-The successor rechecks the retained container exit, both live voters and
-the Primary's exact successful removal. It replays `RemoveReplica` in the
-new generation. Only the matching successful reply and parent status
-commit allow cleanup and allocation of A.3. Routing stays disabled until
-A.3 admission.
+- **Removal not started:** retirement is committed with `idleRemoved: false`.
+  The Primary retains the exact successful build, reports A.2 as a Ready
+  Idle and has no removal record. The successor sends the first `RemoveReplica`.
+- **Removal completed:** the Primary retains the exact request and successful
+  result. The successor replays it, whether or not `idleRemoved: true` committed.
+
+Only a matching successful reply in the new generation and a parent status
+commit permit cleanup. Routing stays disabled through A.3 admission.
 
 Before requesting Pod deletion, the operator rechecks the exact failed
 container and commits `failedReplacement.cleanupStarted: true`. The same
@@ -197,7 +199,7 @@ After vacancy, the successor can recover an empty slot, staged resources,
 or an allocated but unbound A.3. It preserves any issued A.3 identity.
 Once A.3 is bound, use the build or admission restart flag instead.
 
-An unfinished native removal, an undelivered reply, or a missing Pod
+An in-flight or failed native removal, an undelivered reply, or a missing Pod
 without a committed cleanup checkpoint remains unsupported.
 
 ## Restart before the admission status commit

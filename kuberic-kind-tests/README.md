@@ -131,6 +131,11 @@ before restarting, with an earlier replacement now serving as Primary.
 
 ## Restart during Idle retirement
 
+`before_idle_remove_fm_restart` holds the original operator after the
+retirement commit but before dispatch. The host verifies a successful
+Ready build, a drained FM route and no removal on the Primary. Test both
+an Add reply queued at the original FM and one it already accepted.
+
 `idle_retirement_fm_restart` exercises two restart points. After promotion,
 reject the status write accepting removal of a Ready Idle. With the original
 Primary, lose the Idle while its build reply is queued, then withhold Pod

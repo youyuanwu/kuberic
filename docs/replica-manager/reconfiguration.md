@@ -331,9 +331,9 @@ keep the original FM owner and interrupt repair before `admitRepair`.
 **Automatic retry.** Physical exit does not prove that the Primary retired
 its remote Idle. The [logical FM](failed-idle-retirement.md)
 must accept native removal and separately authorize A.3. A successor can
-[replay completed removal](failed-idle-retirement.md#fm-restart-during-retirement)
-while A.2 is retained, during checkpointed cleanup or after vacancy
-commits, before A.3 is bound.
+[start or replay removal](failed-idle-retirement.md#fm-restart-during-retirement)
+while A.2 is retained. Only completed removal can be replayed during
+checkpointed cleanup or after vacancy commits, before A.3 is bound.
 Neither A.2's loss nor A.3's build changes the two voters or their epoch.
 
 ### Completed build before admission

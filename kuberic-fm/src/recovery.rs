@@ -27,6 +27,34 @@ pub struct IdleRetirement {
 }
 
 impl IdleRetirement {
+    /// Before the first Remove, only the Primary can still report the dead
+    /// Idle. Its Ready descriptor must agree with any accepted Add reply.
+    pub fn unremoved_idle(&self, service: &Service, ready: &Replica) -> bool {
+        let Some(repair) = &self.before.repair else {
+            return false;
+        };
+        if self.vacated
+            || self.before.accepted.is_some()
+            || repair.idle_removed != Some(false)
+            || ready.replication_endpoint.is_empty()
+            || repair
+                .idle_ready_endpoint
+                .as_ref()
+                .is_some_and(|e| *e != ready.replication_endpoint)
+        {
+            return false;
+        }
+        let Ok(mut expected) = crate::state::repair_target(&self.assignment.replacement, service)
+        else {
+            return false;
+        };
+        expected.state = NativeReplicaState::Ready;
+        expected
+            .replication_endpoint
+            .clone_from(&ready.replication_endpoint);
+        *ready == expected
+    }
+
     /// A.3's identity may have committed before its Pod binding.
     pub(crate) fn reservation(&self) -> Option<&crate::ReplicaIdentity> {
         self.before
@@ -712,9 +740,17 @@ impl Recovery {
         let secondary = (0..3)
             .find(|i| *i != primary && *i != node)
             .context("missing Secondary")?;
+        let unremoved = self.retiring_idle().is_some_and(|idle| {
+            inventories.get(primary).is_some_and(|view| {
+                view.len() == 3
+                    && view
+                        .iter()
+                        .any(|replica| idle.unremoved_idle(&config.service.native(), replica))
+            })
+        });
         ensure!(
             inventories.len() == 3
-                && inventories[primary].len() == 2 + building
+                && inventories[primary].len() == 2 + building + usize::from(unremoved)
                 && inventories[secondary].len() == 2
                 && inventories[node].len() == building,
             "unexpected repair inventories"
@@ -916,6 +952,16 @@ impl Recovery {
         );
         let (evidence, _) = Evidence::receive(primary_index, primary, incoming).await?;
         if let Some(mut restored) = retiring {
+            if let Some(ready) = inventories[primary_index]
+                .iter()
+                .find(|r| r.current_role == NativeReplicaRole::Idle)
+            {
+                ensure!(
+                    matches!(evidence.report.as_ref(), crate::operations::Report::RemoveReplicaReply(reply)
+                    if crate::matches_idle_removal(&self.unit(config)?, ready, reply)),
+                    "removal reply changed the Ready Idle reported by the Primary"
+                );
+            }
             restored.accept_idle_replay(&evidence)?;
             Ok(restored)
         } else if let Some(build) = build {

@@ -145,6 +145,9 @@ The Kubernetes journeys use disposable pairs and logical routing throughout.
   They preserve all three current replicas, the Primary endpoint and
   acknowledged data across generation negotiation and require a new Service
   write. The A.3 case then promotes the rebuilt member in another repair.
+- [x] **FM restart before Idle removal:** [KinD](../../kuberic-kind-tests/README.md#restart-during-idle-retirement)
+  holds dispatch after the retirement commit. Require the original Ready
+  build, no previous removal and a successful successor-generation reply.
 - [x] **FM restart during Idle retirement:** [KinD](../../kuberic-kind-tests/README.md#restart-during-idle-retirement)
   interrupts the removal status write or holds cleanup of the failed Pod.
   Require exact successful native removal replay, unchanged voters and

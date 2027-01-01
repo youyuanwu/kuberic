@@ -430,7 +430,11 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                 "Idle loss changed membership or publication"
                             );
                             if let Some(cut) = retirement {
-                                let committed = cut != crate::IdleRestart::PendingRemoval;
+                                let committed = !matches!(
+                                    cut,
+                                    crate::IdleRestart::BeforeRemove
+                                        | crate::IdleRestart::PendingRemoval
+                                );
                                 let vacant = matches!(
                                     cut,
                                     crate::IdleRestart::Vacated | crate::IdleRestart::Reserved

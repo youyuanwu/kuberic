@@ -201,9 +201,15 @@ does not let the successor skip replay.
    Retain A.1's removal epoch and placement separately. Fence the old
    owner and disable routing before negotiating with B and C only.
 2. Both survivors must retain the removal of A.1 and the binding of A.2.
-   B must retain the exact `RemoveReplica` request, successful result and
-   a drained FM route. Both inventories must agree on just B and C at E.
-3. Replay the frozen InBuild or Ready request at B. Validate the new
+   Both inventories must agree on B and C at E. B's FM route must be drained.
+   If B retains a successful removal, require the exact original request
+   and no Idle in either inventory. If removal never started, require
+   `idleRemoved: false`, the exact completed build, no native removal record
+   and A.2 as a Ready Idle only in B's inventory. It is not a third voter.
+3. Send the frozen InBuild or Ready request at B. This is a first dispatch
+   or an exact duplicate, never a retry of a pending or failed RAP call.
+   Match the Dropped reply against the Ready endpoint if reported, even
+   if the old FM had not accepted the Add reply. Validate the new
    generation's reply through the normal Idle removal completion checks.
    Commit `idleRemoved: true` and return to `Restoring` before releasing
    A.2 or resuming interrupted cleanup. Commit vacancy only after both
@@ -216,9 +222,21 @@ the repair record through replay and require the same allocation when
 binding the staged resources. Never roll the record back to A.2 or issue
 A.4. The launch configuration still waits for the binding commit.
 
-This does not resume an unfinished native removal or adopt an unsent reply.
-The retained success check prevents a new removal from being started based
-only on the two-voter inventory.
+### Remaining fube boundary
+
+An in-flight removal must settle before [inventory readiness](../../fube/crates/libs/fube-node/src/control/controlled/bindings.rs#L333).
+If its successful reply remains queued after disconnect, R12 cannot
+supersede it. [Logical replay](../../fube/crates/libs/fube-node/src/control/controlled/logical/replay.rs)
+only allows a configuration result after peer exit, and the
+[exact retry check](../../fube/crates/libs/fube-node/src/control/controlled/incoming.rs#L162)
+does not match `RemoveReplica`.
+
+Supporting that case needs a typed `RemoveReplicaReply` matcher, original
+RAP removal completion and applied FM retry identities in the
+[Node](../../fube/crates/libs/fube-node/src/local.rs#L2937), and a grant for
+the exact closed Idle binding, not a dropped voter. Require the same
+successful result from the applied duplicate before [supersession](../../fube/crates/libs/fube-node/src/control/dispatch/core.rs#L153).
+Do not discard a queued result in Kuberic or retry uncertain delivery.
 
 ## Acceptance gates
 

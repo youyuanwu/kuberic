@@ -1040,6 +1040,16 @@ pub(crate) fn native_work_plan(observation: &Observation) -> Result<Option<Plan>
         return Ok(Some(Plan::Status(Box::new(status))));
     }
     let canonical = authority.projection();
+    #[cfg(feature = "kind-faults")]
+    if matches!(
+        proposal.pair_event(),
+        Some(kuberic_fm::PairEvent::RetireIdle { .. })
+    ) && canonical == proposal.after()
+        && std::env::var_os("KUBERIC_TEST_HOLD_BEFORE_REMOVE").is_some()
+    {
+        eprintln!("holding committed retirement before RemoveReplica");
+        return Ok(Some(Plan::Wait));
+    }
     let must_withdraw = observation.set.metadata.deletion_timestamp.is_some()
         || matches!(
             canonical.accepted,

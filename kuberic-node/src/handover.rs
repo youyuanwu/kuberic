@@ -103,6 +103,16 @@ fn completed_idle_removal(remote: &ra::RemoteIdle, request: &RemoveReplica) -> b
         })
 }
 
+fn unstarted_idle_removal(remote: &ra::RemoteIdle, request: &RemoveReplica) -> bool {
+    if remote.removal.is_some() || !remote.ready || remote.fm_operation.is_none() {
+        return false;
+    }
+    let mut add = request.clone();
+    add.replica.state = NativeReplicaState::InBuild;
+    add.replica.replication_endpoint.clear();
+    completed_build(remote, &add)
+}
+
 pub(super) fn success(body: &Configuration) -> ConfigurationReply {
     ConfigurationReply {
         unit: body.unit.clone(),
@@ -175,6 +185,7 @@ fn idle_replay_requires_a_completed_removal_of_the_exact_opened_idle() {
         }),
     };
     assert!(completed_idle_removal(&remote, &request));
+    assert!(!unstarted_idle_removal(&remote, &request));
     let mut changed = request.clone();
     changed.replica.state = NativeReplicaState::Ready;
     changed.replica.replication_endpoint = "opened".into();
@@ -182,6 +193,7 @@ fn idle_replay_requires_a_completed_removal_of_the_exact_opened_idle() {
     for result in [None, Some(-1)] {
         remote.removal.as_mut().unwrap().result = result;
         assert!(!completed_idle_removal(&remote, &request));
+        assert!(!unstarted_idle_removal(&remote, &request));
     }
     remote.removal.as_mut().unwrap().result = Some(0);
     remote.removal.as_mut().unwrap().replica.instance += 1;
@@ -219,12 +231,18 @@ fn build_replay_needs_the_exact_terminal_success_even_for_an_opened_idle() {
     for result in [None, Some(-1)] {
         remote.build.as_mut().unwrap().result = result;
         assert!(!completed_build(&remote, &request));
+        assert!(!unstarted_idle_removal(&remote, &request));
     }
     remote.build.as_mut().unwrap().result = Some(0);
     assert!(completed_build(&remote, &request));
+    assert!(unstarted_idle_removal(&remote, &request));
+    let mut ready = request.clone();
+    ready.replica = remote.add_reply().unwrap().replica;
+    assert!(unstarted_idle_removal(&remote, &ready));
     let mut changed = request.clone();
     changed.replica.instance += 1;
     assert!(!completed_build(&remote, &changed));
+    assert!(!unstarted_idle_removal(&remote, &changed));
     remote.reply.as_mut().unwrap().error = -1;
     assert!(!completed_build(&remote, &request));
     remote.reply = None;
@@ -741,8 +759,18 @@ impl Host {
                     let remote = state
                         .remote_idle(&request.replica.node)
                         .ok_or("missing retired Idle")?;
-                    if !state.fm_primary || !completed_idle_removal(remote, &request) {
-                        return Err("missing exact completed Idle removal".into());
+                    let unstarted = unstarted_idle_removal(remote, &request)
+                        && remote.add_reply().is_some_and(|reply| {
+                            retirement.unremoved_idle(&request.service, &reply.replica)
+                                && state.configuration.as_ref().is_some_and(|c| {
+                                    c.replicas.0.len() == 3 && c.replicas.0.contains(&reply.replica)
+                                })
+                        });
+                    if !state.fm_primary || !(completed_idle_removal(remote, &request) || unstarted)
+                    {
+                        return Err(
+                            "expected an exact completed removal or an untouched Ready Idle".into(),
+                        );
                     }
                 }
             }

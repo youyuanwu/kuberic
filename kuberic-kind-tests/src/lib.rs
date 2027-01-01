@@ -104,6 +104,7 @@ impl ConfigurationCut {
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IdleRestart {
     None,
+    BeforeRemove,
     PendingRemoval,
     Removed,
     PodFinalizer,
@@ -153,7 +154,8 @@ impl Scenario {
         match self {
             Self::RetryIdle {
                 restart:
-                    cut @ (IdleRestart::PendingRemoval
+                    cut @ (IdleRestart::BeforeRemove
+                    | IdleRestart::PendingRemoval
                     | IdleRestart::Removed
                     | IdleRestart::PodFinalizer
                     | IdleRestart::ConfigMapDeletion
@@ -211,7 +213,7 @@ impl Scenario {
         self.replays_admission()
             || self
                 .retirement_restart()
-                .is_some_and(|cut| cut != IdleRestart::Removed)
+                .is_some_and(|cut| !matches!(cut, IdleRestart::Removed | IdleRestart::BeforeRemove))
             || matches!(
                 self,
                 Self::PendingRemovalFmRestart
@@ -318,6 +320,10 @@ impl Scenario {
                 restart: IdleRestart::Admitted,
                 ..
             } => "retry-idle-fm-restart",
+            Self::RetryIdle {
+                restart: IdleRestart::BeforeRemove,
+                ..
+            } => "before-idle-remove-fm-restart",
             Self::RetryIdle {
                 restart: IdleRestart::PendingRemoval,
                 ..

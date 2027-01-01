@@ -424,6 +424,7 @@ impl Host {
                 Some(serde_json::json!({
                     "replica_id": request.replica.id, "replica_instance": request.replica.instance,
                     "epoch": request.unit.current, "result": build.result,
+                    "ready": remote.ready, "removal_started": remote.removal.is_some(),
                     "queued_replies": node.pending_fm_replies().filter(|item| {
                         reply.as_ref().is_some_and(|body| item.matches_add_replica(body))
                     }).count(),

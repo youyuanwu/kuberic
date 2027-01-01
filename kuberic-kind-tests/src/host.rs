@@ -744,17 +744,27 @@ impl Cluster {
                             && event["event"] == "restart_ready"
                             && restart.is_none()
                         {
-                            if scenario.holds_repair_commit()
-                                && !self
+                            let marker = if scenario.retirement_restart()
+                                == Some(IdleRestart::BeforeRemove)
+                            {
+                                Some("holding committed retirement before RemoveReplica")
+                            } else if scenario.holds_repair_commit() {
+                                Some("kuberic admission commit held")
+                            } else {
+                                None
+                            };
+                            if let Some(marker) = marker {
+                                if !self
                                     .kubectl(&[
                                         "-n",
                                         namespace,
                                         "logs",
                                         "deployment/kuberic-operator",
                                     ])?
-                                    .contains("kuberic admission commit held")
-                            {
-                                continue;
+                                    .contains(marker)
+                                {
+                                    continue;
+                                }
                             }
                             let cohort: kuberic_operator::FrozenCohort =
                                 serde_json::from_value(event["cohort"].clone())?;
@@ -1274,6 +1284,25 @@ impl Cluster {
                 status["logical_route"] == "Active",
                 "logical owner not active: {status}"
             );
+            if scenario.retirement_restart() == Some(IdleRestart::BeforeRemove)
+                && generation == 1
+                && index == usize::from(scenario.secondary_first())
+            {
+                let idle = &cohort.bindings[1 - index].pair.replica;
+                ensure!(
+                    status["fm_quiescent"] == true
+                        && status["remote_builds"]
+                            .as_array()
+                            .is_some_and(|builds| builds.iter().any(|b| b["replica_id"]
+                                == idle.replica_id
+                                && b["replica_instance"] == idle.replica_instance
+                                && b["result"] == 0
+                                && b["ready"] == true
+                                && b["removal_started"] == false
+                                && b["queued_replies"] == 0)),
+                    "missed the unremoved Ready Idle: {status}"
+                );
+            }
             if let Some(barrier) = scenario.promotion_barrier() {
                 let candidate = index == 0;
                 // A candidate waiting for a held GetLSNReply can retry the
@@ -2172,10 +2201,13 @@ fn scenario_resources(
             .context("missing operator")?;
         if scenario.repairs_pair() {
             if let Scenario::RetryIdle { cut, .. } = scenario {
-                deployment["spec"]["template"]["spec"]["containers"][0]["env"]
+                let env = deployment["spec"]["template"]["spec"]["containers"][0]["env"]
                     .as_array_mut()
-                    .context("operator environment")?
-                    .push(json!({"name":"KUBERIC_TEST_IDLE_HOLD","value":cut.argument()}));
+                    .context("operator environment")?;
+                env.push(json!({"name":"KUBERIC_TEST_IDLE_HOLD","value":cut.argument()}));
+                if scenario.retirement_restart() == Some(IdleRestart::BeforeRemove) {
+                    env.push(json!({"name":"KUBERIC_TEST_HOLD_BEFORE_REMOVE","value":"1"}));
+                }
             }
             deployment["spec"]["template"]["spec"]["containers"][0]["args"] = if scenario
                 .retirement_restart()

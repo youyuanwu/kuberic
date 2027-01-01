@@ -599,6 +599,22 @@ fn failed_idle_requires_exit_and_exact_primary_removal_before_one_new_assignment
                 .instance += 1;
             assert!(changed.validate(&config).is_err());
             let mut reply = decode_add_replica_reply(&add).unwrap().0;
+            let retirement = recovery.retiring_idle().unwrap();
+            let service = config.service.native();
+            assert!(retirement.unremoved_idle(&service, &reply.replica));
+            let mut stale = reply.replica.clone();
+            stale.node.instance -= 1;
+            assert!(!retirement.unremoved_idle(&service, &stale));
+            let mut wrong_endpoint = reply.replica.clone();
+            wrong_endpoint.replication_endpoint.clear();
+            assert!(!retirement.unremoved_idle(&service, &wrong_endpoint));
+            if cut == "ready" {
+                wrong_endpoint.replication_endpoint = "changed".into();
+                assert!(!retirement.unremoved_idle(&service, &wrong_endpoint));
+            }
+            let mut already_removed = retirement.clone();
+            already_removed.before.repair.as_mut().unwrap().idle_removed = Some(true);
+            assert!(!already_removed.unremoved_idle(&service, &reply.replica));
             assert_eq!(
                 request.replica,
                 if cut == "ready" {
