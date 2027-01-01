@@ -96,6 +96,7 @@ struct IdleLoss {
     started: Duration,
     termination: Option<PairTermination>,
     removed: bool,
+    reserved: Option<ReplicaIdentity>,
 }
 
 impl IdleLoss {
@@ -112,6 +113,7 @@ impl IdleLoss {
             started,
             termination: Some(idle.exit.clone()),
             removed,
+            reserved: idle.reservation().cloned(),
         })
     }
 }
@@ -959,10 +961,15 @@ impl State {
                     },
                     configuration_epoch: termination.configuration_epoch,
                 },
-                successor: replacement.map(|pair| ReplicaIdentity {
-                    replica_id: pair.replacement.replica_id,
-                    replica_instance: pair.replacement.replica_instance,
-                }),
+                successor: self
+                    .retiring_idle()
+                    .and_then(|loss| loss.reserved.clone())
+                    .or_else(|| {
+                        replacement.map(|pair| ReplicaIdentity {
+                            replica_id: pair.replacement.replica_id,
+                            replica_instance: pair.replacement.replica_instance,
+                        })
+                    }),
                 predecessor_deleted: false,
             })
         });
@@ -3246,6 +3253,7 @@ impl State {
             "only the first unadmitted repair build can be retired"
         );
         self.idle_loss = Some(IdleLoss {
+            reserved: None,
             original: pair.predecessor.clone(),
             target: repair
                 .built
@@ -3340,6 +3348,13 @@ impl State {
         let survivors =
             std::array::from_fn(|i| self.config.nodes[if i < node { i } else { i + 1 }].clone());
         let assignment = PairReplacement::allocate(predecessor, removal_epoch, survivors, ip)?;
+        if let Some(reserved) = self.retiring_idle().and_then(|loss| loss.reserved.as_ref()) {
+            ensure!(
+                assignment.replacement.replica_id == reserved.replica_id
+                    && assignment.replacement.replica_instance == reserved.replica_instance,
+                "retry changed its committed replica identity"
+            );
+        }
         ensure!(
             assignment.replacement.address != self.config.fm.address,
             "replacement collides with FM"

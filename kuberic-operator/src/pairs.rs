@@ -1,4 +1,5 @@
 use anyhow::{ensure, Context, Result};
+use k8s_openapi::api::core::v1::{ConfigMap, Pod};
 use kube::ResourceExt;
 use kuberic_fm::{PairEvent, PairReplacement, PairTermination, Phase};
 
@@ -97,6 +98,90 @@ pub(crate) fn failed_replacement(
         host_pid: exit.host_pid,
         application_pid: exit.application_pid,
     })
+}
+
+pub(crate) fn vacancy(
+    set: &crate::KubericSet,
+    cohort: &FrozenCohort,
+    index: usize,
+    pod: Option<&Pod>,
+    map: Option<&ConfigMap>,
+) -> Result<crate::PairExit> {
+    let status = set.status.as_ref().context("missing vacancy authority")?;
+    let exit = crate::processes::PodProcesses::vacated_exit(status)?;
+    let binding = &cohort.bindings[index];
+    ensure!(binding.pod_uid == exit.pod_uid, "foreign vacant slot");
+    let allocated = status
+        .native_authority
+        .as_ref()
+        .and_then(|a| a.repair.as_ref())
+        .and_then(|r| r.successor.as_ref())
+        .is_some_and(|s| s != &binding.pair.replica);
+    ensure!(
+        !allocated || pod.is_some(),
+        "allocated retry lost its staged Pod"
+    );
+    for object in pod
+        .map(|p| &p.metadata)
+        .into_iter()
+        .chain(map.map(|m| &m.metadata))
+    {
+        metadata(object, set, &cohort.allocation, false)?;
+        ensure!(
+            object
+                .annotations
+                .as_ref()
+                .and_then(|a| a.get(resources::REPLACES))
+                == Some(&exit.pod_uid),
+            "staged retry changed its predecessor"
+        );
+    }
+    if let Some(map) = map {
+        ensure!(
+            map.uid().is_some_and(|uid| uid != binding.config_map_uid)
+                && map.immutable != Some(true)
+                && map.data.as_ref().is_none_or(|d| d.is_empty())
+                && map.binary_data.as_ref().is_none_or(|d| d.is_empty()),
+            "retry configuration was published before binding"
+        );
+    }
+    if let Some(pod) = pod {
+        let uid = pod.uid().context("missing staged Pod UID")?;
+        ensure!(
+            map.is_some()
+                && uid != exit.pod_uid
+                && pod.finalizers().is_empty()
+                && pod.labels().get(resources::NODE_ID)
+                    == Some(&cohort.allocation.nodes[index].node_id)
+                && pod
+                    .labels()
+                    .get(resources::POD_UID)
+                    .is_none_or(|label| *label == uid)
+                && pod_spec_matches(
+                    pod.spec.as_ref().context("missing staged Pod spec")?,
+                    resources::pod(set, &cohort.allocation, index)?
+                        .spec
+                        .as_ref()
+                        .context("missing desired Pod spec")?
+                )
+                && pod.status.as_ref().is_none_or(|s| !matches!(
+                    s.phase.as_deref(),
+                    Some("Failed" | "Succeeded")
+                ) && s
+                    .container_statuses
+                    .as_ref()
+                    .is_none_or(|cs| cs.iter().all(|c| c.restart_count == 0)))
+                && (!allocated
+                    || (pod.labels().get(resources::POD_UID) == Some(&uid)
+                        && pod
+                            .status
+                            .as_ref()
+                            .and_then(|s| s.pod_ip.as_ref())
+                            .is_some())),
+            "invalid staged retry Pod"
+        );
+    }
+    Ok(exit)
 }
 
 pub(crate) fn plan(observation: &Observation, settings: &Settings) -> Result<Option<Plan>> {
@@ -311,14 +396,24 @@ pub(crate) fn plan(observation: &Observation, settings: &Settings) -> Result<Opt
         let replay = kuberic_api::restart_recovery(set)?;
         let terminated = replay.exited().context("missing retained removal")?;
         if let Some(work) = &report.native_work {
-            let confirmed = crate::processes::PodProcesses::confirmed_removal(
-                observation.pods[index]
-                    .as_ref()
-                    .context("missing retained Pod")?,
-                &cohort,
-                status,
-                terminated,
-            )?;
+            let confirmed = if replay.retiring_idle().is_some_and(|idle| idle.vacated) {
+                vacancy(
+                    set,
+                    &cohort,
+                    index,
+                    observation.pods[index].as_ref(),
+                    observation.config_maps[index].as_ref(),
+                )?
+            } else {
+                crate::processes::PodProcesses::confirmed_removal(
+                    observation.pods[index]
+                        .as_ref()
+                        .context("missing retained Pod")?,
+                    &cohort,
+                    status,
+                    terminated,
+                )?
+            };
             if let Some(idle) = replay.retiring_idle() {
                 let mut expected = idle.before.clone();
                 expected

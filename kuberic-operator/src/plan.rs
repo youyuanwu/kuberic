@@ -486,6 +486,16 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
         None
     };
     let removed = recovery.as_ref().and_then(kuberic_fm::Recovery::exited);
+    let vacant = recovery
+        .as_ref()
+        .and_then(kuberic_fm::Recovery::retiring_idle)
+        .filter(|idle| idle.vacated)
+        .and_then(|idle| {
+            allocation
+                .nodes
+                .iter()
+                .position(|n| n.node_id == idle.exit.placement.identity.id)
+        });
     if let Some(cohort) = &cohort {
         if let Some(nodes) = crate::teardown::process_nodes(observation, cohort)? {
             ensure!(
@@ -548,6 +558,20 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
     if let Some(cohort) = &cohort {
         ensure!(cohort.bindings.len() == 3, "incomplete frozen Pod bindings");
         for (index, binding) in cohort.bindings.iter().enumerate() {
+            if vacant == Some(index) {
+                let exit = crate::pairs::vacancy(
+                    set,
+                    cohort,
+                    index,
+                    observation.pods[index].as_ref(),
+                    observation.config_maps[index].as_ref(),
+                )?;
+                ensure!(
+                    observation.pair_exit.as_ref() == Some(&exit),
+                    "missing committed Idle exit"
+                );
+                continue;
+            }
             let pod = observation.pods[index]
                 .as_ref()
                 .context("original Pod is missing; replacement is unsupported")?;
@@ -587,14 +611,16 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
     if let Some(plan) = crate::access::provision(observation)? {
         return Ok(plan);
     }
-    if let Some(index) = observation.config_maps.iter().position(Option::is_none) {
-        return Ok(Plan::CreateConfigMap(index));
-    }
-    if observation.service.is_none() {
-        return Ok(Plan::CreateService);
-    }
-    if let Some(index) = observation.pods.iter().position(Option::is_none) {
-        return Ok(Plan::CreatePod(index));
+    if vacant.is_none() {
+        if let Some(index) = observation.config_maps.iter().position(Option::is_none) {
+            return Ok(Plan::CreateConfigMap(index));
+        }
+        if observation.service.is_none() {
+            return Ok(Plan::CreateService);
+        }
+        if let Some(index) = observation.pods.iter().position(Option::is_none) {
+            return Ok(Plan::CreatePod(index));
+        }
     }
     let Some(cohort) = cohort else {
         for (index, pod) in observation.pods.iter().enumerate() {
@@ -635,6 +661,9 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
         return Ok(Plan::Freeze(bindings));
     };
     for (index, pod) in observation.pods.iter().enumerate() {
+        if vacant == Some(index) {
+            continue;
+        }
         let pod = pod.as_ref().context("missing original Pod")?;
         if !pod
             .finalizers()
@@ -670,6 +699,9 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
                 "recovery requires a committed fenced successor"
             );
             for (index, map) in observation.config_maps.iter().enumerate() {
+                if vacant == Some(index) {
+                    continue;
+                }
                 ensure!(
                     resources::matches_config(
                         map.as_ref().context("missing survivor configuration")?,

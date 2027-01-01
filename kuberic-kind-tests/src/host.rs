@@ -377,9 +377,11 @@ impl Cluster {
     }
 
     fn hold_repair_commit(&self, namespace: &str, scenario: Scenario) -> Result<()> {
-        // Reject only the first owner's selected intent or membership CAS.
+        // Reject only the first owner's selected write.
         let cut = if scenario.retirement_restart() == Some(IdleRestart::PendingRemoval) {
             "has(object.status.nativeAuthority.repair) && object.status.nativeAuthority.repair != null && has(object.status.nativeAuthority.repair.idleRemoved) && object.status.nativeAuthority.repair.idleRemoved == true"
+        } else if scenario.retirement_restart() == Some(IdleRestart::Reserved) {
+            "has(object.status.bindings) && object.status.bindings != null && object.status.bindings.exists(b, b.pair.nodeInstance == 3)"
         } else if scenario == Scenario::PendingPromotionFmRestart {
             "object.status.configurationEpoch == 8589934595 && size(object.status.nativeAuthority.members) == 2"
         } else if scenario == Scenario::PendingRemovalFmRestart {
@@ -391,18 +393,31 @@ impl Cluster {
         } else {
             "object.status.configurationEpoch == 8589934596"
         };
+        let (rule, condition, expression) = if scenario.retirement_restart()
+            == Some(IdleRestart::Vacated)
+        {
+            (
+                json!({"apiGroups":[""],"apiVersions":["v1"],"operations":["CREATE"],"resources":["configmaps"]}),
+                format!(
+                    "request.namespace == '{namespace}' && object.metadata.name.endsWith('-i3')"
+                ),
+                "object.metadata.annotations['operator.kuberic.io/writer-generation'] != '1'"
+                    .to_string(),
+            )
+        } else {
+            (json!({"apiGroups":["operator.kuberic.io"],"apiVersions":["v1alpha2"],"operations":["UPDATE"],"resources":["kubericsets/status"]}),
+             format!("request.namespace == '{namespace}' && request.name == 'sample'"),
+             format!("!(has(object.status.configurationEpoch) && object.status.nativeAuthority.owner.generation == 1 && {cut})"))
+        };
         self.apply(&json!({
             "apiVersion":"admissionregistration.k8s.io/v1", "kind":"ValidatingAdmissionPolicy",
             "metadata":{"name":namespace},
             "spec":{
                 "failurePolicy":"Fail",
-                "matchConstraints":{"resourceRules":[{
-                    "apiGroups":["operator.kuberic.io"],"apiVersions":["v1alpha2"],
-                    "operations":["UPDATE"],"resources":["kubericsets/status"]
-                }]},
-                "matchConditions":[{"name":"test-set","expression":format!("request.namespace == '{namespace}' && request.name == 'sample'")}],
+                "matchConstraints":{"resourceRules":[rule]},
+                "matchConditions":[{"name":"test-set","expression":condition}],
                 "validations":[{
-                    "expression":format!("!(has(object.status.configurationEpoch) && object.status.nativeAuthority.owner.generation == 1 && {cut})"),
+                    "expression":expression,
                     "message":"kuberic admission commit held"
                 }]
             }

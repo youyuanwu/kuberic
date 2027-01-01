@@ -106,6 +106,8 @@ pub enum IdleRestart {
     None,
     PendingRemoval,
     Removed,
+    Vacated,
+    Reserved,
     Build,
     Admission,
     Admitted,
@@ -147,7 +149,11 @@ impl Scenario {
     fn retirement_restart(self) -> Option<IdleRestart> {
         match self {
             Self::RetryIdle {
-                restart: cut @ (IdleRestart::PendingRemoval | IdleRestart::Removed),
+                restart:
+                    cut @ (IdleRestart::PendingRemoval
+                    | IdleRestart::Removed
+                    | IdleRestart::Vacated
+                    | IdleRestart::Reserved),
                 ..
             } => Some(cut),
             _ => None,
@@ -201,7 +207,10 @@ impl Scenario {
                 self,
                 Self::PendingRemovalFmRestart
                     | Self::RetryIdle {
-                        restart: IdleRestart::PendingRemoval | IdleRestart::Build,
+                        restart: IdleRestart::PendingRemoval
+                            | IdleRestart::Vacated
+                            | IdleRestart::Reserved
+                            | IdleRestart::Build,
                         ..
                     }
                     | Self::PendingPromotionFmRestart
@@ -311,6 +320,14 @@ impl Scenario {
                 restart: IdleRestart::Removed,
                 ..
             } => "removed-idle-fm-restart",
+            Self::RetryIdle {
+                restart: IdleRestart::Vacated,
+                ..
+            } => "vacated-idle-fm-restart",
+            Self::RetryIdle {
+                restart: IdleRestart::Reserved,
+                ..
+            } => "reserved-retry-fm-restart",
             Self::RetryIdle {
                 restart: IdleRestart::Build,
                 ..

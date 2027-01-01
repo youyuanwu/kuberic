@@ -211,7 +211,11 @@ impl Operator {
         });
         if let Some(status) = recovery.filter(|s| {
             s.pair_retirement.as_ref().is_some_and(|r| !r.vacated)
-                || s.failed_replacement.as_ref().is_some_and(|f| !f.vacated)
+                || s.failed_replacement.as_ref().is_some_and(|f| {
+                    s.bindings
+                        .as_ref()
+                        .is_some_and(|bindings| bindings.contains(&f.binding))
+                })
         }) {
             processes.retain_container(status)?;
         }

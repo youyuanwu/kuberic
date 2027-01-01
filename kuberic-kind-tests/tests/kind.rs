@@ -76,6 +76,32 @@ fn idle_retirement_fm_restart_after_removal_commit() {
 
 #[test]
 #[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn vacant_idle_fm_restart_before_creating_retry_resources() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RetryIdle {
+            cut: IdleCut::Ready,
+            promoted: false,
+            restart: IdleRestart::Vacated,
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn vacant_idle_fm_restart_after_reserving_retry_before_binding() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RetryIdle {
+            cut: IdleCut::Queued,
+            promoted: true,
+            restart: IdleRestart::Reserved,
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
 fn retried_idle_fm_restart_replays_build_without_recopying() {
     Cluster::from_env()
         .unwrap()

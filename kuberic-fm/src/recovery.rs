@@ -23,9 +23,20 @@ pub struct IdleRetirement {
     pub assignment: PairReplacement,
     pub exit: PairTermination,
     pub before: AuthorityProjection,
+    pub vacated: bool,
 }
 
 impl IdleRetirement {
+    /// A.3's identity may have committed before its Pod binding.
+    pub(crate) fn reservation(&self) -> Option<&crate::ReplicaIdentity> {
+        self.before
+            .repair
+            .as_ref()?
+            .successor
+            .as_ref()
+            .filter(|s| s.replica_id != self.exit.placement.replica_id)
+    }
+
     pub fn request(&self, unit: FailoverUnit, service: Service) -> Result<RemoveReplica> {
         let repair = self
             .before
@@ -87,11 +98,8 @@ impl IdleRetirement {
                 && repair.predecessor.identity.replica_id == old.placement.replica_id
                 && repair.predecessor.identity.replica_instance == old.placement.replica_instance
                 && !repair.predecessor_deleted
-                && repair
-                    .successor
-                    .as_ref()
-                    .is_some_and(|s| s.replica_id == bound.replica_id
-                        && s.replica_instance == bound.replica_instance)
+                && (!self.vacated || repair.idle_removed == Some(true))
+                && repair.successor.is_some()
                 && self.exit.deployment == old.deployment
                 && self.exit.partition == old.partition
                 && self.exit.configuration_epoch == self.assignment.removal_epoch
@@ -103,11 +111,25 @@ impl IdleRetirement {
         );
         if recovery.retiring_idle().is_some() {
             ensure!(bound == idle, "retirement changed the failed Idle binding");
+            if let Some(reserved) = self.reservation() {
+                ensure!(
+                    self.vacated
+                        && *reserved
+                            == crate::next_replica_identity(
+                                config
+                                    .nodes
+                                    .iter()
+                                    .map(|n| (n.replica_id, n.replica_instance))
+                            )?,
+                    "invalid unbound retry reservation"
+                );
+                return Ok(());
+            }
         } else {
             let retry = self.retry_assignment(bound.clone());
             retry.validate_for(&config.deployment, &config.partition, true)?;
             ensure!(
-                repair.idle_removed == Some(true)
+                self.vacated
                     && recovery
                         .pending_build
                         .as_deref()
@@ -115,6 +137,14 @@ impl IdleRetirement {
                 "retry changed the removed voter or skipped Idle retirement"
             );
         }
+        ensure!(
+            repair
+                .successor
+                .as_ref()
+                .is_some_and(|s| s.replica_id == bound.replica_id
+                    && s.replica_instance == bound.replica_instance),
+            "changed repair successor"
+        );
         Ok(())
     }
 }

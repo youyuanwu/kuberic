@@ -332,7 +332,7 @@ keep the original FM owner and interrupt repair before `admitRepair`.
 its remote Idle. The [logical FM](failed-idle-retirement.md)
 must accept native removal and separately authorize A.3. A successor can
 [replay completed removal](failed-idle-retirement.md#fm-restart-during-retirement)
-before A.2 cleanup.
+while A.2 is retained or after vacancy commits, before A.3 is bound.
 Neither A.2's loss nor A.3's build changes the two voters or their epoch.
 
 ### Completed build before admission

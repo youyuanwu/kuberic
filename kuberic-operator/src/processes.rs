@@ -136,6 +136,41 @@ impl PairTracker {
 }
 
 impl PodProcesses {
+    /// Only the committed exit, native removal and vacancy together survive
+    /// deletion of the failed Pod. Absence is not termination evidence.
+    pub(crate) fn vacated_exit(status: &crate::KubericSetStatus) -> Result<PairExit> {
+        let failed = status
+            .failed_replacement
+            .as_ref()
+            .context("missing failed Idle")?;
+        let cohort = status.cohort().context("missing failed Idle bindings")?;
+        let index = cohort
+            .bindings
+            .iter()
+            .position(|b| b == &failed.binding)
+            .context("failed Idle was already rebound")?;
+        let repair = status
+            .native_authority
+            .as_ref()
+            .and_then(|a| a.repair.as_ref())
+            .context("missing Idle retirement")?;
+        ensure!(
+            failed.vacated
+                && repair.idle_removed == Some(true)
+                && repair.node_id == cohort.allocation.nodes[index].node_id
+                && status.configuration_epoch == Some(failed.removal_epoch)
+                && !failed.container_id.is_empty(),
+            "unconfirmed Idle vacancy"
+        );
+        Ok(PairExit {
+            pod_uid: failed.binding.pod_uid.clone(),
+            placement: cohort.fm_config()?.nodes[index].clone(),
+            container_id: Some(failed.container_id.clone()),
+            host_pid: failed.host_pid,
+            application_pid: failed.application_pid,
+        })
+    }
+
     pub fn new(client: Client, namespace: &str) -> Self {
         Self {
             admission: BackendAdmission::default(),
@@ -166,6 +201,14 @@ impl PodProcesses {
     }
 
     pub(crate) fn retain_container(&mut self, status: &crate::KubericSetStatus) -> Result<()> {
+        if status
+            .failed_replacement
+            .as_ref()
+            .is_some_and(|f| f.vacated)
+        {
+            self.pairs.get_mut().exit = Some(Self::vacated_exit(status)?);
+            return Ok(());
+        }
         let (binding, id) = Self::retained_container(status)?;
         self.pairs
             .get_mut()
@@ -668,21 +711,101 @@ mod tests {
         }
     }
 
+    fn retiring_set(victim: usize) -> crate::KubericSet {
+        let mut set = bound_replacement(victim);
+        let status = set.status.as_mut().unwrap();
+        let native = status.native_authority.as_mut().unwrap();
+        native.repair.as_mut().unwrap().idle_removed = Some(false);
+        status.failed_replacement = Some(Box::new(kuberic_api::FailedReplacement {
+            vacated: false,
+            binding: status.bindings.as_ref().unwrap()[victim].clone(),
+            removal_epoch: status.configuration_epoch.unwrap(),
+            container_id: "containerd://idle".into(),
+            host_pid: 20,
+            application_pid: 24,
+        }));
+        set
+    }
+
+    #[test]
+    fn vacant_idle_restart_distinguishes_staging_from_a_committed_reservation() {
+        let mut set = retiring_set(0);
+        let status = set.status.as_mut().unwrap();
+        status.failed_replacement.as_mut().unwrap().vacated = true;
+        status
+            .native_authority
+            .as_mut()
+            .unwrap()
+            .repair
+            .as_mut()
+            .unwrap()
+            .idle_removed = Some(true);
+        let cohort = status.cohort().unwrap();
+        let mut map = resources::config_map(&set, &cohort.allocation, 0).unwrap();
+        map.metadata.uid = Some("retry-map".into());
+        let mut pod = resources::pod(&set, &cohort.allocation, 0).unwrap();
+        pod.metadata.uid = Some("retry-pod".into());
+        let vacancy = |set: &crate::KubericSet,
+                       pod: Option<&Pod>,
+                       map: Option<&k8s_openapi::api::core::v1::ConfigMap>| {
+            crate::pairs::vacancy(set, &cohort, 0, pod, map)
+        };
+        let replay = kuberic_api::restart_recovery(&set).unwrap();
+        assert_eq!(
+            vacancy(&set, None, None).unwrap().placement,
+            replay.exited().unwrap().placement
+        );
+        vacancy(&set, None, Some(&map)).unwrap();
+        vacancy(&set, Some(&pod), Some(&map)).unwrap();
+        let status = set.status.as_mut().unwrap();
+        status
+            .native_authority
+            .as_mut()
+            .unwrap()
+            .repair
+            .as_mut()
+            .unwrap()
+            .successor = Some(crate::NativeReplicaIdentity {
+            replica_id: 32,
+            replica_instance: 32,
+        });
+        let replay = kuberic_api::restart_recovery(&set).unwrap();
+        assert!(replay.retiring_idle().unwrap().vacated);
+        assert!(replay.pending_build.is_none());
+        assert!(vacancy(&set, None, None).is_err());
+        assert!(vacancy(&set, Some(&pod), Some(&map)).is_err());
+        pod.labels_mut()
+            .insert(resources::POD_UID.into(), "retry-pod".into());
+        pod.status = Some(serde_json::from_value(serde_json::json!({"podIP":"10.0.1.5"})).unwrap());
+        vacancy(&set, Some(&pod), Some(&map)).unwrap();
+        for fault in 0..5 {
+            let mut pod = pod.clone();
+            let mut map = map.clone();
+            match fault {
+                0 => pod.metadata.uid = Some(cohort.bindings[0].pod_uid.clone()),
+                1 => map.metadata.uid = Some(cohort.bindings[0].config_map_uid.clone()),
+                2 => map.immutable = Some(true),
+                3 => {
+                    map.data
+                        .as_mut()
+                        .unwrap()
+                        .insert("node.json".into(), "{}".into());
+                }
+                _ => {
+                    pod.annotations_mut().remove(resources::REPLACES);
+                }
+            }
+            assert!(
+                vacancy(&set, Some(&pod), Some(&map)).is_err(),
+                "fault {fault}"
+            );
+        }
+    }
+
     #[test]
     fn second_binding_requires_the_first_idle_exit_removal_and_vacancy() {
         for victim in [0, 1] {
-            let mut set = bound_replacement(victim);
-            let status = set.status.as_mut().unwrap();
-            let native = status.native_authority.as_mut().unwrap();
-            native.repair.as_mut().unwrap().idle_removed = Some(false);
-            status.failed_replacement = Some(Box::new(kuberic_api::FailedReplacement {
-                vacated: false,
-                binding: status.bindings.as_ref().unwrap()[victim].clone(),
-                removal_epoch: status.configuration_epoch.unwrap(),
-                container_id: "containerd://idle".into(),
-                host_pid: 20,
-                application_pid: 24,
-            }));
+            let mut set = retiring_set(victim);
             let before = kuberic_api::validate_authority(&set).unwrap();
             for removed in [false, true] {
                 let mut retained = set.clone();
@@ -717,7 +840,10 @@ mod tests {
                         .as_mut()
                         .unwrap();
                     match fault {
-                        0 => failed.vacated = true,
+                        0 => {
+                            failed.vacated = true;
+                            repair.idle_removed = Some(false);
+                        }
                         1 => failed.container_id = "containerd://original".into(),
                         2 => repair.idle_ready_endpoint = Some(String::new()),
                         3 => status.pair_retirement.as_mut().unwrap().removal_replay = None,

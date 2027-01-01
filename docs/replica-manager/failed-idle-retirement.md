@@ -187,12 +187,14 @@ without invalidating the survivor sessions. Disabled routing is not a writer fen
 ## FM restart during retirement
 
 The [retirement restart flag](../../kuberic-operator/README.md#restart-during-idle-retirement)
-allows one successor when A.2 is still bound and its failed Pod is retained.
+allows one successor while the binding still names A.2.
 `idleRemoved: false` is not proof of native completion. Conversely, `true`
 does not let the successor skip replay.
 
 1. Recheck the kubelet termination and supervisor PIDs against A.2, not
-   A.1. Retain A.1's removal epoch and placement separately. Fence the old
+   A.1. After committed cleanup, require the retained physical receipt,
+   `idleRemoved: true` and `failedReplacement.vacated: true` instead.
+   Retain A.1's removal epoch and placement separately. Fence the old
    owner and disable routing before negotiating with B and C only.
 2. Both survivors must retain the removal of A.1 and the binding of A.2.
    B must retain the exact `RemoveReplica` request, successful result and
@@ -201,6 +203,13 @@ does not let the successor skip replay.
    generation's reply through the normal Idle removal completion checks.
    Commit `idleRemoved: true` and return to `Restoring` before releasing
    A.2. No voter removal or second election is involved.
+
+After vacancy, validate any staged Pod and empty ConfigMap against the
+parent and the `replaces` annotation for A.2. Neither participates in
+replay. If the A.3 allocation already committed, keep that identity in
+the repair record through replay and require the same allocation when
+binding the staged resources. Never roll the record back to A.2 or issue
+A.4. The launch configuration still waits for the binding commit.
 
 This does not resume an unfinished native removal or adopt an unsent reply.
 The retained success check prevents a new removal from being started based

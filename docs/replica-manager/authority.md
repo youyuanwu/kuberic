@@ -53,7 +53,10 @@ field to `true` before cleanup can mark `failedReplacement.vacated`.
 Only then can the FM allocate the next identity and bind new resource
 UIDs. A.1 and A.2 evidence stays until A.3 admission commits. The
 [retirement takeover](failed-idle-retirement.md#fm-restart-during-retirement)
-requires the retained A.2 Pod and the Primary's completed native removal.
+requires the Primary's completed native removal and either the retained
+A.2 Pod or the committed exit, removal and vacancy records. A missing Pod
+alone never proves cleanup. A.3's replica identity may already be reserved
+while the binding still describes A.2.
 
 ## Proposed durable state
 

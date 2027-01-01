@@ -177,17 +177,23 @@ These diagnostics are not a recovery store.
 Use `--experimental-idle-retirement-restart` with
 `--experimental-healthy-fm-restart` and the current generated CRD. This
 covers the first failed replacement after the Primary completed its native
-removal and drained the reply, **before the failed Pod is deleted**.
-The operator may have exited before or after committing `idleRemoved: true`.
+removal and drained the reply. With the failed Pod retained, the operator
+may have exited before or after committing `idleRemoved: true`.
 
 The successor rechecks the retained container exit, both live voters and
 the Primary's exact successful removal. It replays `RemoveReplica` in the
 new generation. Only the matching successful reply and parent status
 commit allow cleanup and allocation of A.3. Routing stays disabled until
-A.3 admission. A pending or failed native removal, an undelivered reply,
-missing exit evidence, or an already vacated failed Pod is not covered by
-this flag. Once A.3 is bound, use the build or admission restart flag
-instead. No restart is supported between A.2 cleanup and A.3 binding.
+A.3 admission.
+
+After cleanup, both `idleRemoved: true` and `failedReplacement.vacated: true`
+must be committed. The same flag covers an empty slot, staged resources,
+or an allocated but unbound A.3. The successor still requires native replay
+and preserves any issued A.3 identity. Once A.3 is bound, use the build
+or admission restart flag instead.
+
+An unfinished native removal, an undelivered reply, or a missing Pod
+without a committed vacancy remains unsupported.
 
 ## Restart before the admission status commit
 

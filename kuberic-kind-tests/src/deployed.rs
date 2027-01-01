@@ -385,6 +385,7 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                 let mut removed_idle = false;
                 let retirement = scenario.retirement_restart().filter(|_| cycle == 0);
                 let mut retirement_held = false;
+                let mut staged = None;
                 let mut loss: Option<kuberic_operator::KubericSetStatus> = None;
                 let mut removal_committed = false;
                 let mut admission: Option<kuberic_operator::KubericSetStatus> = None;
@@ -429,15 +430,26 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                 "Idle loss changed membership or publication"
                             );
                             if let Some(cut) = retirement {
-                                let committed = cut == crate::IdleRestart::Removed;
+                                let committed = cut != crate::IdleRestart::PendingRemoval;
+                                let vacant = matches!(
+                                    cut,
+                                    crate::IdleRestart::Vacated | crate::IdleRestart::Reserved
+                                );
+                                let reserved = cut == crate::IdleRestart::Reserved;
                                 let repair = native
                                     .repair
                                     .as_ref()
                                     .context("missing failed Idle repair")?;
-                                if !retirement_held && repair.idle_removed == Some(committed) {
+                                if !retirement_held
+                                    && repair.idle_removed == Some(committed)
+                                    && failed.vacated == vacant
+                                    && (repair.successor.as_ref()
+                                        != Some(&failed.binding.pair.replica))
+                                        == reserved
+                                {
                                     ensure!(
                                         &native.owner == owner
-                                            && !failed.vacated
+                                            && binding == &failed.binding
                                             && repair.idle_ready_endpoint.is_some()
                                                 == matches!(
                                                     scenario,
@@ -449,8 +461,40 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                             && kuberic_api::restart_recovery(&current)?
                                                 .retiring_idle()
                                                 .is_some(),
-                                        "missed retained failed Idle"
+                                        "missed failed Idle restart point"
                                     );
+                                    if vacant {
+                                        let slot = &cohort.allocation.nodes[victim];
+                                        let pod =
+                                            Api::<Pod>::namespaced(client.clone(), &namespace)
+                                                .get_opt(&slot.pod_name)
+                                                .await?;
+                                        let map = Api::<ConfigMap>::namespaced(
+                                            client.clone(),
+                                            &namespace,
+                                        )
+                                        .get_opt(&format!("{}-i3", slot.config_map_name))
+                                        .await?;
+                                        if reserved {
+                                            let pod = pod.context("missing staged Pod")?;
+                                            let map = map.context("missing staged map")?;
+                                            ensure!(
+                                                map.data.as_ref().is_none_or(|d| d.is_empty())
+                                                    && map.immutable != Some(true),
+                                                "A.3 launched before binding"
+                                            );
+                                            staged = Some((
+                                                pod.uid(),
+                                                map.uid(),
+                                                repair.successor.clone(),
+                                            ));
+                                        } else {
+                                            ensure!(
+                                                pod.is_none() && map.is_none(),
+                                                "missed empty slot"
+                                            );
+                                        }
+                                    }
                                     println!(
                                         "{}",
                                         serde_json::json!({"event":"restart_ready", "cohort":current_cohort, "set_uid":uid})
@@ -849,6 +893,14 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                 let new = &next.bindings[victim];
                 if retry_idle && cycle == 0 {
                     let idle = idle.context("missing A.2")?;
+                    if let Some((pod, map, replica)) = staged {
+                        ensure!(
+                            pod.as_ref() == Some(&new.pod_uid)
+                                && map.as_ref() == Some(&new.config_map_uid)
+                                && replica.as_ref() == Some(&new.pair.replica),
+                            "recovery replaced the staged A.3 reservation"
+                        );
+                    }
                     ensure!(
                         removed_idle
                             && (retirement.is_none()

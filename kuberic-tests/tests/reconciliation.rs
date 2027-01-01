@@ -574,6 +574,7 @@ fn failed_idle_requires_exit_and_exact_primary_removal_before_one_new_assignment
             let request = decode_remove_replica(&remove.message).unwrap().0;
             let mut recovery = stable_recovery(&state);
             let retirement = kuberic_fm::IdleRetirement {
+                vacated: false,
                 assignment: state.status().pair_replacement.unwrap(),
                 exit: idle.clone(),
                 before: state.authority_projection(),
@@ -649,6 +650,10 @@ fn failed_idle_requires_exit_and_exact_primary_removal_before_one_new_assignment
                 )
                 .is_err());
             state.accept_native_proposal(accepted, now).unwrap();
+            let history = recovery.idle_retirement.as_mut().unwrap();
+            history.before = state.authority_projection();
+            history.vacated = true;
+            recovery.validate(&config).unwrap();
             state.begin_pair_repair(idle.clone(), epoch).unwrap();
             let assignment = state.status().pair_replacement.unwrap();
             assert!(assignment
@@ -657,8 +662,30 @@ fn failed_idle_requires_exit_and_exact_primary_removal_before_one_new_assignment
             assignment
                 .validate_for(&config.deployment, &config.partition, true)
                 .unwrap();
-            recovery.pending_build = Some(Box::new(assignment.clone()));
             recovery.idle_retirement.as_mut().unwrap().before = state.authority_projection();
+            // A.3 is reserved but the current binding and peer evidence still name A.2.
+            recovery.validate(&config).unwrap();
+            assert_eq!(recovery.exited(), Some(&idle));
+            let mut skipped = recovery.clone();
+            let reservation = skipped.idle_retirement.as_mut().unwrap();
+            reservation.vacated = false;
+            assert!(skipped.validate(&config).is_err());
+            let mut skipped = recovery.clone();
+            let reservation = skipped
+                .idle_retirement
+                .as_mut()
+                .unwrap()
+                .before
+                .repair
+                .as_mut()
+                .unwrap()
+                .successor
+                .as_mut()
+                .unwrap();
+            reservation.replica_id += 1;
+            reservation.replica_instance += 1;
+            assert!(skipped.validate(&config).is_err());
+            recovery.pending_build = Some(Box::new(assignment.clone()));
             assert_eq!(recovery.removed_voter(), Some(&original));
             assert_eq!(recovery.exited(), None);
             config.nodes[victim] = assignment.replacement;

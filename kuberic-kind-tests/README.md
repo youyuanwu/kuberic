@@ -138,6 +138,11 @@ deletion after native removal commits. Both cases restart the operator with
 the failed Pod retained, require the same two survivor processes, admit A.3
 and then promote it after another Primary failure.
 
+`vacant_idle_fm_restart` blocks either creation of A.3's ConfigMap after
+committed cleanup or publication of its binding after allocation. Recovery
+must preserve both voters and any staged Pod UID, ConfigMap UID and replica
+identity. The failed A.2 Pod is no longer available in either case.
+
 `retried_idle_fm_restart` interrupts the next stage with A.3 bound. With the
 original Primary, withhold the admission intent after copy. With a promoted
 Primary, withhold the three-voter status write after native admission.

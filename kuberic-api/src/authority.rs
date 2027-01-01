@@ -93,9 +93,8 @@ pub fn restart_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
                 previous.bindings[index] = retired.predecessor.clone();
                 let first = if let Some(failed) = &status.failed_replacement {
                     ensure!(
-                        failed.vacated == (failed.binding != cohort.bindings[index])
-                            && repair.idle_removed.is_some(),
-                        "failed Idle must be retained or replaced by a bound retry"
+                        repair.idle_removed.is_some(),
+                        "failed Idle requires an accepted retirement"
                     );
                     let mut issued = cohort.clone();
                     issued.bindings[index] = failed.binding.clone();
@@ -120,6 +119,7 @@ pub fn restart_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
                 };
                 if let Some(failed) = &status.failed_replacement {
                     let idle = kuberic_fm::IdleRetirement {
+                        vacated: failed.vacated,
                         exit: kuberic_fm::PairTermination {
                             deployment: config.deployment.clone(),
                             partition: config.partition.clone(),
@@ -131,7 +131,7 @@ pub fn restart_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
                         assignment,
                         before: projection.clone(),
                     };
-                    if failed.vacated && intent.is_none() {
+                    if failed.binding != cohort.bindings[index] && intent.is_none() {
                         pending_build =
                             Some(Box::new(idle.retry_assignment(config.nodes[index].clone())));
                     }
@@ -694,7 +694,7 @@ fn validate_pairs(
         let idle = &failed.binding.pair;
         let successor = successor_of(&authority.owner, &cohort.allocation.fm);
         let retained = successor && !failed.vacated && !rebound;
-        let recovering = (retained || (successor && failed.vacated && rebound))
+        let recovering = successor
             && matches!(
                 status.phase,
                 crate::ControllerPhase::Configuring | crate::ControllerPhase::Recovering
