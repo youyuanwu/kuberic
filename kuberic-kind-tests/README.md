@@ -25,7 +25,10 @@ the image once per test executable. No manual application prebuild is required.
 It runs at most two journeys at a time. All namespaces share one control
 plane. During active copy the host must inspect Pods, restart the operator
 and release the stream within the data engine's eight-second callback
-budget, even though the fixture's outer guard allows 30 seconds.
+budget, even though the fixture's outer guard allows 30 seconds. Inspect
+the original Pods and verify the operator process concurrently. The
+negotiating-copy case uses one in-Pod command to wait for the successor
+route and release the original stream while both generations are still one.
 Nested Cargo builds use `target/kind-fixtures`, or `$CARGO_TARGET_DIR/kind-fixtures`
 when an explicit target directory is set, separate from the outer test
 runner's lock. Image staging uses that same target root. Only staged executables and sample manifests enter Docker's
@@ -403,8 +406,9 @@ write on the Primary, with no build traffic on either other Node.
 
 `activation_fm_restart` holds the Primary's copy-state stream just long
 enough to arm the new Idle's `local-secondary-role` barrier. After copy
-finishes, the host requires `admitRepair`, a held application callback,
-one acknowledgement at the Primary and a completed surviving Secondary.
+finishes, the host requires `admitRepair`, a held application callback
+with matching Node status, one acknowledgement at the quiescent Primary
+and a completed surviving Secondary.
 It kills the operator, waits for the Primary's successor connection and
 disabled client routing, verifies generation one, then releases the callback.
 

@@ -883,7 +883,9 @@ The [move-forward proposal](move-forward-proposal.md) sequences Kuberic-owned
 FM policy and durable reconciliation, treating these upstream contracts as
 explicit recovery gates rather than adopting fube's local FM manager.
 
-The current fube pin is `7098c33e1ab79c9a24f1bc47e78aed062518346f`.
+The [current fube pin](replica-manager/fube-node-compatibility.md) includes
+[failed repair Idle retirement](replica-manager/failed-idle-retirement.md)
+without enabling a second allocation in Kuberic.
 It includes [logical FM recovery after peer exit](replica-manager/fm-handover.md)
 as a separate, opt-in profile. Kuberic still uses the configured profile,
 which retains the authority extension in section 5.1 and provides

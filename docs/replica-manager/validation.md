@@ -96,7 +96,7 @@ does not exercise this case.
 These are integration gaps relative to the proposed profile, not regressions
 in the current fixed-Node profile or evidence that an RA store is required.
 
-- [x] **ControlledNode API availability:** [fube `7098c33`](fube-node-compatibility.md#what-the-new-pin-covers)
+- [x] **ControlledNode API availability:** [the current pin](fube-node-compatibility.md#what-the-new-pin-covers)
   provides lifecycle observations, typed executor close, exact FM reply
   matching and an irreversible local failure fence.
 - [x] **LogicalNode API availability:** [R10](fm-handover.md#r10-recovery-contract)
@@ -139,6 +139,12 @@ in the current fixed-Node profile or evidence that an RA store is required.
   the two voters, assignment and failed resources with routing disabled. Check the original
   survivors after the copy callback deadline. The [FM state test](../../kuberic-tests/tests/reconciliation.rs)
   also rejects staged build and admission replies after a disconnect.
+- [x] **Native failed Idle retirement:** [fube R12](failed-idle-retirement.md#fube-r12)
+  covers both Primary histories and three pre-admission failure points,
+  with scripted FM acceptance of the removal.
+- [ ] **Second fresh allocation before admission:** implement Kuberic's
+  [removal and allocation decisions](failed-idle-retirement.md#kuberic-follow-up-after-upstream-qualification)
+  and qualify them in KinD before enabling recovery.
 - [x] **Healthy FM restart:** the [KinD restart journeys](../../kuberic-kind-tests/README.md#healthy-fm-restart)
   restart once after initial admission, first Primary repair or first
   Secondary repair. They preserve all three current replicas, the Primary

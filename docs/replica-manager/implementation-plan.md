@@ -243,7 +243,7 @@ multiple repairs, switchover and teardown remain unsupported.
 The following cases **block safely** on configured links. They do not all
 need the same fix. Keep the refusal cases as negative controls.
 
-[The R10 pin](fm-handover.md#r10-recovery-contract) provides typed bindings,
+[The R10 recovery contract](fm-handover.md#r10-recovery-contract) provides typed bindings,
 membership-aware replay, fenced replacement and attach-first startup.
 Both configured lifetimes now use [typed FM operations](../../kuberic-fm/src/operations.rs).
 The opt-in [logical host](../../kuberic-node/src/logical.rs) uses the same
@@ -255,7 +255,7 @@ Keep the [acceptance order](fm-handover.md#acceptance-order) for extending cover
 | [Copy finishes after FM loss](validation.md#unsent-build-reply-at-handover) | The Primary cannot dial until the unsent reply drains. | Exercise logical replay with a freshly rebound peer, three consistent inventory views, one copy and one admission. |
 | Final `End` callback during [removal](reconfiguration.md#late-secondary-removal-with-an-unsent-reply), [promotion](reconfiguration.md#late-promotion-with-an-unsent-reply) or [admission](reconfiguration.md#late-admission-with-an-unsent-reply) | Handover was already refused when the final reply became available. Direct writes can commit despite disabled routing. | Bound the wait and revalidate the same owner, intent and bindings. Require [native completion and exact replay](validation.md#unsent-configuration-reply-at-handover) and preserve all acknowledged writes. |
 | Promotion during [role change](reconfiguration.md#unfinished-primary-role-change), [catch-up](reconfiguration.md#interrupted-promotion-catch-up) or [peer exchange](reconfiguration.md#missing-promotion-peer-replies) | The configured profile stops peer traffic. | [Logical KinD journeys](../../kuberic-kind-tests/README.md#logical-promotion-recovery) require both survivors to complete the original swap before changing generation. |
-| [Replacement fails before admission](reconfiguration.md#replacement-loss-during-copy) | Both profiles record the verified exit without retiring the Primary's remote Idle. | Require native retirement with late-result fencing, then a separate allocation CAS advancing past both failed identities. |
+| [Replacement fails before admission](reconfiguration.md#replacement-loss-during-copy) | fube R12 supports a fresh Add, but Kuberic stops at verified exit. | [Kuberic follow-up](failed-idle-retirement.md#kuberic-follow-up-after-upstream-qualification): accept native removal and separately commit a fresh allocation advancing past both failed identities. |
 
 The [unequal-progress experiment](validation.md#required-variant-responsive-survivors-with-unequal-progress)
 is a separate fixture gap: withholding a `GetLSNReply` does not produce
@@ -270,8 +270,7 @@ results. Do not discard or retarget the queue.
 
 ### Qualified dispatch and replay
 
-**Configured-link dispatch.** Both Node lifetimes use `ControlledNode` at
-`7098c33e1ab79c9a24f1bc47e78aed062518346f` ([youyuanwu/fube#141](https://github.com/youyuanwu/fube/pull/141)).
+**Configured-link dispatch.** Both Node lifetimes use `ControlledNode`.
 The [compatibility audit](fube-node-compatibility.md) maps the current
 host to the merged APIs and identifies the downstream acceptance gate.
 The [dispatch decisions](fube-replica-host.md#dispatch-decisions) are

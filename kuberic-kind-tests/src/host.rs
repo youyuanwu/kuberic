@@ -748,12 +748,13 @@ impl Cluster {
                                         Barrier::Admission
                                     },
                                 )?;
-                                if report["held"] != true {
+                                if report["held"] != true
+                                    || report["status"]["local_configuration_stage"] != "End"
+                                {
                                     continue;
                                 }
                                 ensure!(
-                                    (removal || copy_released)
-                                        && report["status"]["local_configuration_stage"] == "End",
+                                    removal || copy_released,
                                     "missed final configuration callback: {report}"
                                 );
                             }
@@ -766,13 +767,13 @@ impl Cluster {
                                     false,
                                     Barrier::Activation,
                                 )?;
-                                if report["held"] != true {
+                                if report["held"] != true
+                                    || report["status"]["local_configuration_stage"] != "Secondary"
+                                {
                                     continue;
                                 }
                                 ensure!(
-                                    copy_released
-                                        && report["status"]["local_configuration_stage"]
-                                            == "Secondary",
+                                    copy_released,
                                     "replacement missed Secondary activation: {report}"
                                 );
                             }
@@ -830,11 +831,16 @@ impl Cluster {
                                 logical && (lost_build || scenario.lost_configuration().is_some());
                             let lost_reply =
                                 !logical && (lost_build || scenario.lost_configuration().is_some());
-                            if !lost_reply {
-                                restart =
-                                    Some(self.pair_processes(namespace, &cohort, 1, scenario)?);
-                            }
-                            let operator = self.operator_uid(namespace, 0)?;
+                            // Do not serialize independent Pod inspections and operator
+                            // verification inside the application's copy callback.
+                            let (operator, pid) = std::thread::scope(|scope| -> Result<_> {
+                                let owner = scope.spawn(|| self.operator_process(namespace));
+                                if !lost_reply {
+                                    restart =
+                                        Some(self.pair_processes(namespace, &cohort, 1, scenario)?);
+                                }
+                                owner.join().expect("operator inspection panicked")
+                            })?;
                             ensure!(
                                 original_operator
                                     .as_ref()
@@ -846,17 +852,6 @@ impl Cluster {
                             original_operator = Some(operator);
                             let cmd =
                                 ["-n", namespace, "exec", "deployment/kuberic-operator", "--"];
-                            let children = self.kubectl(
-                                &[&cmd[..], &["cat", "/proc/1/task/1/children"]].concat(),
-                            )?;
-                            let pid = children.trim().parse::<u32>()?.to_string();
-                            let executable = self.kubectl(
-                                &[&cmd[..], &["readlink", &format!("/proc/{pid}/exe")]].concat(),
-                            )?;
-                            ensure!(
-                                executable.trim() == "/opt/kuberic/kuberic-operator",
-                                "not the owned operator"
-                            );
                             let before = if lost_reply {
                                 self.kubectl(&[&cmd[..], &["/bin/kill", "-STOP", &pid]].concat())?;
                                 Some(self.finish_without_fm(namespace, &cohort, &pid, scenario))
@@ -865,7 +860,23 @@ impl Cluster {
                             };
                             // Never leave the operator stopped on a failed observation.
                             self.kubectl(&[&cmd[..], &["/bin/kill", "-KILL", &pid]].concat())?;
-                            if held_reply {
+                            if mode == RestartMode::LogicalDuringCopy {
+                                let report = self.repair_barrier(
+                                    namespace,
+                                    &cohort,
+                                    1,
+                                    false,
+                                    true,
+                                    Barrier::NegotiatingCopy,
+                                )?;
+                                check_copy_build(&cohort, &report, CopyStage::Held)?;
+                                ensure!(
+                                    report["status"]["logical_route"] == "Negotiating"
+                                        && report["status"]["generations"]["send"] == 1,
+                                    "copy released outside generation-one negotiation: {report}"
+                                );
+                                copy_released = true;
+                            } else if held_reply {
                                 let (slot, barrier) = scenario
                                     .lost_configuration()
                                     .map_or((1, Barrier::BuildReplay), |cut| {
@@ -886,12 +897,7 @@ impl Cluster {
                                             && status["generations"]["receive"] == 1,
                                         "inventory advanced before native completion: {status}"
                                     );
-                                    let expected = if mode == RestartMode::LogicalDuringCopy {
-                                        "Negotiating"
-                                    } else {
-                                        "Disconnected"
-                                    };
-                                    if status["logical_route"] == expected {
+                                    if status["logical_route"] == "Disconnected" {
                                         break;
                                     }
                                     std::thread::sleep(Duration::from_millis(20));
@@ -1558,12 +1564,41 @@ impl Cluster {
         let held = scenario
             .lost_configuration()
             .filter(|_| logical && generation == 1);
+        let snapshots = std::thread::scope(|scope| {
+            let inspections: Vec<_> = (0..cohort.allocation.nodes.len())
+                .filter(|&index| missing != Some(index))
+                .map(|index| {
+                    scope.spawn(move || {
+                        let mut status = self.inspect_survivor(namespace, cohort, index)?;
+                        if generation == 1
+                            && !logical
+                            && scenario
+                                .activation_slots()
+                                .is_some_and(|(_, primary)| index == primary)
+                        {
+                            // The held role callback can precede the survivor ACK
+                            // and the drain of an earlier Activate retry.
+                            let until = Instant::now() + Duration::from_secs(5);
+                            while status["activation_acks"] != 1 || status["fm_quiescent"] != true {
+                                ensure!(
+                                    Instant::now() < until && status["fm_connected"] == true,
+                                    "Primary did not drain before activation restart: {status}"
+                                );
+                                std::thread::sleep(Duration::from_millis(50));
+                                status = self.inspect_survivor(namespace, cohort, index)?;
+                            }
+                        }
+                        Ok((index, status))
+                    })
+                })
+                .collect();
+            inspections
+                .into_iter()
+                .map(|task| task.join().expect("survivor inspection panicked"))
+                .collect::<Result<Vec<_>>>()
+        })?;
         let mut processes = Vec::new();
-        for index in 0..cohort.allocation.nodes.len() {
-            if missing == Some(index) {
-                continue;
-            }
-            let status = self.inspect_survivor(namespace, cohort, index)?;
+        for (index, status) in snapshots {
             if logical {
                 ensure!(
                     status["logical_route"] == "Active",
@@ -2205,6 +2240,20 @@ impl Cluster {
         Ok(processes)
     }
 
+    fn operator_process(&self, namespace: &str) -> Result<(String, String)> {
+        let uid = self.operator_uid(namespace, 0)?;
+        let cmd = ["-n", namespace, "exec", "deployment/kuberic-operator", "--"];
+        let children = self.kubectl(&[&cmd[..], &["cat", "/proc/1/task/1/children"]].concat())?;
+        let pid = children.trim().parse::<u32>()?;
+        let executable =
+            self.kubectl(&[&cmd[..], &["readlink", &format!("/proc/{pid}/exe")]].concat())?;
+        ensure!(
+            pid > 1 && executable.trim() == "/opt/kuberic/kuberic-operator",
+            "not the owned operator"
+        );
+        Ok((uid, pid.to_string()))
+    }
+
     fn operator_uid(&self, namespace: &str, restarts: u64) -> Result<String> {
         let pods: Value = serde_json::from_str(&self.kubectl(&[
             "-n",
@@ -2612,6 +2661,7 @@ impl Cluster {
         match barrier {
             Barrier::Copy => {}
             Barrier::BuildReplay => arguments.push("--build-replay"),
+            Barrier::NegotiatingCopy => arguments.extend(["--build-replay", "--during-copy"]),
             Barrier::ConfigurationReplay(cut) => {
                 arguments.extend(["--configuration-replay", cut.argument()])
             }

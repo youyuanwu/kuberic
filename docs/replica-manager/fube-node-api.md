@@ -2,7 +2,7 @@
 
 [Architecture and decisions](fube-replica-host.md) | [Upstream contract](../../fube/docs/cluster/ExternalRaDispatch.md) | [Recovery cases](validation.md)
 
-At fube `7098c33`,
+At the [current fube pin](fube-node-compatibility.md),
 [`ControlledNode`](../../fube/crates/libs/fube-node/src/control/controlled.rs)
 owns configured-link dispatch for both Kuberic Node lifetimes. The FM,
 application runtime, Kubernetes observer and supervisor remain separate.

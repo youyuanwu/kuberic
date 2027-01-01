@@ -126,6 +126,8 @@ enum Operation {
         configuration_replay: Option<ConfigurationCut>,
         #[arg(long, conflicts_with_all = ["activation", "promotion", "current_configuration", "admission", "removal"])]
         build_replay: bool,
+        #[arg(long, requires_all = ["build_replay", "release"])]
+        during_copy: bool,
         #[arg(long, conflicts_with_all = ["activation", "promotion", "current_configuration", "admission"])]
         removal: bool,
         #[arg(long, conflicts_with_all = ["activation", "promotion", "current_configuration"])]
@@ -291,6 +293,7 @@ async fn main() -> Result<()> {
             catchup,
             configuration_replay,
             build_replay,
+            during_copy,
             removal,
             admission,
             activation,
@@ -314,6 +317,8 @@ async fn main() -> Result<()> {
                         driver::Barrier::Catchup(cut)
                     } else if let Some(cut) = configuration_replay {
                         driver::Barrier::ConfigurationReplay(cut)
+                    } else if during_copy {
+                        driver::Barrier::NegotiatingCopy
                     } else if build_replay {
                         driver::Barrier::BuildReplay
                     } else if removal {

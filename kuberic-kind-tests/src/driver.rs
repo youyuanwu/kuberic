@@ -123,6 +123,7 @@ pub async fn probe_node_authority(
 pub enum Barrier {
     Copy,
     BuildReplay,
+    NegotiatingCopy,
     ConfigurationReplay(ConfigurationCut),
     Activation,
     Promotion,
@@ -151,7 +152,31 @@ pub fn copy_barrier(
     barrier: Barrier,
 ) -> Result<serde_json::Value> {
     ensure!(!(hold && release), "conflicting copy barrier actions");
-    let status = inspect_node(cohort, node_index)?;
+    let mut status = inspect_node(cohort, node_index)?;
+    if barrier == Barrier::NegotiatingCopy {
+        ensure!(
+            release && cohort.allocation.spec.logical_fm,
+            "expected logical copy release"
+        );
+        // Poll the local snapshot, not kubectl. The original stream has only
+        // eight seconds including operator restart and Service convergence.
+        let until = Instant::now() + Duration::from_secs(6);
+        loop {
+            ensure!(
+                status["fm_instance"] == 1
+                    && status["generations"]["send"] == 1
+                    && status["generations"]["receive"] == 1
+                    && status["replica_role"] == 4
+                    && Instant::now() < until,
+                "missed generation-one negotiation during copy: {status}"
+            );
+            if status["logical_route"] == "Negotiating" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            status = inspect_node(cohort, node_index)?;
+        }
+    }
     let config = resources::runner_config(cohort, node_index)?;
     if let Barrier::PeerReply(cut) = barrier {
         let fm = cohort.fm_config()?;
@@ -249,6 +274,7 @@ pub fn copy_barrier(
             Barrier::Activation => ("local-secondary-role", "Secondary"),
             Barrier::Copy
             | Barrier::BuildReplay
+            | Barrier::NegotiatingCopy
             | Barrier::ConfigurationReplay(_)
             | Barrier::PeerReply(_) => {
                 unreachable!()
@@ -366,7 +392,7 @@ pub fn copy_barrier(
         let retired = work.join("local-copy-state.retired");
         let gate = work.join("local-copy-state.block");
         let released = work.join("local-copy-state.release");
-        let replay = barrier == Barrier::BuildReplay;
+        let replay = matches!(barrier, Barrier::BuildReplay | Barrier::NegotiatingCopy);
         if hold {
             if replay && cohort.fm_config()?.nodes[0].identity.instance == 2 {
                 // After the original stream drains, trap any second enumeration.
@@ -399,8 +425,16 @@ pub fn copy_barrier(
                     && status["fm_instance"] == 1,
                 "unexpected FM session at copy release"
             );
+            let held_at_release = held.exists() && !retired.exists();
             std::fs::write(&released, b"finish original provider stream")?;
             std::fs::remove_file(&gate)?;
+            if barrier == Barrier::NegotiatingCopy {
+                return Ok(serde_json::json!({
+                    "event": "copy_barrier", "set_uid": cohort.allocation.resource_uid,
+                    "pod_uid": cohort.bindings[node_index].pod_uid, "node_index": node_index,
+                    "held": held_at_release, "status": status,
+                }));
+            }
         }
         return Ok(serde_json::json!({
             "event": "copy_barrier", "set_uid": cohort.allocation.resource_uid,
