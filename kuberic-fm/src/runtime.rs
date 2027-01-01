@@ -360,7 +360,8 @@ async fn drive(
                 "FM recovery deadline".to_string()
             }
         })??;
-        let needs_bootstrap = recovery.needs_bootstrap();
+        let needs_bootstrap =
+            recovery.pending_build.is_some() && recovered.status().bootstrapped_nodes == 2;
         let replayed = if let Some(idle) = recovery.retiring_idle() {
             Some((
                 idle.before.clone(),

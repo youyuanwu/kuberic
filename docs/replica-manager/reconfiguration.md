@@ -374,7 +374,8 @@ bound replacement's final empty ReplicaUp by parent compare-and-swap,
 
 If the original FM transport fails during `bootstrap_fresh`, the replacement
 has not created an RA or started the application. The [build opt-in](../../kuberic-operator/README.md#restart-after-copy-before-admission)
-allows one retry within the original startup deadline:
+allows one retry within the original startup deadline. While
+`nodeUpPending` is still set:
 
 1. Keep the same replacement Pod and both live peer links. Only the voters
    negotiate the successor generation. They must retain the replacement
@@ -388,9 +389,27 @@ allows one retry within the original startup deadline:
    the new generation's acknowledgments. A separate FM decision still
    authorizes the first Add.
 
-Missing peer links, a changed grant or a lost final reply **after** the
-checkpoint clears do not authorize a fresh retry. An attached Node uses
-logical handover instead. Initial cluster bootstrap is unchanged.
+### Final ReplicaUp reply lost after commit
+
+The status commit permits sending the reply but does not prove the
+replacement received it. For a bound build with both startup checkpoints
+clear, the FM challenges the replacement on the [readiness channel](fm-handover.md#recovery-barrier)
+before proposing a generation. The host checks the current parent and
+answers with the exact recovery grant and its local attachment state.
+
+- An attached Node must negotiate and upload its own LFUM, even when it
+  has no replica yet. It never repeats fresh registration.
+- Only the original host still inside `bootstrap_fresh`, after transport
+  loss and before RA creation, can report that it is awaiting the reply.
+  It joins the failed FM link and retains both peer connections. The FM
+  requires both voters' inventories, confirmation of the unstarted build,
+  and a second successful parent check on the same channel before releasing
+  the replacement to repeat NodeUp and empty ReplicaUp. The committed
+  checkpoint stays clear throughout.
+
+No response, a stale grant, conflicting Idle evidence or a missing peer
+does not authorize a retry. This exchange does not extend the original
+startup deadline or apply to initial cluster bootstrap.
 
 ### Before the first build
 

@@ -638,7 +638,7 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                             }
                             if status.configuration_epoch == before.configuration_epoch {
                                 let mut retirement = before.pair_retirement.clone();
-                                if scenario.needs_bootstrap()
+                                if (scenario.pending_launch() || scenario.node_up_pending())
                                     && native.owner != *owner
                                     && status.pending_launch().is_none()
                                 {
@@ -671,8 +671,7 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                         } else if (interrupt_build
                             && native.accepted.is_none()
                             && status.pending_launch().is_some() == scenario.pending_launch()
-                            && status.pending_node_up().is_some()
-                                == scenario.bootstrap_cut().is_some()
+                            && status.pending_node_up().is_some() == scenario.node_up_pending()
                             && status.cohort().is_some_and(|c| {
                                 c.bindings[victim].pair.node_instance
                                     == if retry_idle { 3 } else { 2 }
@@ -699,8 +698,7 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                     && if interrupt_build {
                                         replay.pending_build.is_some()
                                             && replay.launch_pending == scenario.pending_launch()
-                                            && replay.node_up_pending
-                                                == scenario.bootstrap_cut().is_some()
+                                            && replay.node_up_pending == scenario.node_up_pending()
                                             && replay.expected.configuration_epoch
                                                 == admission_epoch - 1
                                     } else {

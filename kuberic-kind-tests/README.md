@@ -219,6 +219,11 @@ or A.3's final empty ReplicaUp before acceptance. Both survivors must have
 two peer links before FM loss. The replacement must register under the
 new owner on its existing binding, build once and later take over as Primary.
 
+`lost_replica_up_reply_fm_restart` holds the final empty ReplicaUp reply
+**after** its status commit on A.2 or A.3. Both voters must stay live and
+the same replacement must register and build once without restoring the
+cleared checkpoint.
+
 `first_build_fm_restart` holds the first repair `AddReplica` before
 dispatch, after A.2 has connected to both voters and bootstrapped with
 an empty RA. Under both the original and promoted Primary, require one

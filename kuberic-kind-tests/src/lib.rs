@@ -114,6 +114,7 @@ pub enum IdleRestart {
     Reserved,
     Launch,
     ReplicaUp,
+    LostReplicaUpReply,
     FirstBuild,
     Build,
     Admission,
@@ -152,6 +153,7 @@ pub enum Scenario {
     BuildFmRestart,
     BeforeLaunchFmRestart,
     NodeUpFmRestart,
+    LostReplicaUpReplyFmRestart,
     FirstBuildFmRestart {
         promoted: bool,
     },
@@ -220,12 +222,21 @@ impl Scenario {
     fn bootstrap_cut(self) -> Option<&'static str> {
         match self {
             Self::NodeUpFmRestart => Some("node-up"),
+            Self::LostReplicaUpReplyFmRestart => Some("lost-reply"),
+            Self::RetryIdle {
+                restart: IdleRestart::LostReplicaUpReply,
+                ..
+            } => Some("lost-retry-reply"),
             Self::RetryIdle {
                 restart: IdleRestart::ReplicaUp,
                 ..
             } => Some("replica-up"),
             _ => None,
         }
+    }
+
+    fn node_up_pending(self) -> bool {
+        matches!(self.bootstrap_cut(), Some("node-up" | "replica-up"))
     }
 
     fn needs_bootstrap(self) -> bool {
@@ -362,6 +373,7 @@ impl Scenario {
                 Self::SecondaryRepairedFmRestart
                     | Self::BeforeLaunchFmRestart
                     | Self::NodeUpFmRestart
+                    | Self::LostReplicaUpReplyFmRestart
                     | Self::FirstBuildFmRestart { promoted: false }
                     | Self::ReservedReplacementFmRestart { promoted: false }
                     | Self::RetryIdle {
@@ -442,6 +454,10 @@ impl Scenario {
                 ..
             } => "before-retry-launch-fm-restart",
             Self::RetryIdle {
+                restart: IdleRestart::LostReplicaUpReply,
+                ..
+            } => "lost-retry-replica-up-reply-fm-restart",
+            Self::RetryIdle {
                 restart: IdleRestart::ReplicaUp,
                 ..
             } => "retry-replica-up-fm-restart",
@@ -484,6 +500,7 @@ impl Scenario {
             Self::BuildFmRestart => "build-fm-restart",
             Self::BeforeLaunchFmRestart => "before-launch-fm-restart",
             Self::NodeUpFmRestart => "node-up-fm-restart",
+            Self::LostReplicaUpReplyFmRestart => "lost-replica-up-reply-fm-restart",
             Self::FirstBuildFmRestart { promoted: false } => "first-build-fm-restart",
             Self::FirstBuildFmRestart { promoted: true } => "promoted-first-build-fm-restart",
             Self::LostBuildReplyFmRestart => "lost-build-reply-fm-restart",

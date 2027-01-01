@@ -1,5 +1,5 @@
-//! Volatile host coordination. Only after all native sessions are established
-//! can a generation proposal cause a second connection to the same listener.
+//! Volatile host coordination on the native listener. A bound build target
+//! identifies its attachment state before the ordinary generation barrier.
 use anyhow::{ensure, Context, Result};
 use std::{future::Future, net::SocketAddrV4};
 use tokio::{
@@ -12,6 +12,9 @@ use crate::{Config, Placement, Recovery};
 
 const INVENTORY: u8 = 1;
 const CONSUMED: u8 = 2;
+const ATTACHMENT: u8 = 3;
+const ATTACHED: u8 = 1;
+const AWAITING_REPLY: u8 = 2;
 
 pub struct RecoveryScope {
     fm: SocketAddrV4,
@@ -78,6 +81,29 @@ impl RecoveryScope {
         })
     }
 
+    pub(crate) async fn attachment(
+        &self,
+        index: usize,
+        stream: TcpStream,
+    ) -> Result<Option<Barrier>> {
+        let mut barrier = Barrier {
+            channels: vec![Readiness {
+                stream,
+                grant: self.grants[index].clone(),
+            }],
+        };
+        barrier.check(ATTACHMENT).await?;
+        let stream = &mut barrier.channels[0].stream;
+        match stream.read_u8().await? {
+            ATTACHED => {
+                stream.write_u8(ATTACHED).await?;
+                Ok(None)
+            }
+            AWAITING_REPLY => Ok(Some(barrier)),
+            _ => anyhow::bail!("invalid replacement attachment evidence"),
+        }
+    }
+
     pub(crate) async fn collect(
         self,
         listener: &TcpListener,
@@ -125,13 +151,35 @@ impl Readiness {
         ensure!(challenge[0] == phase, "unexpected recovery readiness phase");
         check.await.map_err(anyhow::Error::msg)?;
         self.stream.write_all(&challenge).await?;
-        if phase == INVENTORY {
+        if phase != CONSUMED {
             self.stream.write_u32(self.grant.len() as u32).await?;
             self.stream.write_all(&self.grant).await?;
         } else {
             self.stream.shutdown().await?;
         }
         Ok(())
+    }
+
+    pub async fn attached(mut self, check: impl Future<Output = Result<(), String>>) -> Result<()> {
+        self.answer(ATTACHMENT, check).await?;
+        self.stream.write_u8(ATTACHED).await?;
+        ensure!(
+            self.stream.read_u8().await? == ATTACHED,
+            "attachment not confirmed"
+        );
+        Ok(())
+    }
+
+    /// Only a still-unattached host may wait here. The FM releases this
+    /// connection after both voters have confirmed their inventories.
+    pub async fn awaiting_reply(
+        mut self,
+        check: impl Future<Output = Result<(), String>>,
+        release: impl Future<Output = Result<(), String>>,
+    ) -> Result<()> {
+        self.answer(ATTACHMENT, check).await?;
+        self.stream.write_u8(AWAITING_REPLY).await?;
+        self.consumed(release).await
     }
 
     pub async fn inventory(
@@ -152,10 +200,10 @@ pub(crate) struct Barrier {
 
 impl Barrier {
     async fn check(&mut self, phase: u8) -> Result<()> {
-        let step = if phase == INVENTORY {
-            "inventory"
-        } else {
-            "LFUM consumption"
+        let step = match phase {
+            INVENTORY => "inventory",
+            ATTACHMENT => "replacement attachment",
+            _ => "LFUM consumption",
         };
         for channel in &mut self.channels {
             let mut challenge = [phase; 17];
@@ -172,7 +220,7 @@ impl Barrier {
                 .await
                 .with_context(|| format!("missing {step} confirmation from {peer}"))?;
             ensure!(challenge == answer, "stale or duplicate recovery readiness");
-            if phase == INVENTORY {
+            if phase != CONSUMED {
                 ensure!(
                     stream
                         .read_u32()
@@ -247,6 +295,32 @@ mod tests {
             error.contains("missing inventory confirmation from 127.0.0.1"),
             "{error}"
         );
+        assert_eq!(refused.unwrap_err().to_string(), "owner changed");
+    }
+
+    #[tokio::test]
+    async fn unattached_replacement_must_match_the_grant_at_both_checks() {
+        let (mut fm, mut replacement) = channel().await;
+        replacement.grant[0] ^= 1;
+        let (result, _) = tokio::join!(
+            async move { fm.check(ATTACHMENT).await },
+            replacement.awaiting_reply(async { Ok(()) }, async { Ok(()) })
+        );
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("foreign recovery grant"));
+
+        let (mut fm, replacement) = channel().await;
+        let (result, refused) = tokio::join!(
+            async move {
+                fm.check(ATTACHMENT).await?;
+                assert_eq!(fm.channels[0].stream.read_u8().await?, AWAITING_REPLY);
+                fm.consumed().await
+            },
+            replacement.awaiting_reply(async { Ok(()) }, async { Err("owner changed".into()) })
+        );
+        assert!(result.is_err());
         assert_eq!(refused.unwrap_err().to_string(), "owner changed");
     }
 

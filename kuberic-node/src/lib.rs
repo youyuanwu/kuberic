@@ -581,15 +581,40 @@ impl Host {
         {
             return Err(error);
         }
-        // No RA exists until bootstrap_fresh returns both ACKs. Keep both
-        // original peer links and join the failed FM transport before redial.
+        // No RA exists until bootstrap_fresh returns both ACKs.
+        if !self
+            .peers
+            .iter()
+            .all(|p| p.link.as_ref().is_some_and(Link::is_live))
+        {
+            return Err("replacement lost a peer before bootstrap takeover".into());
+        }
+        self.fm
+            .as_ref()
+            .expect("failed bootstrap link")
+            .closed(deadline)
+            .await?;
         let next = tokio::time::timeout_at(deadline, async {
-            let Some(replacement::ParentUpdate::Bootstrap(next, grant)) = updates.recv().await
-            else {
-                return Err("missing fresh bootstrap successor".to_string());
-            };
-            grant.read().await?;
-            Ok(next)
+            match updates.recv().await {
+                Some(replacement::ParentUpdate::Bootstrap(next, grant)) => {
+                    grant.read().await?;
+                    Ok(next)
+                }
+                Some(replacement::ParentUpdate::Owner(next, recovery, grant))
+                    if recovery.checks_attachment(&self.config.node) =>
+                {
+                    let scope = grant.recovery_scope(&recovery)?;
+                    scope
+                        .connect(&self.config.node)
+                        .await
+                        .map_err(err)?
+                        .awaiting_reply(grant.read(), grant.read())
+                        .await
+                        .map_err(err)?;
+                    Ok(next)
+                }
+                _ => Err("missing fresh bootstrap successor".to_string()),
+            }
         })
         .await
         .map_err(|_| format!("bootstrap takeover timed out after {error}"))??;

@@ -37,7 +37,10 @@ replica identity alongside the Pod UID, ConfigMap UID, IP and control port.
    grant directly from the named parent. Launch release sets
    `pairRetirement.nodeUpPending`. Only acceptance of the exact replacement's
    final empty ReplicaUp clears it, before the FM may acknowledge that
-   inventory. Neither checkpoint is evidence of copy or admission.
+   inventory. A cleared checkpoint does not prove delivery. The
+   [attachment check](reconfiguration.md#final-replicaup-reply-lost-after-commit)
+   distinguishes a lost reply from an attached Node without another status
+   write. Neither checkpoint is evidence of copy or admission.
    The final three-member completion clears the outstanding retirement.
 
 The deployed backend additionally checks the

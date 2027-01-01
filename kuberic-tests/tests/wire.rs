@@ -76,6 +76,16 @@ async fn pending_launch_requires_two_voter_uploads_then_fresh_node_up_before_add
     recovery_round(RecoveryCase::PendingNodeUp).await;
 }
 
+#[tokio::test]
+async fn lost_final_reply_requires_the_unattached_host_and_both_voter_confirmations() {
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        recovery_round(RecoveryCase::LostReply),
+    )
+    .await
+    .unwrap();
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum RecoveryCase {
     Stable,
@@ -84,6 +94,7 @@ enum RecoveryCase {
     ConflictingPrimary,
     PendingLaunch,
     PendingNodeUp,
+    LostReply,
 }
 
 async fn recovery_round(case: RecoveryCase) {
@@ -104,6 +115,7 @@ async fn recovery_round(case: RecoveryCase) {
             | RecoveryCase::ConflictingPrimary
             | RecoveryCase::PendingLaunch
             | RecoveryCase::PendingNodeUp
+            | RecoveryCase::LostReply
     );
     let committed = if repairing {
         let exit = support::pair_termination(&config, &initial, 0);
@@ -158,7 +170,19 @@ async fn recovery_round(case: RecoveryCase) {
             Ok(())
         },
     ));
-    let start = usize::from(recovery.needs_bootstrap());
+    let mut unattached = None;
+    if recovery.checks_attachment(&config.nodes[0]) {
+        let channel = scope("holder").connect(&config.nodes[0]).await.unwrap();
+        if case == RecoveryCase::LostReply {
+            unattached = Some(tokio::spawn(
+                channel.awaiting_reply(async { Ok(()) }, async { Ok(()) }),
+            ));
+        } else {
+            channel.attached(async { Ok(()) }).await.unwrap();
+        }
+    }
+    let needs_bootstrap = recovery.needs_bootstrap() || unattached.is_some();
+    let start = usize::from(needs_bootstrap);
     let mut peers = Vec::new();
     for index in start..2 {
         peers.push(connect(&config, index, config.nodes[index].identity.instance).await);
@@ -188,7 +212,7 @@ async fn recovery_round(case: RecoveryCase) {
         "holder"
     };
     let mut last = scope(last_holder).connect(&config.nodes[2]).await.unwrap();
-    let mut first = if recovery.needs_bootstrap() {
+    let mut first = if needs_bootstrap {
         None
     } else {
         Some(scope("holder").connect(&config.nodes[0]).await.unwrap())
@@ -270,7 +294,11 @@ async fn recovery_round(case: RecoveryCase) {
     }
     primary.consumed(async { Ok(()) }).await.unwrap();
     no_command(&peers[1 - start]).await;
+    assert!(unattached.as_ref().is_none_or(|task| !task.is_finished()));
     last.consumed(async { Ok(()) }).await.unwrap();
+    if let Some(task) = unattached {
+        task.await.unwrap().unwrap();
+    }
     if case == RecoveryCase::ConflictingPrimary {
         let error = tokio::time::timeout(Duration::from_secs(3), fm)
             .await
@@ -287,7 +315,7 @@ async fn recovery_round(case: RecoveryCase) {
         }
         return;
     }
-    if recovery.needs_bootstrap() {
+    if needs_bootstrap {
         wait_status(&mut observed, |s| {
             s.phase == Phase::Restoring && s.bootstrapped_nodes == 2
         })

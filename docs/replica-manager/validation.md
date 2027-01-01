@@ -198,6 +198,10 @@ The Kubernetes journeys use disposable pairs and logical routing throughout.
   holds A.2's NodeUp or A.3's empty ReplicaUp before acceptance. Require
   two live peer links, fresh registration under the successor, one copy
   and admission on the same binding.
+- [x] **Lost registration reply after commit:** [KinD](../../kuberic-kind-tests/README.md#logical-fm-recovery)
+  interrupts A.2 and A.3 after authority acceptance but before the ACK.
+  Require a verified unattached host, both voter confirmations, unchanged
+  binding and one build without rolling back the checkpoint.
 - [x] **Before first Add:** [KinD](../../kuberic-kind-tests/README.md#logical-fm-recovery)
   interrupts both Primary histories with A.2 bootstrapped but empty. Require
   one fresh copy, the original bound placement and one admission.

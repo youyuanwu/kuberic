@@ -467,7 +467,12 @@ impl Coordination {
 pub(super) enum Handover {
     #[default]
     Original,
-    Requested(Fm, Box<Recovery>, Grant),
+    Requested(
+        Fm,
+        Box<Recovery>,
+        Grant,
+        Option<BoxFuture<'static, Result<()>>>,
+    ),
     Redial(Replay, Instant),
     Negotiating(Replay),
     Proposed(Replay),
@@ -482,7 +487,7 @@ pub(super) enum Handover {
 impl Handover {
     pub fn request(&mut self, successor: Fm, recovery: Box<Recovery>, grant: Grant) {
         if matches!(self, Self::Original) {
-            *self = Self::Requested(successor, recovery, grant);
+            *self = Self::Requested(successor, recovery, grant, None);
         }
     }
 }
@@ -516,13 +521,37 @@ impl Host {
             let Binding::Closed(previous) = self.fm_binding else {
                 return Ok(());
             };
-            let Handover::Requested(_, _, grant) = &mut self.handover else {
+            let Handover::Requested(_, recovery, grant, attachment) = &mut self.handover else {
                 unreachable!()
             };
-            if !grant.ready()? {
-                return Ok(());
+            if attachment.is_none() {
+                if !grant.ready()? {
+                    return Ok(());
+                }
+                if recovery.checks_attachment(&self.config.node) {
+                    let scope = grant.recovery_scope(recovery)?;
+                    let local = self.config.node.clone();
+                    let check = grant.read();
+                    *attachment = Some(
+                        async move {
+                            tokio::time::timeout(Duration::from_secs(45), async {
+                                scope.connect(&local).await?.attached(check).await
+                            })
+                            .await
+                            .map_err(err)?
+                            .map_err(err)
+                        }
+                        .boxed(),
+                    );
+                }
             }
-            let Handover::Requested(successor, recovery, grant) =
+            if let Some(task) = attachment {
+                let Some(result) = task.now_or_never() else {
+                    return Ok(());
+                };
+                result?;
+            }
+            let Handover::Requested(successor, recovery, grant, _) =
                 std::mem::take(&mut self.handover)
             else {
                 unreachable!()

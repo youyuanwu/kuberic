@@ -248,9 +248,12 @@ impl Recovery {
         self.launch_pending || self.node_up_pending
     }
 
+    pub fn checks_attachment(&self, node: &Placement) -> bool {
+        !self.needs_bootstrap() && self.first_build_target() == Some(node)
+    }
+
     pub(crate) fn participates(&self, node: &Placement) -> bool {
-        self.expected.members.contains_key(&node.identity.id)
-            || (!self.needs_bootstrap() && self.first_build_target() == Some(node))
+        self.expected.members.contains_key(&node.identity.id) || self.checks_attachment(node)
     }
 
     fn first_assignment(&self) -> Option<&PairReplacement> {
@@ -877,7 +880,14 @@ impl Recovery {
         let mut descriptions = vec![None; 3];
         let mut inventories = vec![Vec::new(); 3];
         let mut replay = None;
-        for _ in config.nodes.iter().filter(|node| self.participates(node)) {
+        let mut remaining = config
+            .nodes
+            .iter()
+            .filter(|node| self.participates(node))
+            .count();
+        let mut checked_attachment = false;
+        let mut awaiting_reply = None;
+        while remaining != 0 {
             let (stream, source) = listener.accept().await?;
             let index = config
                 .nodes
@@ -888,6 +898,17 @@ impl Recovery {
                 self.participates(&config.nodes[index]) && links[index].is_none(),
                 "retired or duplicate recovery channel"
             );
+            if self.checks_attachment(&config.nodes[index]) {
+                ensure!(awaiting_reply.is_none(), "duplicate unattached replacement");
+                if !checked_attachment {
+                    checked_attachment = true;
+                    awaiting_reply = scope.attachment(index, stream).await?;
+                    if awaiting_reply.is_some() {
+                        remaining -= 1;
+                    }
+                    continue;
+                }
+            }
             let channel = wire::accept(stream, wire::Role::Fm, wire::deadline())
                 .await
                 .map_err(anyhow::Error::msg)?;
@@ -903,6 +924,7 @@ impl Recovery {
                 )
                 .map_err(anyhow::Error::msg)?,
             );
+            remaining -= 1;
         }
         for link in links.iter().flatten() {
             confirm_generation(link, &generation).await?;
@@ -963,6 +985,16 @@ impl Recovery {
             // Both voters have confirmed the old configuration. Let the normal
             // native proposal barrier dispatch AddReplica, not the replay path.
             let (_, node, voters) = self.repair_voters(config, &inventories, false)?;
+            if let Some(release) = awaiting_reply {
+                // The parent and grants still record acceptance. Only this
+                // round's checked, unattached host owes a new empty bootstrap.
+                let mut registration = self.clone();
+                registration.node_up_pending = true;
+                let restored =
+                    state.restore_build_assignment(&registration, descriptions, node, voters)?;
+                release.consumed().await?;
+                return Ok(restored);
+            }
             return state.restore_build_assignment(self, descriptions, node, voters);
         }
         let build = self

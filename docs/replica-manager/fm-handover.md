@@ -91,11 +91,17 @@ native session **before** proposing a generation. A completed removal or
 [pending launch](reconfiguration.md#bound-replacement-waiting-for-launch)
 needs both survivors. During [fresh registration](reconfiguration.md#interrupted-replacement-registration)
 the same two voters negotiate with their new peer links intact. After
-registration, build and admission also need the bound replacement. Only a
-Node that applied the proposal and settled its reply opens a temporary
-[readiness connection](../../kuberic-fm/src/readiness.rs) to the same Service.
-This ordering separates the two protocols without changing native framing,
-opening another port or guessing a Node's identity from arrival order.
+registration, build and admission also need the bound replacement.
+
+For a bound build with registration accepted, the replacement's first
+connection is a temporary [attachment check](reconfiguration.md#final-replicaup-reply-lost-after-commit)
+on the same Service. An attached Node opens its native session only after
+confirmation. An unattached host keeps its challenge channel until both
+voters finish recovery. No missing session is treated as an empty inventory.
+
+Each native participant opens its [inventory readiness connection](../../kuberic-fm/src/readiness.rs)
+only after applying the proposal and settling its reply. This ordering
+keeps native framing unchanged without opening another port.
 
 1. The FM checks each connection's source IP against a unique participating
    slot. It challenges each Node separately. The Node re-reads the parent

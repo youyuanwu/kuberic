@@ -1050,19 +1050,28 @@ pub(crate) fn native_work_plan(observation: &Observation) -> Result<Option<Plan>
     let authority = AuthorityView::new(&observation.set)?;
     #[cfg(feature = "kind-faults")]
     if observation.set.status.as_ref().is_some_and(|s| {
-        s.pending_node_up().is_some()
-            && s.native_authority
-                .as_ref()
-                .is_some_and(|a| a.owner.generation == 1)
+        s.native_authority
+            .as_ref()
+            .is_some_and(|a| a.owner.generation == 1)
     }) {
         let cut = std::env::var("KUBERIC_TEST_HOLD_BOOTSTRAP").unwrap_or_default();
+        let pending = observation
+            .set
+            .status
+            .as_ref()
+            .unwrap()
+            .pending_node_up()
+            .is_some();
         let retry = proposal
             .before()
             .repair
             .as_ref()
             .is_some_and(|r| r.idle_removed == Some(true));
-        if (!retry && proposal.is_replacement_node_up() && cut == "node-up")
-            || (retry && proposal.completes_replacement_bootstrap() && cut == "replica-up")
+        if (pending && !retry && proposal.is_replacement_node_up() && cut == "node-up")
+            || (proposal.completes_replacement_bootstrap()
+                && ((pending && retry && cut == "replica-up")
+                    || (!pending && !retry && cut == "lost-reply")
+                    || (!pending && retry && cut == "lost-retry-reply")))
         {
             eprintln!("holding fresh replacement {cut} before acceptance");
             return Ok(Some(Plan::Wait));

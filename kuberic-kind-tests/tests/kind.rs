@@ -167,6 +167,28 @@ fn vacant_idle_fm_restart_after_reserving_retry_before_binding() {
 
 #[test]
 #[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn lost_replica_up_reply_fm_restart_after_replacement_status_commit() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::LostReplicaUpReplyFmRestart)
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn lost_replica_up_reply_fm_restart_after_retry_status_commit() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RetryIdle {
+            cut: IdleCut::Ready,
+            promoted: true,
+            restart: IdleRestart::LostReplicaUpReply,
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
 fn replacement_bootstrap_fm_restart_before_node_up_ack() {
     Cluster::from_env()
         .unwrap()

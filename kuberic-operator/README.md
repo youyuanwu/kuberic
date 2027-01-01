@@ -165,8 +165,9 @@ on either side of ConfigMap publication and release the same binding.
 Launch release sets `pairRetirement.nodeUpPending`. If both peer links
 are established but the FM connection fails before the final empty
 ReplicaUp reply is authorized, the same process can [repeat registration](../docs/replica-manager/reconfiguration.md#interrupted-replacement-registration)
-once under the successor. It cannot retry after that checkpoint clears,
-even if the final reply never arrived.
+once under the successor. If the [final reply is lost after that checkpoint clears](../docs/replica-manager/reconfiguration.md#final-replicaup-reply-lost-after-commit),
+the replacement must confirm it is still waiting for the reply and has
+not created its RA. An attached Node uses logical handover instead.
 
 Before the first `AddReplica`, the new FM can [start the build](../docs/replica-manager/reconfiguration.md#before-the-first-build)
 if the replacement finished NodeUp, its RA is empty and the Primary has
