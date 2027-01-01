@@ -623,9 +623,8 @@ impl Host {
                 Some(replacement::ParentUpdate::Owner(next, recovery, grant))
                     if recovery.checks_attachment(&self.config.node) =>
                 {
-                    let scope = grant.recovery_scope(&recovery)?;
-                    scope
-                        .connect(&self.config.node)
+                    grant
+                        .connect_attachment(&recovery, &self.config.node)
                         .await
                         .map_err(err)?
                         .awaiting_reply(grant.read(), grant.read())

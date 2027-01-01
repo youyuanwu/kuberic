@@ -529,13 +529,12 @@ impl Host {
                     return Ok(());
                 }
                 if recovery.checks_attachment(&self.config.node) {
-                    let scope = grant.recovery_scope(recovery)?;
-                    let local = self.config.node.clone();
+                    let connect = grant.connect_attachment(recovery, &self.config.node);
                     let check = grant.read();
                     *attachment = Some(
                         async move {
                             tokio::time::timeout(Duration::from_secs(45), async {
-                                scope.connect(&local).await?.attached(check).await
+                                connect.await?.attached(check).await
                             })
                             .await
                             .map_err(err)?

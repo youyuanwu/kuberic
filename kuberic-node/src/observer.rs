@@ -36,6 +36,39 @@ impl Grant {
             .map_err(crate::err)
     }
 
+    pub(crate) fn connect_attachment(
+        &self,
+        recovery: &kuberic_fm::Recovery,
+        local: &crate::Placement,
+    ) -> BoxFuture<'static, Result<kuberic_fm::Readiness>> {
+        let scope = self.recovery_scope(recovery);
+        let local = local.clone();
+        let grant = Self {
+            sets: self.sets.clone(),
+            expected: self.expected.clone(),
+            reading: None,
+        };
+        async move {
+            let scope = scope.map_err(anyhow::Error::msg)?;
+            loop {
+                // Attachment precedes the native route, so Service publication
+                // can race the listener. Never redial an established channel.
+                match scope.connect(&local).await {
+                    Err(error)
+                        if error
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused) =>
+                    {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        grant.read().await.map_err(anyhow::Error::msg)?;
+                    }
+                    result => return result,
+                }
+            }
+        }
+        .boxed()
+    }
+
     fn new(sets: &Api<KubericSet>, set: &KubericSet) -> Self {
         Self {
             sets: Arc::new(sets.clone()),
@@ -841,6 +874,67 @@ mod tests {
         old.instance = 1;
         old.generation = 1;
         (original, set)
+    }
+
+    #[tokio::test]
+    async fn refused_attachment_redials_only_after_rechecking_the_same_owner() {
+        use kube::client::Body;
+        use tokio::net::TcpSocket;
+
+        for changed in [false, true] {
+            let socket = TcpSocket::new_v4().unwrap();
+            socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let (_, mut set) = interrupted_registration();
+            let status = set.status.as_mut().unwrap();
+            status.phase = ControllerPhase::Recovering;
+            status.pair_retirement.as_mut().unwrap().node_up_pending = false;
+            status.allocation.as_mut().unwrap().fm.address =
+                Some(socket.local_addr().unwrap().to_string());
+            status.bindings.as_mut().unwrap()[0].ip = "127.0.0.2".into();
+            let recovery = kuberic_api::restart_recovery(&set).unwrap();
+            let local = recovery.first_build_target().unwrap();
+            let mut next = set.clone();
+            if changed {
+                next.status
+                    .as_mut()
+                    .unwrap()
+                    .native_authority
+                    .as_mut()
+                    .unwrap()
+                    .owner
+                    .holder_id = uuid::Uuid::new_v4().to_string();
+            }
+            // Make the port reachable only when the refused dial triggers a new GET.
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let mut start = Some((socket, tx));
+            let client = Client::new(
+                tower::service_fn(move |_: http::Request<Body>| {
+                    let (socket, tx) = start.take().unwrap();
+                    tx.send(socket.listen(1).unwrap()).unwrap();
+                    let body = serde_json::to_vec(&next).unwrap();
+                    async move { Ok::<_, std::io::Error>(http::Response::new(Body::from(body))) }
+                }),
+                "test",
+            );
+            let grant = Grant::new(&Api::namespaced(client, "test"), &set);
+            tokio::time::timeout(Duration::from_secs(3), async {
+                let result = grant.connect_attachment(&recovery, local).await;
+                let listener = rx.await.unwrap();
+                if changed {
+                    assert!(result
+                        .err()
+                        .unwrap()
+                        .to_string()
+                        .contains("authority changed"));
+                    assert!(listener.accept().now_or_never().is_none());
+                } else {
+                    let _channel = result.unwrap();
+                    assert_eq!(listener.accept().await.unwrap().1.ip(), *local.address.ip());
+                }
+            })
+            .await
+            .unwrap();
+        }
     }
 
     #[tokio::test]

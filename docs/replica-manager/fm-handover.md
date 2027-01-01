@@ -100,6 +100,10 @@ connection is a temporary [attachment check](reconfiguration.md#final-replicaup-
 on the same Service. An attached Node opens its native session only after
 confirmation. An unattached host keeps its challenge channel until both
 voters finish recovery. No missing session is treated as an empty inventory.
+If the Service refuses the initial TCP connection before the successor
+listener is ready, either host may retry within its original deadline
+after rereading the same parent grant. Once connected, the attachment
+exchange is never retried.
 
 Each native participant opens its [inventory readiness connection](../../kuberic-fm/src/readiness.rs)
 only after applying the proposal and settling its reply. This ordering

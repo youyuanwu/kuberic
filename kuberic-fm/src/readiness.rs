@@ -66,7 +66,7 @@ impl RecoveryScope {
         })
     }
 
-    pub async fn connect(self, local: &Placement) -> Result<Readiness> {
+    pub async fn connect(&self, local: &Placement) -> Result<Readiness> {
         let index = self
             .placements
             .iter()
@@ -77,7 +77,7 @@ impl RecoveryScope {
         let stream = socket.connect(self.fm.into()).await?;
         Ok(Readiness {
             stream,
-            grant: self.grants.into_iter().nth(index).unwrap(),
+            grant: self.grants[index].clone(),
         })
     }
 
