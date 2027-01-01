@@ -999,7 +999,16 @@ pub(crate) fn native_work_plan(observation: &Observation) -> Result<Option<Plan>
             .as_ref()
             .and_then(|s| s.native_authority.as_ref())
             .is_some_and(|a| a.owner.generation == 1)
-        && std::env::var_os("KUBERIC_TEST_HOLD_BEFORE_BUILD").is_some()
+        && proposal
+            .status()
+            .pair_replacement
+            .as_ref()
+            .is_some_and(|pair| {
+                std::env::var("KUBERIC_TEST_HOLD_BEFORE_BUILD")
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    == Some(pair.replacement.identity.instance)
+            })
     {
         eprintln!("holding first repair AddReplica before dispatch");
         return Ok(Some(Plan::Wait));

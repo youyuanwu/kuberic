@@ -103,6 +103,40 @@ fn completed_idle_removal(remote: &ra::RemoteIdle, request: &RemoveReplica) -> b
         })
 }
 
+pub(super) fn unstarted_build(
+    remotes: &[ra::RemoteIdle],
+    target: &NodeInstance,
+    retired: Option<&RemoveReplica>,
+) -> bool {
+    let mut slot = remotes.iter().filter(|r| r.target.id == target.id);
+    let Some(request) = retired else {
+        return slot.next().is_none();
+    };
+    // The RA keeps A.2 until the first Add of A.3 supersedes it. Peer
+    // rebind alone does not establish that A.2 was opened and removed.
+    let Some(old) = slot.next() else {
+        return false;
+    };
+    if slot.next().is_some()
+        || old.target.instance >= target.instance
+        || !completed_idle_removal(old, request)
+    {
+        return false;
+    }
+    let mut add = request.clone();
+    add.replica.state = NativeReplicaState::InBuild;
+    add.replica.replication_endpoint.clear();
+    old.fm_request.as_deref() == Some(&add)
+        && old.reply.as_ref().is_some_and(|opened| {
+            let mut dropped = opened.replica.clone();
+            dropped.state = NativeReplicaState::Dropped;
+            opened.error == 0
+                && opened.unit == add.unit
+                && opened.replica.state == NativeReplicaState::InBuild
+                && old.removal.as_ref().is_some_and(|r| r.replica == dropped)
+        })
+}
+
 fn unstarted_idle_removal(remote: &ra::RemoteIdle, request: &RemoveReplica) -> bool {
     if remote.removal.is_some() || !remote.ready || remote.fm_operation.is_none() {
         return false;
@@ -162,16 +196,27 @@ fn delayed_activation_requires_the_stable_reply_from_the_exact_replacement() {
     }
 }
 
-#[test]
-fn idle_replay_requires_a_completed_removal_of_the_exact_opened_idle() {
-    let request = RemoveReplica::default();
+#[cfg(test)]
+fn removed_idle() -> (RemoveReplica, ra::RemoteIdle) {
+    let mut request = RemoveReplica::default();
+    request.replica.node.instance = 2;
+    request.replica.current_role = NativeReplicaRole::Idle;
+    request.replica.state = NativeReplicaState::InBuild;
     let mut dropped = request.replica.clone();
     dropped.state = NativeReplicaState::Dropped;
     dropped.replication_endpoint = "opened".into();
-    let mut remote = ra::RemoteIdle {
+    let mut opened = request.replica.clone();
+    opened
+        .replication_endpoint
+        .clone_from(&dropped.replication_endpoint);
+    let remote = ra::RemoteIdle {
         target: request.replica.node.clone(),
         body: CreateReplica::new(request.clone(), Default::default()).into(),
-        reply: None,
+        reply: Some(AddReplicaReply {
+            unit: request.unit.clone(),
+            replica: opened,
+            error: 0,
+        }),
         build: None,
         fm_request: Some(request.clone().into()),
         fm_operation: Some(1),
@@ -184,6 +229,51 @@ fn idle_replay_requires_a_completed_removal_of_the_exact_opened_idle() {
             detail: Default::default(),
         }),
     };
+    (request, remote)
+}
+
+#[test]
+fn first_retry_build_requires_one_exact_retired_idle_for_the_same_slot() {
+    let (mut request, mut old) = removed_idle();
+    let mut target = old.target.clone();
+    target.instance += 1;
+    let eligible = |records: &[ra::RemoteIdle], request: &RemoveReplica| {
+        unstarted_build(records, &target, Some(request))
+    };
+    assert!(unstarted_build(&[], &target, None));
+    assert!(!unstarted_build(std::slice::from_ref(&old), &target, None));
+    assert!(!eligible(&[], &request));
+    assert!(!eligible(&[old.clone(), old.clone()], &request));
+    assert!(eligible(std::slice::from_ref(&old), &request));
+    request.replica.state = NativeReplicaState::Ready;
+    request.replica.replication_endpoint = "opened".into();
+    assert!(!eligible(std::slice::from_ref(&old), &request));
+    old.removal.as_mut().unwrap().fm_request = Some(request.clone().into());
+    assert!(eligible(std::slice::from_ref(&old), &request));
+    for fault in 0..7 {
+        let mut changed = old.clone();
+        match fault {
+            0 => changed.target = target.clone(),
+            1 => changed.fm_request = None,
+            2 => changed.reply = None,
+            3 => changed
+                .reply
+                .as_mut()
+                .unwrap()
+                .replica
+                .replication_endpoint
+                .push('x'),
+            4 => changed.removal.as_mut().unwrap().result = None,
+            5 => changed.removal.as_mut().unwrap().result = Some(-1),
+            _ => changed.removal.as_mut().unwrap().replica.instance += 1,
+        }
+        assert!(!eligible(&[changed], &request), "fault {fault}");
+    }
+}
+
+#[test]
+fn idle_replay_requires_a_completed_removal_of_the_exact_opened_idle() {
+    let (request, mut remote) = removed_idle();
     assert!(completed_idle_removal(&remote, &request));
     assert!(!unstarted_idle_removal(&remote, &request));
     let mut changed = request.clone();

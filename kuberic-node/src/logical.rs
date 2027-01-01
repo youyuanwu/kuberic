@@ -184,18 +184,23 @@ pub(super) fn prepare_replay(
         let Some(remote) = state.remote_idle(&target) else {
             // A first dispatch is possible only before Open. An existing
             // RemoteIdle without a successful result must never take this path.
-            return if recovery.first_build_target() == Some(&pair.replacement)
-                && config.peers.contains(&pair.replacement)
+            let retired = recovery
+                .idle_retirement
+                .as_ref()
+                .map(|idle| idle.request(state.body.unit.clone(), state.body.service.clone()))
+                .transpose()
+                .map_err(crate::err)?;
+            return if config.peers.contains(&pair.replacement)
                 && state
                     .configuration
                     .as_ref()
                     .is_some_and(|c| c.replicas.0.len() == 2)
-                && !state.remote_idles.iter().any(|r| r.target.id == target.id)
+                && handover::unstarted_build(&state.remote_idles, &target, retired.as_ref())
                 && control.pending().drained
             {
                 Ok(())
             } else {
-                Err("missing retained Idle".into())
+                Err("unverified first build or prior Idle removal".into())
             };
         };
         let request = remote

@@ -2233,10 +2233,15 @@ fn scenario_resources(
             .context("missing operator")?;
         if scenario.repairs_pair() {
             if scenario.first_build() {
+                let instance = if matches!(scenario, Scenario::RetryIdle { .. }) {
+                    "3"
+                } else {
+                    "2"
+                };
                 deployment["spec"]["template"]["spec"]["containers"][0]["env"]
                     .as_array_mut()
                     .context("operator environment")?
-                    .push(json!({"name":"KUBERIC_TEST_HOLD_BEFORE_BUILD","value":"1"}));
+                    .push(json!({"name":"KUBERIC_TEST_HOLD_BEFORE_BUILD","value":instance}));
             }
             if let Scenario::RetryIdle { cut, .. } = scenario {
                 let env = deployment["spec"]["template"]["spec"]["containers"][0]["env"]

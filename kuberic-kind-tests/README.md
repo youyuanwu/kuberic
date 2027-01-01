@@ -153,6 +153,11 @@ committed cleanup or publication of its binding after allocation. Recovery
 must preserve both voters and any staged Pod UID, ConfigMap UID and replica
 identity. The failed A.2 Pod is no longer available in either case.
 
+`first_retry_build_fm_restart` stops the operator after A.3 completes
+NodeUp but before its first Add. Exercise a Ready A.2 under the original
+Primary and an interrupted A.2 copy under a promoted Primary. Require one
+fresh A.3 build and admission on the same binding.
+
 `retried_idle_fm_restart` interrupts the next stage with A.3 bound. With the
 original Primary, withhold the admission intent after copy. With a promoted
 Primary, withhold the three-voter status write after native admission.

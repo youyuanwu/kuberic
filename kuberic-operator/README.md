@@ -160,8 +160,9 @@ The two voters and bound replacement must still be running. Neither removal
 nor admission restart flags are needed.
 
 Before the first `AddReplica`, the new FM can [start the build](../docs/replica-manager/reconfiguration.md#before-the-first-build)
-if A.2 finished NodeUp, its RA is empty and the Primary has no record of
-the build. This does not cover an unconnected Pod or an empty A.3.
+if the replacement finished NodeUp, its RA is empty and the Primary has
+no record of the new build. For A.3, the Primary must also retain A.2's
+successful Open and completed removal. An unconnected Pod does not qualify.
 
 After native copy, the same flag covers the first replacement or its bound
 retry if the operator exited before committing `admitRepair`.

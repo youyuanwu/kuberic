@@ -159,9 +159,9 @@ The Kubernetes journeys use disposable pairs and logical routing throughout.
   holds the first retry resource creation or the binding write. Require
   two-survivor removal replay and reuse of any reserved A.3 identity.
 - [x] **FM restart with A.3 bound:** [KinD](../../kuberic-kind-tests/README.md#restart-during-idle-retirement)
-  interrupts the A.3 admission intent or its final membership write. Require
-  the same three live processes, no repeated copy, and a single admission
-  before promoting A.3.
+  interrupts the first A.3 Add, its admission intent or the final membership
+  write. Require the same bound retry, one copy and a single admission before
+  promoting A.3.
 - [x] **FM restart with one removed pair:** [KinD](../../kuberic-kind-tests/README.md#restart-with-two-survivors)
   holds the failed Pod after Secondary removal or completed Primary failover.
   It restarts the operator, checks the committed Primary and both surviving

@@ -64,8 +64,8 @@ Separate opt-ins cover a lost status write after the first native
 [Secondary removal](kuberic-operator/README.md#restart-before-the-secondary-removal-status-commit)
 or [Primary promotion](kuberic-operator/README.md#restart-before-the-promotion-status-commit).
 A [build restart](kuberic-operator/README.md#restart-after-copy-before-admission)
-can start the first copy on a connected, empty A.2 or replay a completed
-copy before the replacement's admission intent is committed. Logical routing
+can start the first copy on a connected, empty replacement, including A.3
+after verified A.2 removal, or replay a completed copy before admission. Logical routing
 lets an active copy finish; it does not start another copy.
 An [admission restart](kuberic-operator/README.md#restart-before-the-admission-status-commit)
 can recover the replacement's completed native result if the parent

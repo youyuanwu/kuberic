@@ -224,13 +224,10 @@ impl Recovery {
             .or_else(|| self.retiring_idle().map(|r| &r.assignment))
     }
 
-    /// Only the first replacement can start from an empty RA after takeover.
-    /// A retry also needs the previous Idle's removal history at the Primary.
+    /// Only the bound build target can vote with an empty RA. For a retry
+    /// the Primary must independently confirm the previous Idle's removal.
     pub fn first_build_target(&self) -> Option<&Placement> {
-        self.pending_build
-            .as_ref()
-            .filter(|_| self.idle_retirement.is_none())
-            .map(|pair| &pair.replacement)
+        self.pending_build.as_ref().map(|pair| &pair.replacement)
     }
 
     fn first_assignment(&self) -> Option<&PairReplacement> {

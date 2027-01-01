@@ -167,6 +167,32 @@ fn vacant_idle_fm_restart_after_reserving_retry_before_binding() {
 
 #[test]
 #[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn first_retry_build_fm_restart_after_ready_idle_removal() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RetryIdle {
+            cut: IdleCut::Ready,
+            promoted: false,
+            restart: IdleRestart::FirstBuild,
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn first_retry_build_fm_restart_after_interrupted_copy_under_promoted_primary() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RetryIdle {
+            cut: IdleCut::Copy,
+            promoted: true,
+            restart: IdleRestart::FirstBuild,
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
 fn retried_idle_fm_restart_replays_build_without_recopying() {
     Cluster::from_env()
         .unwrap()

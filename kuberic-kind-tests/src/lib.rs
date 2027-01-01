@@ -112,6 +112,7 @@ pub enum IdleRestart {
     PendingVacancy,
     Vacated,
     Reserved,
+    FirstBuild,
     Build,
     Admission,
     Admitted,
@@ -190,7 +191,14 @@ impl Scenario {
     }
 
     fn first_build(self) -> bool {
-        matches!(self, Self::FirstBuildFmRestart { .. })
+        matches!(
+            self,
+            Self::FirstBuildFmRestart { .. }
+                | Self::RetryIdle {
+                    restart: IdleRestart::FirstBuild,
+                    ..
+                }
+        )
     }
 
     fn recovers_build(self) -> bool {
@@ -394,6 +402,10 @@ impl Scenario {
                 restart: IdleRestart::Reserved,
                 ..
             } => "reserved-retry-fm-restart",
+            Self::RetryIdle {
+                restart: IdleRestart::FirstBuild,
+                ..
+            } => "first-retry-build-fm-restart",
             Self::RetryIdle {
                 restart: IdleRestart::Build,
                 ..
