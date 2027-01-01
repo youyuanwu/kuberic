@@ -16,7 +16,6 @@ use crate::{
 use std::sync::Arc;
 
 pub struct NativeControl {
-    pub resume_activation: crate::ActivationRecovery,
     pub work: mpsc::Sender<NativeWork>,
     pub notify: Arc<dyn Fn() -> Result<()> + Send + Sync>,
     pub pair_events: Option<mpsc::Receiver<Result<PairEvent>>>,
@@ -43,13 +42,18 @@ impl Acceptance {
         Ok(self.serial)
     }
 
-    async fn permit(&self, proposal: NativeProposal) -> Result<oneshot::Sender<Result<()>>> {
+    async fn permit(
+        &self,
+        proposal: NativeProposal,
+        state: &mut State,
+    ) -> Result<Option<oneshot::Sender<Result<()>>>> {
         let control = self
             .control
             .as_ref()
             .context("missing external native authority writer")?;
         let (accepted, permission) = oneshot::channel();
         let (completed, result) = oneshot::channel();
+        let supersedable = proposal.supersedable_idle_work();
         control
             .work
             .send(NativeWork {
@@ -60,10 +64,19 @@ impl Acceptance {
             .await
             .context("native authority observer closed")?;
         (control.notify)()?;
-        permission
-            .await
-            .context("native work owner dropped before acceptance")?;
-        Ok(completed)
+        let accepted = match state.idle_permit_budget() {
+            Some(budget) => tokio::time::timeout(budget, permission)
+                .await
+                .context("Idle authority acceptance timed out")?,
+            None => permission.await,
+        }
+        .context("native work owner dropped before acceptance")?;
+        if !accepted {
+            ensure!(supersedable, "cannot suspend unrelated native work");
+            finish_native(completed, state.suspend_idle())?;
+            return Ok(None);
+        }
+        Ok(Some(completed))
     }
 }
 
@@ -241,6 +254,10 @@ async fn run_inner(
     mut observe: impl FnMut(&Status) -> Result<()>,
 ) -> Result<()> {
     config.validate()?;
+    ensure!(
+        !config.retry_failed_idle || controls.native.is_some(),
+        "Idle retirement requires an external authority writer"
+    );
     let listener = listener.into_listener(config.fm.address)?;
     let mut state = State::new(config.clone())?;
     let mut links = vec![None; 3];
@@ -305,17 +322,14 @@ async fn drive(
     };
     let mut stopping = false;
     let mut admitted = [false; 3];
-    if let Some(((recovery, scope), resume_activation)) =
-        acceptance.control.as_mut().and_then(|control| {
-            control
-                .recovery
-                .take()
-                .map(|r| (r, control.resume_activation))
-        })
+    if let Some((recovery, scope)) = acceptance
+        .control
+        .as_mut()
+        .and_then(|control| control.recovery.take())
     {
         let recovered = tokio::time::timeout(
             Duration::from_secs(45),
-            recovery.negotiate(config, &listener, links, state, resume_activation, scope),
+            recovery.negotiate(config, &listener, links, state, scope),
         )
         .await
         .with_context(|| {
@@ -362,7 +376,10 @@ async fn drive(
                 None,
                 decision,
             );
-            let permit = acceptance.permit(proposal).await?;
+            let permit = acceptance
+                .permit(proposal, state)
+                .await?
+                .context("replay suspended")?;
             let result = if links.iter().zip(&config.nodes).all(|(link, node)| {
                 if recovery.expected.members.contains_key(&node.identity.id) {
                     link.as_ref().is_some_and(Link::is_live)
@@ -388,7 +405,9 @@ async fn drive(
         if acceptance.control.is_some() {
             let serial = acceptance.next()?;
             if let Some(proposal) = state.propose_native_operation(serial, now)? {
-                let completed = acceptance.permit(proposal.clone()).await?;
+                let Some(completed) = acceptance.permit(proposal.clone(), state).await? else {
+                    continue;
+                };
                 let result = async {
                     let outcome = state.accept_native_work(proposal, started.elapsed())?;
                     ensure!(
@@ -411,7 +430,9 @@ async fn drive(
             if acceptance.control.is_some() {
                 let serial = acceptance.next()?;
                 let proposal = state.propose_native_retry(serial, outbound, started.elapsed())?;
-                let completed = acceptance.permit(proposal.clone()).await?;
+                let Some(completed) = acceptance.permit(proposal.clone(), state).await? else {
+                    continue;
+                };
                 let result = async {
                     let outcome = state.accept_native_work(proposal, started.elapsed())?;
                     ensure!(
@@ -438,6 +459,7 @@ async fn drive(
                 let event = event?;
                 let (receipt, replacing) = match &event {
                     PairEvent::Terminated(receipt) => (receipt, false),
+                    PairEvent::RetireIdle { idle } => (idle, false),
                     PairEvent::Replace { predecessor, .. } => (predecessor, true),
                 };
                 if state.superseded(receipt) {
@@ -447,7 +469,7 @@ async fn drive(
                     .context("foreign pair event")?;
                 let proposal = state.propose_native_pair(acceptance.next()?, event, started.elapsed())?;
                 let permit = if acceptance.control.is_some() {
-                    Some(acceptance.permit(proposal.clone()).await?)
+                    acceptance.permit(proposal.clone(), state).await?
                 } else { None };
                 let result = async {
                     state.accept_native_work(proposal, started.elapsed())?;
@@ -566,7 +588,9 @@ async fn drive(
                 let serial = acceptance.next()?;
                 let proposal =
                     state.propose_native_report(serial, observation, started.elapsed())?;
-                let completed = acceptance.permit(proposal.clone()).await?;
+                let Some(completed) = acceptance.permit(proposal.clone(), state).await? else {
+                    continue;
+                };
                 let response = state
                     .accept_native_work(proposal, started.elapsed())
                     .and_then(|outcome| {

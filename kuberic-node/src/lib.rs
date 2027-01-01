@@ -3,7 +3,7 @@
 //! Standalone schema 2 can replace an explicitly fenced peer, never adopt its store.
 #![forbid(unsafe_code)]
 
-pub mod authority;
+mod authority;
 pub mod config;
 mod dispatch;
 mod handover;
@@ -113,11 +113,7 @@ struct Host {
     peers: Vec<Peer>,
     fm: Option<Link>,
     fm_binding: Binding,
-    activation_drain: Option<handover::ActivationDrain>,
-    fm_candidate: Option<Link>,
     fm_incoming: Option<Incoming>,
-    offline_reply: Option<handover::OfflineReply>,
-    add_replica_submissions: u64,
     reply_attempt: Option<(ActionId, ActionKind)>,
     #[cfg(feature = "kind-faults")]
     held_peer_reply: Option<ActionId>,
@@ -125,11 +121,8 @@ struct Host {
     delayed_activate: Option<(BindingId, Box<Incoming>)>,
     build_reply_writes: u64,
     configuration_reply_writes: u64,
-    configuration_replays: u64,
     activate_submissions: u64,
     last_activate_generation: Option<i64>,
-    activation_replays: u64,
-    early_activation_held: bool,
     logical_replays: u64,
     get_lsn_submissions: u64,
     #[cfg(feature = "kind-faults")]
@@ -216,11 +209,7 @@ impl Host {
             peers,
             fm: None,
             fm_binding: Binding::Unregistered,
-            activation_drain: None,
-            fm_candidate: None,
             fm_incoming: None,
-            offline_reply: None,
-            add_replica_submissions: 0,
             reply_attempt: None,
             #[cfg(feature = "kind-faults")]
             held_peer_reply: None,
@@ -228,11 +217,8 @@ impl Host {
             delayed_activate: None,
             build_reply_writes: 0,
             configuration_reply_writes: 0,
-            configuration_replays: 0,
             activate_submissions: 0,
             last_activate_generation: None,
-            activation_replays: 0,
-            early_activation_held: false,
             logical_replays: 0,
             get_lsn_submissions: 0,
             #[cfg(feature = "kind-faults")]
@@ -399,7 +385,6 @@ impl Host {
             status["control_pending"] = serde_json::json!({
                 "external": p.external, "command_receipts": p.command_receipts,
                 "fm_replies": node.pending_fm_replies().count(),
-                "offline_reply_suppressed": self.offline_reply.as_ref().is_some_and(|r| r.buffered),
                 "effect_receipts": p.effect_receipts, "closing": p.closing,
                 "generation_exchanges": p.generation_exchanges, "held_replies": p.held_replies,
                 "held_input": self.held_input(), "uncertain": p.uncertain.len(),
@@ -408,13 +393,6 @@ impl Host {
             status["fm_quiescent"] = (p.drained && self.held_input() == 0).into();
         }
         if let (Some(node), Some(state)) = (&self.node, state) {
-            if stage == "running" && snapshot.as_ref().is_some_and(|s| !s.fenced) {
-                if let Some(reply) = &self.offline_reply {
-                    status["offline_reply"] = reply
-                        .evidence(node, &self.config, state)
-                        .unwrap_or_default();
-                }
-            }
             let queued_replies = |body: &Configuration| {
                 let expected = handover::success(body);
                 node.pending_fm_replies()
@@ -431,16 +409,10 @@ impl Host {
                 status["failover_activation_acks"] = swap.activated.len().into();
                 status["queued_failover_replies"] = queued_replies(&swap.body).into();
             }
-            if route.is_none() {
-                status["add_replica_submissions"] = self.add_replica_submissions.into();
-            }
             status["build_reply_writes"] = self.build_reply_writes.into();
             status["configuration_reply_writes"] = self.configuration_reply_writes.into();
-            status["configuration_replays"] = self.configuration_replays.into();
             status["activate_submissions"] = self.activate_submissions.into();
             status["last_activate_generation"] = self.last_activate_generation.into();
-            status["activation_replays"] = self.activation_replays.into();
-            status["early_activation_held"] = self.early_activation_held.into();
             status["get_lsn_submissions"] = self.get_lsn_submissions.into();
             status["remote_builds"] = state.remote_idles.iter().filter_map(|remote| {
                 let request = remote.fm_request.as_ref()?;
@@ -623,13 +595,7 @@ impl Host {
         let ingress = self.config.ingress()?;
         let fresh = *self.unattached.take().expect("fresh Node");
         let fm = self.fm.as_ref().expect("bootstrapped FM");
-        let logical = self.lifetime == Lifetime::DisposablePair
-            && self
-                .config
-                .authority
-                .as_ref()
-                .is_some_and(|a| a.cohort.allocation.spec.logical_fm);
-        let (node, binding) = if logical {
+        let (node, binding) = if self.config.authority.is_some() {
             LogicalNode::new(fresh, ingress, description, fm.clone())
                 .map(|(node, id)| (Owner::Logical(Box::new(node)), id))
         } else {
@@ -854,12 +820,11 @@ fn channel_loss(
 /// the fixed owner stays alive until the caller requests local shutdown.
 /// Disposable pairs also stop on unexpected application exit or fatal drive error.
 /// The standalone native driver supplies no Kubernetes authority consumer.
-pub async fn run(
-    config: Config,
-    stop: impl Future<Output = Result<()>>,
-    authority: Option<authority::Requests>,
-) -> Result<Outcome> {
-    run_inner(config, stop, authority, None).await
+pub async fn run(config: Config, stop: impl Future<Output = Result<()>>) -> Result<Outcome> {
+    if config.authority.is_some() {
+        return Err("Kubernetes Nodes require parent observation".into());
+    }
+    run_inner(config, stop, None).await
 }
 
 pub async fn run_with_pair_events(
@@ -872,7 +837,6 @@ pub async fn run_with_pair_events(
     run_inner(
         config,
         stop,
-        None,
         Some(replacement::Events::Supervisor(
             kuberic_fm::pair_events().map_err(err)?,
         )),
@@ -883,16 +847,9 @@ pub async fn run_with_pair_events(
 async fn run_inner(
     config: Config,
     stop: impl Future<Output = Result<()>>,
-    mut authority: Option<authority::Requests>,
     events: Option<replacement::Events>,
 ) -> Result<Outcome> {
-    if authority.is_some() && config.authority.is_none() {
-        return Err(
-            "local authority requests require a bound KubericSet authority consumer".into(),
-        );
-    }
     let mut owner = Host::new(config, events)?;
-    let identity = owner.config.node.identity.native()?;
     tokio::pin!(stop);
     let started = tokio::select! {
         result = owner.startup() => result,
@@ -912,13 +869,6 @@ async fn run_inner(
                     break;
                 }
                 _ = tokio::time::sleep(Duration::from_millis(2)) => {
-                    if let Some(authority) = &mut authority {
-                        authority.advance(
-                            owner.node.as_ref().expect("started original Node"),
-                            &identity,
-                            owner.authority.as_ref().expect("validated authority consumer"),
-                        );
-                    }
                     if let Err(error) = owner.step(false).await { owner.fail(error); }
                     if Instant::now() >= status_at {
                         if let Err(error) = owner.status("running", None) { owner.fail(error); }
@@ -929,17 +879,6 @@ async fn run_inner(
                     }
                 }
             }
-        }
-    }
-    drop(authority);
-    if let handover::Handover::Connecting(task, ..) = &mut owner.handover {
-        task.abort();
-        if let Ok(Ok((link, _))) = task.await {
-            link.retire();
-            owner.fm_candidate = Some(link);
-        }
-        if let Err(error) = owner.cancel_permit() {
-            owner.fail(error);
         }
     }
     if let Err(error) = owner.status("stopping", None) {

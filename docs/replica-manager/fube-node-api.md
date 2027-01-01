@@ -8,8 +8,8 @@ owns configured-link dispatch for both Kuberic Node lifetimes. The FM,
 application runtime, Kubernetes observer and supervisor remain separate.
 This guide describes the configured API. The pin also provides
 [`LogicalNode`](fm-handover.md#r10-recovery-contract) as a separate
-attachment profile, not a mode of `rebind_fm`. Fresh disposable pairs can
-[opt in](../../kuberic-operator/README.md#logical-fm-routing). In that profile
+attachment profile, not a mode of `rebind_fm`. [Kubernetes Pods use logical
+routing](../../kuberic-operator/README.md#logical-fm-routing). In that profile
 only `LogicalNode` reads FM frames; Kuberic still owns peer link input.
 
 ## Bootstrap and ownership
@@ -144,76 +144,17 @@ after native mutation is terminal. Never resume with mixed bindings.
 
 ## FM handover
 
-Keep [Kuberic's recovery policy](../../kuberic-node/src/handover.rs) and
-[authority implementation](../../kuberic-node/src/authority.rs). The
-[pair observer](../../kuberic-node/src/observer/pairs.rs) attaches a scoped
-parent check to each owner and replacement update. The host reads the
-parent after the initial drain before authorizing negotiation, then again
-after connecting before binding the successor. Peer replacement checks
-before native mutation and before routing the accepted link. Preserve these checks:
-neither a cached notification nor a `RebindPermit` renews the grant.
-Never perform Kubernetes I/O inside `with_generation_state` or
-`FmAuthority::admit`.
+The [observer](../../kuberic-node/src/observer.rs) re-reads the exact parent
+before granting a successor or replacing a peer. The Node authorizes a
+specific successor in native generation state, then hands the dial to
+`LogicalNode`. No Kubernetes I/O occurs in the native admission lock.
 
-The host submits the original [successor proposal and update](fube-node-compatibility.md#successor-generation-negotiation)
-to `admit_fm` on the new binding. `Retained` may carry a pending native
-check; never reconstruct the frame or move it to a different executor.
-
-1. **Fence the predecessor.** On loss or a checked parent owner change,
-   stop FM traffic immediately. Normally call `revoke_fm` at once. The
-   [interrupted activation](reconfiguration.md#interrupted-secondary-activation)
-   exception below drains existing peer work first. In either case,
-   require an initial drain with no host-held input, `Closed(old_id)` and
-   evidence for a supported recovery case before preparing a permit.
-2. **Prepare.** Install the exact pending grant via `with_generation_state`.
-   `prepare_fm_rebind(old_id, target_session)` checks native state and
-   returns a single-use permit. If the connection attempt is abandoned,
-   call `cancel_fm_rebind(old_id)`. The old FM stays fenced.
-3. **Install.** Revalidate authority and recovery evidence after connecting.
-   `rebind_fm(permit, link)` rechecks the permit, drain and candidate and
-   returns a new binding ID. A failed installation requires fresh preparation.
-4. **Negotiate.** Admit only the approved generation exchanges and recovery
-   traffic. Keep polling the owner's correlated local failover unit map
-   (LFUM) upload. Withhold [host confirmation](fm-handover.md#configured-recovery-barrier)
-   until the RA consumes the LFUM acknowledgement and the send and receive
-   generations match the grant. Validate replay against committed intent. A Primary
-   recovering a build must match the original ready Idle; for a promotion
-   use the completed swap at that epoch, not an older admission.
-5. **Activate.** Call `activate_fm(new_id)` only after local LFUM confirmation,
-   inventory checks and any required exact replay submission. `Retained`
-   is not submission. Session activation does not commit membership or
-   authorize Service routing.
-
-**Before preparation**, `revoke_fm` would also stop peer sends. A Primary
-waiting for the replacement's role change can regenerate `Activate`
-on a local retry timer, and the replacement must send its original
-`ActivateReply` before uploading a completed configuration. This includes
-the interval when the Secondary is already `Complete` but its reply has
-not yet been collected or written. For this case
-only, [Kuberic](../../kuberic-node/src/dispatch.rs) retires the FM socket,
-calls `begin_fm_drain` and keeps driving and collecting without `advance`.
-It permits only that peer's activation retry or completion at the retained
-epoch. No FM input, FM sends or other peer work are admitted. On drain or
-expiry of the startup budget, revoke the binding. A timeout does not clear
-unresolved work or authorize a successor.
-
-The Primary records the empty drain before reading more peer input. If
-the replacement's reply arrives after that cut but before preparation,
-it must be the only held frame and match the original binding, generation,
-stable replica and unit. Recheck the full native drain and retained request,
-prepare the permit and transfer that frame to fube's hold in the same turn.
-Do not dial until the owner accepts it. Other held input blocks preparation.
-
-**After preparation**, the [activation continuation](../../fube/docs/cluster/ExternalRaDispatch.md#initial-drain-and-installation-predicates)
-allows matching `PeerActivate` retries and `ActivateReply` frames to be
-held **after** the initial drain. Keep them held through negotiation and
-exact `DoReconfiguration` replay. Do not require the ordinary `drained`
-flag again in place of fube's continuation check. Wait for local execution
-and receipt collection before rebind and replay: a still-executing retry
-is not a collected retry, and a refused installation consumes the permit.
-No FM result is exempt.
-Active copy, incomplete promotion, unfinished final configuration and
-late unsent replies remain refusals.
+The [recovery barrier](fm-handover.md#recovery-barrier) waits for every
+required participant before generation update, and requires correlated
+upload completion and a fresh parent check before replay. An intermediate
+configuration cannot replace a stable inventory. The logical route owns
+any retained reply through the [exact replay](fm-handover.md#connection-lifecycle).
+Standalone configured links do not take over a Kubernetes FM session.
 
 ## Diagnostics and shutdown
 
@@ -233,14 +174,7 @@ provide the following checks without exposing the underlying Node:
 - **Reply evidence.** `pending_fm_replies()` covers collected replies only.
   Use `matches_add_replica` and `matches_reconfiguration` for exact typed
   comparisons. Use `action()` and `entity()` to track the original entry.
-  Record `offline_reply` only on an empty-to-single transition with no
-  live route and an exact, unattempted result. Require both
-  `pending().effect_receipts == 0` and `pending().command_receipts == 0`
-  at capture and publication. Invalidate on any backlog, attempted send,
-  ambiguity, route restoration or changed identity. For that same reply,
-  `control_pending.offline_reply_suppressed` stays true after a receipt
-  backlog clears. Never use this
-  observation to authorize recovery or retire a reply.
+  Never use a queue observation to authorize recovery or retire a reply.
 - **Fatal pair failure.** Call `fence_failure()` before diagnostics or
   cleanup waits. This prevents even a previously accepted replacement
   from launching a successor. Stop new ingress and dispatch, but continue

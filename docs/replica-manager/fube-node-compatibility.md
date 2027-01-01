@@ -201,7 +201,7 @@ following maps the responsibilities in `kuberic-node`. The FM and wire tests use
   before it is applied; an update can be accepted for rejection. Poll
   `ProposalApplied`, `GenerationReply` and `Upload`, check actual source,
   receive/send generations and outstanding exchanges. Preserve the
-  [host readiness barrier](fm-handover.md#configured-recovery-barrier). Do not
+  [host readiness barrier](fm-handover.md#recovery-barrier). Do not
   submit replay until every participant confirms consumption. On the Primary
   activate only after exact replay submission; on other participants wait
   for completed negotiation. No inventory-only success.
@@ -233,15 +233,14 @@ for configured links, not end-to-end logical recovery on Kubernetes.
 
 ## Downstream acceptance gate
 
-Run the following on the migrated host with **only** `ControlledNode`
-after attachment. Verify that `offline_reply` is suppressed for either
-buffered receipt class, even if the backlog appears after the first sample.
+Run these checks with a single native owner per Node: `LogicalNode` on
+Kubernetes and `ControlledNode` in standalone tests.
 
 | Gate | Evidence required |
 |---|---|
 | Public API and local ownership | `cargo check --locked --workspace --all-targets`; no post-attach raw Node, adapter, upload tracker, queue drain or direct sends. Fault startup and check cleanup ownership before and after attachment. |
-| No Kubernetes dependency | `cargo test --locked -p kuberic-node` and `cargo test --locked -p kuberic-tests --test node_authority --test processes --test wire --test reconciliation`. Cover both lifetimes, registration loss, forced cleanup, switchover, repeated replacement, same-address fencing, changed grant during connection and retained input. |
-| Dedicated KinD | Run `just kind-test` or all CI shards. Require restart with original and repaired membership, removal, completed copy, admission, promotion and both activation continuations. Require [exact queued results and receipt-aware offline evidence](../../kuberic-kind-tests/README.md#offline-reply-checks) for active copy and late results. These and unfinished promotion must still refuse takeover. Verify writes and owned teardown where supported. |
+| No Kubernetes dependency | `cargo test --locked -p kuberic-node` and `cargo test --locked -p kuberic-tests --test node_access --test processes --test wire --test reconciliation`. Cover both lifetimes, registration loss, forced cleanup, switchover, repeated replacement, same-address fencing, changed grant during connection and retained input. |
+| Dedicated KinD | Run `just kind-test` or all CI shards. Verify [logical replay](../../kuberic-kind-tests/README.md#logical-fm-recovery), admission, failover, continued writes and owned teardown. |
 
 This migration does not widen recovery, enable Federation/FMM, implement
 durable restart or change authority and retry policy. New protocol behavior

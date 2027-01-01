@@ -25,7 +25,7 @@ pub use authority::CommittedSwitchover;
 pub use fm::{FmApi, FmObservation, ProcessFm};
 pub use kuberic_api::{
     AcceptedNativeIntent, Allocation, Binding, BootstrapWait, ControllerPhase, FmAuthority,
-    FrozenCohort, KubericSet, KubericSetSpec, KubericSetStatus, NativeAuthorityV1, NativeOwner,
+    FrozenCohort, KubericSet, KubericSetSpec, KubericSetStatus, NativeAuthority, NativeOwner,
     NativePredecessor, NativeRepairIntent, NativeReplicaIdentity, NodeAllocation, PairIdentity,
     PairRetirement, ServiceTemplate, SwitchoverStatus, Teardown, TeardownStage,
 };

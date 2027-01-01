@@ -215,9 +215,6 @@ pub(super) fn prepare_replay(
                     return Err("held result differs from completed configuration".into());
                 }
             }
-            Replay::Activation => {
-                return Err("incomplete activation cannot authorize logical replay".into())
-            }
         }
         reply.action().id
     };

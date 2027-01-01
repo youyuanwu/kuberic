@@ -33,6 +33,11 @@ fn crd_schema_does_not_expose_backend_local_ownership_settings_or_receipts() {
     let mut fields = BTreeSet::new();
     properties(&schema, &mut fields);
     for field in [
+        "disposablePairs",
+        "logicalFm",
+        "retryFailedIdle",
+        "testProfile",
+        "predecessorDeleted",
         "fmOwner",
         "processOwner",
         "settings",

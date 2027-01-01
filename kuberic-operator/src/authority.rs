@@ -3,7 +3,7 @@ use kuberic_fm::{AcceptedIntent, AuthorityProjection, NativeProposal};
 
 use crate::{
     AcceptedNativeIntent, ControllerPhase, FmObservation, FrozenCohort, KubericSet,
-    KubericSetStatus, NativeAuthorityV1, SwitchoverStatus,
+    KubericSetStatus, NativeAuthority, SwitchoverStatus,
 };
 
 /// A handoff effect derived from an observed committed parent, not a target request.
@@ -26,7 +26,7 @@ impl CommittedSwitchover {
 pub(crate) struct AuthorityView<'a> {
     set: &'a KubericSet,
     status: &'a KubericSetStatus,
-    authority: &'a NativeAuthorityV1,
+    authority: &'a NativeAuthority,
     projection: AuthorityProjection,
 }
 
@@ -56,15 +56,14 @@ impl<'a> AuthorityView<'a> {
     pub(crate) fn native_status(
         &self,
         proposal: &NativeProposal,
+        observation: &crate::Observation,
     ) -> Result<Option<KubericSetStatus>> {
         let cohort = self
             .status
             .cohort()
             .context("native work requires complete original bindings")?;
         let mut config = cohort.fm_config()?;
-        if cohort.allocation.spec.disposable_pairs
-            && kuberic_api::successor_of(&self.authority.owner, &cohort.allocation.fm)
-        {
+        if kuberic_api::successor_of(&self.authority.owner, &cohort.allocation.fm) {
             config.fm.identity.instance = self.authority.owner.instance;
             config.fm.generation = self.authority.owner.generation;
         }
@@ -95,52 +94,57 @@ impl<'a> AuthorityView<'a> {
                 .as_mut()
                 .context("missing versioned native authority")?
                 .update(proposal.after());
-            if cohort.allocation.spec.disposable_pairs {
-                if let Some(kuberic_fm::PairEvent::Terminated(receipt)) = proposal.pair_event() {
-                    let index = cohort
-                        .fm_config()?
-                        .nodes
-                        .iter()
-                        .position(|node| *node == receipt.placement)
-                        .context("foreign terminated placement")?;
-                    next.pair_retirement = Some(Box::new(crate::PairRetirement {
-                        container_id: None,
-                        node_id: receipt.placement.identity.id.clone(),
-                        predecessor: cohort.bindings[index].clone(),
-                        removal_epoch: None,
-                        removal_replay: None,
-                        vacated: false,
-                    }));
-                }
-                if let Some(completed) = &proposal.after().completed {
-                    if completed.members.len() == 2 {
-                        let retired = next
-                            .pair_retirement
-                            .as_mut()
-                            .context("missing confirmed predecessor")?;
-                        retired.removal_epoch = Some(completed.configuration_epoch);
-                        if let Some(removed) = proposal
-                            .removed_pair()
-                            .filter(|_| retired.container_id.is_some())
-                        {
-                            let evidence = kuberic_api::RemovalReplay {
-                                replication_endpoint: removed.replication_endpoint,
-                                service_endpoint: removed.service_endpoint,
-                                host_pid: removed.termination.host_pid,
-                                application_pid: removed.termination.application_pid,
-                            };
-                            ensure!(
-                                retired
-                                    .removal_replay
-                                    .as_ref()
-                                    .is_none_or(|old| old == &evidence),
-                                "removal changed the accepted loss evidence"
-                            );
-                            retired.removal_replay = Some(evidence);
-                        }
-                    } else if proposal.after().repair.is_none() {
-                        next.pair_retirement = None;
+            if let Some(kuberic_fm::PairEvent::RetireIdle { .. }) = proposal.pair_event() {
+                let failed = crate::pairs::failed_replacement(observation)
+                    .context("missing verified failed Idle exit")?;
+                next.failed_replacement = Some(Box::new(failed));
+                next.service_endpoint = None;
+            }
+            if let Some(kuberic_fm::PairEvent::Terminated(receipt)) = proposal.pair_event() {
+                let index = cohort
+                    .fm_config()?
+                    .nodes
+                    .iter()
+                    .position(|node| *node == receipt.placement)
+                    .context("foreign terminated placement")?;
+                next.pair_retirement = Some(Box::new(crate::PairRetirement {
+                    container_id: None,
+                    node_id: receipt.placement.identity.id.clone(),
+                    predecessor: cohort.bindings[index].clone(),
+                    removal_epoch: None,
+                    removal_replay: None,
+                    vacated: false,
+                }));
+            }
+            if let Some(completed) = &proposal.after().completed {
+                if completed.members.len() == 2 {
+                    let retired = next
+                        .pair_retirement
+                        .as_mut()
+                        .context("missing confirmed predecessor")?;
+                    retired.removal_epoch = Some(completed.configuration_epoch);
+                    if let Some(removed) = proposal
+                        .removed_pair()
+                        .filter(|_| retired.container_id.is_some())
+                    {
+                        let evidence = kuberic_api::RemovalReplay {
+                            replication_endpoint: removed.replication_endpoint,
+                            service_endpoint: removed.service_endpoint,
+                            host_pid: removed.termination.host_pid,
+                            application_pid: removed.termination.application_pid,
+                        };
+                        ensure!(
+                            retired
+                                .removal_replay
+                                .as_ref()
+                                .is_none_or(|old| old == &evidence),
+                            "removal changed the accepted loss evidence"
+                        );
+                        retired.removal_replay = Some(evidence);
                     }
+                } else if proposal.after().repair.is_none() {
+                    next.pair_retirement = None;
+                    next.failed_replacement = None;
                 }
             }
             next.configuration_epoch = proposal

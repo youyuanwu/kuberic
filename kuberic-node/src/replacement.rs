@@ -7,7 +7,7 @@ use fube_node::control::{
 use kuberic_fm::PairReplacement;
 use tokio::{net::TcpListener, sync::mpsc, time::Instant};
 
-use crate::{err, observer::pairs::Grant, Binding, Host, Peer, Placement, Result};
+use crate::{err, observer::Grant, Binding, Host, Peer, Placement, Result};
 
 pub(super) enum Events {
     Supervisor(mpsc::Receiver<anyhow::Result<PairReplacement>>),

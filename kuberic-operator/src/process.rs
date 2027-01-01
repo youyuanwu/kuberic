@@ -56,19 +56,12 @@ pub struct PairExit {
 
 #[async_trait]
 pub trait ProcessApi: Send + Sync {
-    fn supports_pairs(&self) -> bool {
-        false
-    }
-    async fn pair_exit(&self) -> Result<Option<PairExit>> {
-        Ok(None)
-    }
+    async fn pair_exit(&self) -> Result<Option<PairExit>>;
     async fn bind_pair(
         &self,
-        _cohort: &FrozenCohort,
-        _assignment: &kuberic_fm::PairReplacement,
-    ) -> Result<()> {
-        anyhow::bail!("process backend cannot replace disposable pairs")
-    }
+        cohort: &FrozenCohort,
+        assignment: &kuberic_fm::PairReplacement,
+    ) -> Result<()>;
     /// Reserve only before first allocation persistence and resource creation.
     async fn reserve(&self, allocation: &Allocation) -> Result<()>;
     async fn allocation(&self) -> Result<Option<Allocation>>;

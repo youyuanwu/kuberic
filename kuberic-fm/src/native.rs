@@ -110,6 +110,7 @@ impl NativeProposal {
 
     pub fn matches_config(&self, config: &Config) -> bool {
         self.config.schema_version == config.schema_version
+            && self.config.retry_failed_idle == config.retry_failed_idle
             && self.config.deployment == config.deployment
             && self.config.partition == config.partition
             && self.config.primary_node_id == config.primary_node_id
@@ -141,14 +142,22 @@ impl NativeProposal {
 #[must_use]
 pub struct NativeWork {
     pub proposal: NativeProposal,
-    pub(crate) accepted: oneshot::Sender<()>,
+    pub(crate) accepted: oneshot::Sender<bool>,
     pub(crate) completed: oneshot::Receiver<Result<()>>,
 }
 
 impl NativeWork {
     pub async fn accept(self) -> Result<()> {
+        self.resolve(true).await
+    }
+
+    pub async fn suspend_idle(self) -> Result<()> {
+        self.resolve(false).await
+    }
+
+    async fn resolve(self, accept: bool) -> Result<()> {
         self.accepted
-            .send(())
+            .send(accept)
             .map_err(|_| anyhow::anyhow!("original native work owner closed"))?;
         self.completed
             .await

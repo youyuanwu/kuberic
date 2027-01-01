@@ -8,14 +8,14 @@ use crate::{
     Plan, Settings,
 };
 
-pub(crate) fn initial(allocation: &Allocation, index: usize) -> Option<PairIdentity> {
-    allocation.spec.disposable_pairs.then(|| PairIdentity {
+pub(crate) fn initial(allocation: &Allocation, index: usize) -> PairIdentity {
+    PairIdentity {
         node_instance: 1,
         replica: NativeReplicaIdentity {
             replica_id: allocation.nodes[index].replica_id,
             replica_instance: 1,
         },
-    })
+    }
 }
 
 pub(crate) fn validate_rebind(
@@ -23,7 +23,7 @@ pub(crate) fn validate_rebind(
     new: &FrozenCohort,
     assignment: &PairReplacement,
 ) -> Result<()> {
-    assignment.validate(&new.allocation.deployment, &new.allocation.partition)?;
+    assignment.validate_for(&new.allocation.deployment, &new.allocation.partition, true)?;
     let nodes = new.fm_config()?.nodes;
     let index = nodes
         .iter()
@@ -56,8 +56,7 @@ pub(crate) fn failed_replacement(
     let status = set.status.as_ref()?;
     let retired = status.pair_retirement.as_ref()?;
     let native = status.native_authority.as_ref()?;
-    if status.failed_replacement.is_some()
-        || !retired.vacated
+    if !retired.vacated
         || native.accepted.is_some()
         || native.owner.holder_id != observation.fm_holder_id
         || set.metadata.deletion_timestamp.is_some()
@@ -89,6 +88,7 @@ pub(crate) fn failed_replacement(
         return None;
     }
     Some(kuberic_api::FailedReplacement {
+        vacated: false,
         binding: binding.clone(),
         removal_epoch: retired.removal_epoch?,
         container_id: container_id.clone(),
@@ -102,8 +102,7 @@ pub(crate) fn plan(observation: &Observation, settings: &Settings) -> Result<Opt
     let Some(status) = &set.status else {
         return Ok(None);
     };
-    if !set.spec.disposable_pairs
-        || status.teardown.is_some()
+    if status.teardown.is_some()
         || (observation.pair_exit.is_none() && status.pair_retirement.is_none())
         || (observation.fm.is_none()
             && matches!(
@@ -156,6 +155,16 @@ pub(crate) fn plan(observation: &Observation, settings: &Settings) -> Result<Opt
     )?;
     let retired = status.pair_retirement.as_ref();
     let exit = observation.pair_exit.as_ref();
+    ensure!(
+        !matches!(
+            status
+                .native_authority
+                .as_ref()
+                .and_then(|a| a.accepted.as_ref()),
+            Some(crate::AcceptedNativeIntent::Switchover)
+        ),
+        "pair exit during an accepted handoff"
+    );
     let index = allocation
         .nodes
         .iter()
@@ -167,7 +176,12 @@ pub(crate) fn plan(observation: &Observation, settings: &Settings) -> Result<Opt
         })
         .context("unknown failed placement")?;
     let binding = &cohort.bindings[index];
-    if retired.is_some_and(|r| r.predecessor != *binding) {
+    let idle = retired.is_some_and(|r| r.predecessor != *binding);
+    let failed = status.failed_replacement.as_deref();
+    if failed.is_some() {
+        ensure!(!deleting, "deletion interrupted failed Idle recovery");
+    }
+    if idle {
         if report.cohort != cohort
             || observation
                 .processes
@@ -182,19 +196,55 @@ pub(crate) fn plan(observation: &Observation, settings: &Settings) -> Result<Opt
             validate_rebind(&report.cohort, &cohort, pair)?;
             return Ok(Some(Plan::BindPair(Box::new(pair.clone()))));
         }
-        if let Some(exit) = exit {
-            if exit.pod_uid == binding.pod_uid && exit.placement == cohort.fm_config()?.nodes[index]
-            {
-                anyhow::bail!(
-                    "replacement replica {}/{} on {} exited during repair",
-                    exit.placement.replica_id,
-                    exit.placement.replica_instance,
-                    exit.placement.identity.id
-                );
-            }
-            anyhow::bail!("second pair exited during build");
+        if exit.is_none() && report.status.phase != Phase::AwaitingTermination {
+            ensure!(
+                failed.is_none_or(|f| f.binding != *binding),
+                "lost the retained failed Idle exit"
+            );
+            return Ok(None);
         }
-        return Ok(None);
+        ensure!(
+            exit.is_none_or(|e| e.pod_uid == binding.pod_uid),
+            "second pair exited during build"
+        );
+        let native = status
+            .native_authority
+            .as_ref()
+            .context("missing Idle authority")?;
+        let pair = &binding.pair;
+        ensure!(
+            !deleting
+                && status.phase == crate::ControllerPhase::Restoring
+                && native.accepted.is_none()
+                && native.owner.instance == allocation.fm.instance
+                && native.owner.generation == allocation.fm.generation
+                && pair.node_instance == 2
+                && failed.is_none_or(|f| f.binding == *binding),
+            "replacement replica {}/{} on {} exited during repair",
+            pair.replica.replica_id,
+            pair.replica.replica_instance,
+            allocation.nodes[index].node_id
+        );
+        // The process tracker can see the container exit before the
+        // retained Pod snapshot reaches Failed. Neither permits removal.
+        if failed.is_none()
+            && observation.pods[index].as_ref().is_some_and(|pod| {
+                pod.uid().as_ref() == Some(&binding.pod_uid)
+                    && pod.metadata.deletion_timestamp.is_none()
+                    && pod.status.as_ref().and_then(|s| s.phase.as_deref()) == Some("Running")
+            })
+        {
+            let disabled = resources::disabled_selector(set)?;
+            if !crate::projection::routing_matches(observation, &disabled)? {
+                return Ok(Some(Plan::Route(disabled)));
+            }
+            if status.service_endpoint.is_some() {
+                let mut next = status.clone();
+                next.service_endpoint = None;
+                return Ok(Some(Plan::Status(Box::new(next))));
+            }
+            return Ok(Some(Plan::Wait));
+        }
     }
     ensure!(
         report.cohort == cohort,
@@ -207,10 +257,44 @@ pub(crate) fn plan(observation: &Observation, settings: &Settings) -> Result<Opt
         "recovery requires the live process owner and no normal cleanup receipts"
     );
     let exit = exit.context("missing physical pair termination proof")?;
-    ensure!(
-        retired.is_none_or(|r| r.container_id == exit.container_id),
-        "terminated container changed"
-    );
+    let removed = idle
+        && status
+            .native_authority
+            .as_ref()
+            .and_then(|a| a.repair.as_ref())
+            .and_then(|r| r.idle_removed)
+            == Some(true);
+    if idle {
+        if let Some(failed) = failed {
+            ensure!(
+                exit.container_id.as_ref() == Some(&failed.container_id)
+                    && exit.host_pid == failed.host_pid
+                    && exit.application_pid == failed.application_pid,
+                "changed failed Idle exit"
+            );
+        }
+        if !removed {
+            let proof = failed_replacement(observation).with_context(|| {
+                format!(
+                    "unverified replacement termination: Pod phase {:?}, parent {:?}",
+                    observation.pods[index]
+                        .as_ref()
+                        .and_then(|p| p.status.as_ref())
+                        .and_then(|s| s.phase.as_ref()),
+                    status.phase
+                )
+            })?;
+            ensure!(
+                failed.is_none_or(|f| *f == proof),
+                "failed Idle evidence changed"
+            );
+        }
+    } else {
+        ensure!(
+            retired.is_none_or(|r| r.container_id == exit.container_id),
+            "terminated container changed"
+        );
+    }
     ensure!(
         binding.pod_uid == exit.pod_uid && exit.placement == cohort.fm_config()?.nodes[index],
         "pair exit changed its Pod UID or incarnation"
@@ -254,18 +338,26 @@ pub(crate) fn plan(observation: &Observation, settings: &Settings) -> Result<Opt
         deployment: allocation.deployment.clone(),
         partition: allocation.partition.clone(),
         placement: exit.placement.clone(),
-        configuration_epoch: status
-            .native_authority
-            .as_ref()
-            .and_then(|a| a.repair.as_ref())
-            .map(|r| r.predecessor.configuration_epoch)
-            .or(status.configuration_epoch)
-            .context("pair exit before stable membership")?,
+        configuration_epoch: if idle {
+            status
+                .configuration_epoch
+                .context("missing survivor epoch")?
+        } else {
+            status
+                .native_authority
+                .as_ref()
+                .and_then(|a| a.repair.as_ref())
+                .map(|r| r.predecessor.configuration_epoch)
+                .or(status.configuration_epoch)
+                .context("pair exit before stable membership")?
+        },
         host_pid: exit.host_pid,
         application_pid: exit.application_pid,
     };
     for (slot, current) in cohort.bindings.iter().enumerate() {
-        if slot == index && retired.is_some_and(|r| r.removal_epoch.is_some()) {
+        if slot == index
+            && (removed || (!idle && retired.is_some_and(|r| r.removal_epoch.is_some())))
+        {
             continue;
         }
         let pod = observation.pods[slot]
@@ -304,10 +396,22 @@ pub(crate) fn plan(observation: &Observation, settings: &Settings) -> Result<Opt
     if !crate::projection::routing_matches(observation, &disabled)? {
         return Ok(Some(Plan::Route(disabled)));
     }
+    if idle
+        && failed.is_none()
+        && report
+            .native_work
+            .as_ref()
+            .is_none_or(|work| work.supersedable_idle_work())
+    {
+        return Ok(Some(Plan::PairEvent(Box::new(PairEvent::RetireIdle {
+            idle: predecessor,
+        }))));
+    }
     if let Some(work) = &report.native_work {
         if let Some(event) = work.pair_event() {
             let proof = match event {
                 PairEvent::Terminated(proof)
+                | PairEvent::RetireIdle { idle: proof }
                 | PairEvent::Replace {
                     predecessor: proof, ..
                 } => proof,
@@ -319,9 +423,18 @@ pub(crate) fn plan(observation: &Observation, settings: &Settings) -> Result<Opt
         }
         // Survivor traffic can arrive under the new native placement before
         // the supervisor has consumed the committed replacement binding.
-        if report.status.pair_replacement.is_none() || work.pair_event().is_some() {
+        if report
+            .status
+            .pair_replacement
+            .as_ref()
+            .is_none_or(|p| p.replacement == predecessor.placement)
+            || work.pair_event().is_some()
+        {
             return native_work_plan(observation);
         }
+    }
+    if idle && !removed {
+        return Ok(Some(Plan::Wait));
     }
     let Some(retired) = retired else {
         return Ok(Some(Plan::PairEvent(Box::new(PairEvent::Terminated(
@@ -338,7 +451,7 @@ pub(crate) fn plan(observation: &Observation, settings: &Settings) -> Result<Opt
     );
     let pod = observation.pods[index].as_ref();
     let map = observation.config_maps[index].as_ref();
-    if !retired.vacated {
+    if !failed.map_or(retired.vacated, |f| f.vacated) {
         if let Some(pod) = pod {
             metadata(&pod.metadata, set, allocation, true)?;
             ensure!(
@@ -373,7 +486,11 @@ pub(crate) fn plan(observation: &Observation, settings: &Settings) -> Result<Opt
             }));
         }
         let mut next = status.clone();
-        next.pair_retirement.as_mut().unwrap().vacated = true;
+        if let Some(failed) = next.failed_replacement.as_mut() {
+            failed.vacated = true;
+        } else {
+            next.pair_retirement.as_mut().unwrap().vacated = true;
+        }
         return Ok(Some(Plan::Status(Box::new(next))));
     }
     for object in pod
@@ -455,7 +572,12 @@ pub(crate) fn plan(observation: &Observation, settings: &Settings) -> Result<Opt
     let Some(ip) = pod.status.as_ref().and_then(|s| s.pod_ip.as_ref()) else {
         return Ok(Some(Plan::Wait));
     };
-    let Some(pair) = &report.status.pair_replacement else {
+    let Some(pair) = report
+        .status
+        .pair_replacement
+        .as_ref()
+        .filter(|p| p.replacement != predecessor.placement)
+    else {
         return Ok(Some(Plan::PairEvent(Box::new(PairEvent::Replace {
             predecessor,
             removal_epoch,
@@ -474,13 +596,13 @@ pub(crate) fn plan(observation: &Observation, settings: &Settings) -> Result<Opt
         config_map_uid: map.uid().context("unidentified replacement map")?,
         ip: ip.clone(),
         control_port: binding.control_port,
-        pair: Some(PairIdentity {
+        pair: PairIdentity {
             node_instance: pair.replacement.identity.instance,
             replica: NativeReplicaIdentity {
                 replica_id: pair.replacement.replica_id,
                 replica_instance: pair.replacement.replica_instance,
             },
-        }),
+        },
     };
     validate_rebind(&cohort, &next.cohort().unwrap(), pair)?;
     Ok(Some(Plan::Status(Box::new(next))))

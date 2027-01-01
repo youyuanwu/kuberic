@@ -16,8 +16,6 @@ struct Arguments {
 enum Operation {
     Run {
         #[arg(long)]
-        experimental_disposable_pairs: bool,
-        #[arg(long, requires = "experimental_disposable_pairs")]
         experimental_healthy_fm_restart: bool,
         #[arg(long, requires = "experimental_healthy_fm_restart")]
         experimental_removed_secondary_restart: bool,
@@ -29,10 +27,6 @@ enum Operation {
         experimental_pending_promotion_restart: bool,
         #[arg(long, requires = "experimental_healthy_fm_restart")]
         experimental_admission_restart: bool,
-        #[arg(long, requires = "experimental_admission_restart")]
-        experimental_activation_restart: bool,
-        #[arg(long, requires = "experimental_admission_restart")]
-        experimental_promoted_activation_restart: bool,
         #[arg(long, requires = "experimental_healthy_fm_restart")]
         experimental_build_restart: bool,
         #[arg(long, env = "POD_NAMESPACE")]
@@ -69,15 +63,12 @@ async fn main() -> Result<()> {
             )?)?
         ),
         Operation::Run {
-            experimental_disposable_pairs,
             experimental_healthy_fm_restart,
             experimental_removed_secondary_restart,
             experimental_removed_primary_restart,
             experimental_pending_removal_restart,
             experimental_pending_promotion_restart,
             experimental_admission_restart,
-            experimental_activation_restart,
-            experimental_promoted_activation_restart,
             experimental_build_restart,
             namespace,
             advertise_ip,
@@ -102,11 +93,6 @@ async fn main() -> Result<()> {
                     requeue: Duration::from_millis(requeue_ms),
                 },
             )?;
-            let operator = if experimental_disposable_pairs {
-                operator.with_disposable_pairs()
-            } else {
-                operator
-            };
             let operator = if experimental_healthy_fm_restart {
                 operator.with_healthy_restart()
             } else {
@@ -137,15 +123,8 @@ async fn main() -> Result<()> {
             } else {
                 operator
             };
-            let operator = if experimental_activation_restart {
-                operator.with_activation_restart()
-            } else if experimental_admission_restart {
+            let operator = Arc::new(if experimental_admission_restart {
                 operator.with_admission_restart()
-            } else {
-                operator
-            };
-            let operator = Arc::new(if experimental_promoted_activation_restart {
-                operator.with_promoted_activation_restart()
             } else {
                 operator
             });

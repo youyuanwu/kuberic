@@ -21,6 +21,7 @@ pub(crate) enum Report {
     ChangeConfiguration(Configuration),
     AddPrimaryReply(AddPrimaryReply),
     AddReplicaReply(AddReplicaReply),
+    RemoveReplicaReply(RemoveReplicaReply),
     DeleteReplicaReply(DeleteReplicaReply),
     DoReconfigurationReply(ConfigurationReply),
 }
@@ -53,6 +54,7 @@ impl Report {
                     payload,
                 } => Self::DeleteReplicaReply(fm_body(payload)?),
                 FmReport::AddReplicaReply(p) => Self::AddReplicaReply(fm_body(p)?),
+                FmReport::RemoveReplicaReply(p) => Self::RemoveReplicaReply(fm_body(p)?),
                 FmReport::DoReconfigurationReply(p) => Self::DoReconfigurationReply(fm_body(p)?),
                 _ => bail!("unsupported external-FM report"),
             },
@@ -83,6 +85,11 @@ impl Report {
                 }
                 "AddPrimaryReply" => Self::AddPrimaryReply(decode_add_primary_reply(message)?.0),
                 "AddReplicaReply" => Self::AddReplicaReply(decode_add_replica_reply(message)?.0),
+                "RemoveReplicaReply" => {
+                    let (reply, owner) = decode_remove_replica_reply(message)?;
+                    ensure!(owner == Owner::Fm, "foreign removal owner");
+                    Self::RemoveReplicaReply(reply)
+                }
                 "DeleteReplicaReply" => {
                     Self::DeleteReplicaReply(decode_delete_replica_reply(message)?.0)
                 }
@@ -210,6 +217,7 @@ macro_rules! commands {
 commands! {
     AddPrimary(AddPrimary) => add_primary, add_primary_message;
     AddReplica(AddReplica) => add_replica, add_replica_message;
+    RemoveReplica(RemoveReplica) => remove_replica, remove_replica_message;
     DeleteReplica(DeleteReplica) => delete_replica, delete_replica_message;
     DoReconfiguration(DoReconfiguration) => do_reconfiguration, do_reconfiguration_message;
     ReplicaUpReply(ReplicaUp) => replica_up_reply, replica_up_reply_message;
@@ -218,6 +226,12 @@ commands! {
     ServiceTypeNotificationReply(ServiceTypeNotificationReply) => service_type_notification_reply, service_type_notification_reply_message;
     ServiceTypeEnabledReply(ServiceTypeUpdateReply) => service_type_enabled_reply, service_type_enabled_reply_message;
     ServiceTypeDisabledReply(ServiceTypeUpdateReply) => service_type_disabled_reply, service_type_disabled_reply_message;
+}
+
+impl Delivery {
+    pub fn is_add_replica(&self) -> bool {
+        matches!(self.command.as_ref(), Command::AddReplica(_))
+    }
 }
 
 impl TryFrom<Delivery> for Outbound {

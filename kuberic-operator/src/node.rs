@@ -113,7 +113,7 @@ pub async fn run(path: &Path) -> Result<std::process::ExitCode> {
     let child = owner.as_mut().context("missing original node handle")?;
     let (exit, stopping) = supervise(child, &mut term, Duration::from_secs(23)).await?;
     let cleanup = child.cleanup_with_budget(Duration::from_secs(2))?;
-    if !stopping && !exit.success() && binding.cohort.allocation.spec.disposable_pairs {
+    if !stopping && !exit.success() {
         let status: Value =
             serde_json::from_slice(&fs::read(config.run_directory.join("status.json"))?)?;
         ensure!(

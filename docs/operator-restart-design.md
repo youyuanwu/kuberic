@@ -467,7 +467,7 @@ Derive the permitted mode from the same validated authority: receipt-complete
 cleanup-only ownership does not authorize a new native FM session merely
 because its Kubernetes owner term changed.
 
-For disposable pairs, the [observer](../kuberic-node/src/observer/pairs.rs)
+For disposable pairs, the [observer](../kuberic-node/src/observer.rs)
 captures the validated assignment, retirement evidence and native authority
 with each update. The Node checks a fresh parent read before connecting to a
 successor FM and again after connection, before granting negotiation. It
@@ -566,14 +566,10 @@ source under the same native admission lock. RA's generation view no longer
 contains `fm_successor` or current-source policy. Native and Kuberic policy
 regressions are separate; neither enables the missing candidate transport.
 
-The implemented `kuberic_node::observer::NodeAuthority` provides
-separate observation and explicit authorization. It pins the original cohort
-and Pod UID, reuses `kuberic-api`'s canonical validation, and directly re-reads the parent
-at the effect boundary. It retains an owner high-water mark and freezes the exact
-local attempt before awaiting its response; an ambiguous response permits only
-an exact retry until actual native admission is observed. Its initial grant
-scope is stable full 3/2 membership, with no accepted intent, repair or teardown.
-Same-holder generation rounds also remain unsupported.
+The [Node observer](../kuberic-node/src/observer.rs) pins the launch Pod and
+allocation, validates the parent with `kuberic-api` and checks it again at
+each effect boundary. Its grant identifies the exact owner and bindings.
+
 
 Kuberic's `kuberic-node` crate now owns Node configuration, native transport/process
 composition and positive local cleanup over fube's shared native libraries.
@@ -582,11 +578,9 @@ fube runner while preserving the original supervisor/report boundary. There is
 no fube runner dependency or upstream runner-specific owner hook; the generic
 extension integration described above supplies the shared admission seam.
 
-Kuberic owns the mockable interface, bounded channel, deadlines and retry
-semantics in `kuberic_node::authority`. Its `observer::run_host` library entry
-point composes the independent observer with the live original Node without
-Kubernetes I/O on the native drive loop. Configuring the consumer before startup
-does not preauthorize unknown future owners.
+`observer::run_host` composes the parent observer and native drive loop.
+Only the logical route negotiates the FM generation. Startup never
+preauthorizes future owners.
 
 The host runs that name-filtered watch/requeue loop with scoped
 projected credentials; the supervisor explicitly forwards the checked UID/API
@@ -885,14 +879,14 @@ explicit recovery gates rather than adopting fube's local FM manager.
 
 The [current fube pin](replica-manager/fube-node-compatibility.md) includes
 [failed repair Idle retirement](replica-manager/failed-idle-retirement.md)
-without enabling a second allocation in Kuberic.
+with a second allocation only under the original live FM.
 It includes [logical FM recovery after peer exit](replica-manager/fm-handover.md)
-as a separate, opt-in profile. Kuberic still uses the configured profile,
+for Kubernetes pairs. Standalone tests also use the configured profile,
 which retains the authority extension in section 5.1 and provides
 [local supervision](../fube/docs/cluster/ExternalRaDispatch.md#local-supervision-after-attachment)
 and [exact FM reply matching](../fube/docs/cluster/ExternalRaDispatch.md#recovery-evidence)
 to `ControlledNode`. The [Kuberic host](replica-manager/fube-replica-host.md#migration-and-acceptance)
-uses this owner after fresh NodeUp and separates native generation/LFUM machinery
+attaches one owner after fresh NodeUp and separates native generation/LFUM machinery
 from Kuberic's admission policy.
 The standalone runner's [documented scope](../fube/docs/cluster/ExternalFmContainerNode.md#ordinary-fm-lfum-status)
 explicitly does not make that startup recovery or production FM rebuild.

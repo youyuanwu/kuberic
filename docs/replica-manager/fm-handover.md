@@ -1,14 +1,13 @@
 # Logical FM recovery after a disposable pair exits
 
-**Opt-in:** set `spec.logicalFm: true` on fresh disposable pairs.
-Coordinate recovery across the surviving Pods without waiting for a
+**KubericSets use logical FM routing.** Coordinate recovery across the surviving Pods without waiting for a
 terminated peer or persisting Reconfiguration Agent (RA) state on a Pod.
 
 **Status:** Kuberic pins `6e258b7` ([youyuanwu/fube#143](https://github.com/youyuanwu/fube/pull/143),
 R12), retaining the R10 [peer-exit contract](#r10-recovery-contract).
-Both lifetimes default to [`ControlledNode`](fube-node-api.md).
-The [logical owner](../../kuberic-node/src/logical.rs) requires a fresh
-Kubernetes allocation and the [existing restart flags](../../kuberic-operator/README.md#logical-fm-routing).
+Deployed Pods use the [logical owner](../../kuberic-node/src/logical.rs).
+FM takeover still requires the [restart flags](../../kuberic-operator/README.md#logical-fm-routing).
+Standalone Nodes use [`ControlledNode`](fube-node-api.md).
 
 ## Already implemented upstream
 
@@ -19,7 +18,7 @@ Kubernetes allocation and the [existing restart flags](../../kuberic-operator/RE
 | [Exact replay][replay] can supersede one held successful build or final configuration result. | The host authorizes the held action on the candidate binding. The [core][supersede] requires the applied retry and its matching result. Reconnection, matching bytes or a write alone do not prove completion. |
 | [R10 replay after peer exit][exited] admits one fenced loss for a completed volatile 3/2 configuration. | Kuberic verifies physical exit and committed loss. An absent link alone is insufficient. |
 | [R10 process tests][cases] cover termination, recovery, replacement and another FM route loss. | The two embedded survivors use a test FM ledger. Kuberic separately exercises [real Pods and operator restart](../../kuberic-kind-tests/README.md#logical-fm-recovery). |
-| [R12 retires a failed repair Idle on a fresh Add](failed-idle-retirement.md#fube-r12). | The FM must accept the removal before reassignment. Kuberic still blocks after replacement loss. |
+| [R12 retires a failed repair Idle on a fresh Add](failed-idle-retirement.md#fube-r12). | The original FM must accept removal before reassignment. No takeover during retirement. |
 
 Keep these contracts. Do not add a second router, a host queue-discard
 operation or a persistent outbox. See [Kuberic integration](#kuberic-integration).
@@ -85,7 +84,7 @@ This does not extend Kuberic's single-successor authority policy.
 
 ## Kuberic integration
 
-### Configured recovery barrier
+### Recovery barrier
 
 The [successor FM](../../kuberic-fm/src/recovery.rs) accepts every required
 native session **before** proposing a generation. A completed removal needs
@@ -109,9 +108,8 @@ opening another port or guessing a Node's identity from arrival order.
    is insufficient. The FM requires every confirmation before exact replay;
    it never sends a second `GenerationProposal`.
 
-The Node polls these exchanges alongside the configured owner, checking
-the binding, local recovery evidence and peer inputs. The configured
-activation exception still permits only fube's validated continuation.
+The Node polls these exchanges alongside the logical owner, checking
+the binding, local recovery evidence and peer inputs.
 The temporary channels carry neither replica data nor authority to change
 membership. They are scoped to the existing 45-second recovery budget.
 No Pod storage or Kubernetes write permission is required. This protocol
@@ -120,7 +118,7 @@ requires matching operator and Node versions.
 ### Connection lifecycle
 
 Keep the [exact successor claim](../../kuberic-operator/src/reconciler.rs#L170-L230),
-[parent rechecks](../../kuberic-node/src/observer/pairs.rs#L15-L107), fresh RA
+[parent rechecks](../../kuberic-node/src/observer.rs#L15-L107), fresh RA
 generation and local failover unit map (LFUM) upload. A generation is
 neither a writer fence nor a partition epoch. The [compact parent record](authority.md#proposed-durable-state)
 does not contain the live evidence needed to reconstruct the request.
@@ -133,7 +131,7 @@ does not contain the live evidence needed to reconstruct the request.
    **without installing a binding**, re-read the parent and retry the same
    assignment within the original deadline. Never redial an installed
    session or treat an uncertain write as unsubmitted.
-2. **Coordinate before update.** Both profiles use the [host barrier](#configured-recovery-barrier).
+2. **Coordinate before update.** Use the [host barrier](#recovery-barrier).
    Logical participants require [`inventory_ready()`][inventory] on each Node and
    account for host-held and in-transit peer work before **any**
    `GenerationUpdate`. A local empty queue is not distributed readiness.
@@ -174,28 +172,27 @@ preserve the accepted decision and block.
 **Addressing:** [the FM currently identifies a slot by source IP](../../kuberic-fm/src/recovery.rs#L572-L585).
 The [logical dial][dial] does not select a local IP like Kuberic's
 [`Targets` path](../../kuberic-node/src/handover.rs#L1484-L1511).
-The opt-in is limited to Kubernetes pairs where the Pod route uses its
+Logical routing is limited to Kubernetes pairs where the Pod route uses its
 assigned IP. The FM retains the original source check and validates the
 exact participant on the readiness channel and in LFUM. Standalone
 multi-address loopback uses configured links; do not relax source checks.
 
 ### Acceptance order
 
-1. **Configured links (implemented).** The FM consumes link-bound `FmReport`
+1. **Typed FM operations.** The FM consumes link-bound `FmReport`
    payloads and holds the original `NodeUp` reply through acceptance.
    [FM observation](../../kuberic-fm/src/state.rs#L1441-L1492) checks source,
    generation and bootstrap before decisions. Retries use `NodeClient` with
    the frozen request and generation. [Node handover](../../kuberic-node/src/handover.rs)
-   uses typed bootstrap metadata and native request decoders for exact replay.
-   Disposable-pair recovery uses the [host barrier](#configured-recovery-barrier).
+   requires the [host barrier](#recovery-barrier).
 2. **Logical profile on fresh disposable pairs only.** The [KinD suite](../../kuberic-kind-tests/README.md#logical-fm-recovery)
    exercises healthy and drained replay, [held copy](validation.md#unsent-build-reply-at-handover)
    and [late configuration](validation.md#unsent-configuration-reply-at-handover).
    Require one build, the same assignment and acknowledged writes through
-   promotion. Keep fixed Nodes and the configured path unchanged.
+   promotion.
 3. **Failover and admission parity.** For [interrupted replacement activation](reconfiguration.md#interrupted-secondary-activation),
    the logical host finishes the original peer exchange before inventory;
-   it does not reuse the configured profile's intermediate-LFUM exception.
+   all participants must present stable inventories.
    Retain the separate original and promoted Primary scenarios. The
    [logical promotion journeys](../../kuberic-kind-tests/README.md#logical-promotion-recovery)
    also interrupt the original election, role change, catch-up, deactivation

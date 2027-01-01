@@ -4,7 +4,7 @@ Kuberic is being rebuilt on top of [fube](fube/). The initial implementation is
 `kuberic-fm`, a process-only external FM for fube's experimental
 `external-fm-volatile-three-v1` profile.
 
-`kuberic-node` is Kuberic's own Node-host library. It owns fixed original 3/2
+`kuberic-node` is Kuberic's own Node-host library. It owns volatile 3/2
 configuration, native-session driving and positive process/resource cleanup,
 using fube's Node/RA/RAP/Hosting, ingress and transport libraries directly.
 The node crate also supplies the `kuberic-node-host` executable; the operator
@@ -22,33 +22,23 @@ operator restart or native session takeover.
 
 The FM owns fresh bootstrap, initial primary placement, sequential replica
 builds, native 3/2 admission, endpoint publication, exact retries and normal
-replica deletion. After matched native Primary application-host loss in a
-fully admitted cohort, it can reconfigure the surviving original replicas and
-publish their new Primary after final native completion. Its deterministic
-reconciliation core and native-channel adapter use the same fube codecs as the
-real nodes, with native transport supplied by fube's shared `furpc` session
-adapter. It then restores the failed original node through a fresh replica
-build and native 3/2 re-admission.
-Matched Secondary application-host loss removes that exact replica through a
-same-Primary configuration, then uses the same fresh-replica restoration path
-without changing the Primary or withdrawing its routing.
+replica deletion. Each KubericSet runs one volatile partition with three
+[disposable pairs](kuberic-operator/README.md#disposable-pairs). The RA
+host and application share a Pod lifetime. After verified container exit,
+the two survivors reconfigure, electing a Primary only if needed. A fresh
+Pod starts with an empty RA, copies the data and joins through native
+admission. If this first Idle exits before admission, the original FM can
+[replace it once](docs/replica-manager/failed-idle-retirement.md) after
+verified exit and successful Primary-side removal.
 
-By default each KubericSet supports one fresh volatile partition with three
-immutable original nodes. The Kubernetes-facing library and experimental
+The Kubernetes-facing library and experimental
 [`kuberic-operator`](kuberic-operator/README.md) are qualified against a mock
 API, local processes and an isolated KinD cluster. The operator provides a
 namespace-scoped watch/requeue loop, image build and installation manifests;
-it is not production-ready and defaults to refusing restart. The default failover is
-an application-process crash, not Node/Pod loss or a network partition.
-Repeated/reverse healthy planned 3/2 switchovers are supported through the
-original native owners, including after completed application-crash repair.
-An application crash after completed handoff uses the same native failover
-and fresh-replica restoration path on its original Pod.
-The default profile has no replica persistence/restart recovery, Node replacement, reconnect,
-resize or rolling upgrade. FM state is in-memory; restarting the FM does not
-recover the deployment. A lost original
-channel or invalid completion produces explicit control uncertainty and withdraws
-FM endpoint publication. It does **not** prove that an existing writer stopped.
+it is not production-ready. Recovery assumes healthy workers and an intact
+supervisor. A missing Pod or disconnected channel does **not** prove that
+a writer stopped. There is no persistent RA store, resize or rolling upgrade.
+FM restart recovery is experimental and disabled by default.
 Control TCP is unauthenticated and unencrypted; use a trusted, isolated network.
 
 See the [archived feature-parity tracker](docs/feature-parity.md) for missing
@@ -58,10 +48,7 @@ FM authority on KubericSet, watch-driven reconciliation and native recovery;
 it does not change current restart support.
 The [move-forward proposal](docs/move-forward-proposal.md) sequences Kuberic's
 own FM-core and durable-reconciler work, with explicit fube recovery gates.
-The [experimental disposable pair profile](kuberic-operator/README.md#experimental-disposable-pairs)
-replaces the RA host and application together after verified container
-termination. It does not need a persistent local RA store.
-Fresh disposable pairs can opt into [logical FM routing](kuberic-operator/README.md#logical-fm-routing)
+KubericSets use [logical FM routing](kuberic-operator/README.md#logical-fm-routing)
 to finish eligible peer work and replay a completed, unsent result after FM loss.
 An additional [healthy FM restart](kuberic-operator/README.md#healthy-fm-restart)
 opt-in supports a single takeover after initial admission or the first completed pair repair.
@@ -77,9 +64,9 @@ is committed. Logical routing lets the original copy finish; it does not start a
 An [admission restart](kuberic-operator/README.md#restart-before-the-admission-status-commit)
 can recover the first replacement's completed native result if the parent
 status write was interrupted.
-Separate [activation restart flags](kuberic-operator/README.md#restart-during-secondary-activation)
-can finish the first replacement when only its activation acknowledgement
-is missing at the original or newly promoted Primary.
+The same gate covers [interrupted activation](kuberic-operator/README.md#restart-during-secondary-activation):
+the original or newly promoted Primary must finish the peer exchange
+before the Nodes upload their inventories.
 
 ## Build and basic tests
 
@@ -126,14 +113,9 @@ real Kubernetes bootstrap, a quorum-acknowledged sample write/read through the
 primary Service, and finalizer-driven physical cleanup. It also deletes during
 bootstrap without publishing client access and qualifies a node completing
 cleanup before the remaining Pods receive deletion requests, without a shutdown
-barrier. Its deployed application-crash journey verifies preserved data, continued
-writes, restored redundancy and repeated changed-primary Service routing without
-replacing the original Pods.
-Secondary application-crash qualification verifies unchanged Primary routing,
-fresh native replica identities and restored redundancy on the original Pods.
-Its copy-held variant verifies that a fresh Idle cannot restore Serving or
-voting membership before real copy/build completes, then releases the barrier
-and finishes normal repair and owned teardown.
+barrier. Pod replacement after a confirmed crash must preserve the two
+survivors, the acknowledged data and the ability to write again.
+The switchover journey composes both kinds of loss with later handoffs.
 These tests require an explicitly owned KinD cluster and run with
 `just kind-test`, not ordinary workspace tests.
 
@@ -164,34 +146,15 @@ Bootstrap proceeds through separately observed facts:
 
 ### Primary application-crash failover
 
-Only a matched native dropped-replica report from the Serving Primary's original
-Node/channel, with the exact committed partition/epoch and replica incarnation,
-admits failover. The original operator/FM and all Node/control sessions must
-remain alive. Service-type changes, TCP failure and Kubernetes Pod readiness do
-not authorize promotion.
+A process failure ends the RA/application pair. The operator withdraws
+routing and checks the running container identity against the kubelet
+termination and supervisor report. A failed TCP connection, missing Pod,
+or change in readiness alone cannot authorize a new writer.
 
-The FM freezes a new configuration epoch and previous committed membership,
-marks the failed original replica down and requests native reconfiguration on an
-original Secondary. Shared RA owns GetLSN, PC/CC quorum evaluation and
-Deactivate/Activate; the FM does not invent LSNs, replication acknowledgements
-or data-loss authority. It withdraws endpoint publication while reconfiguring.
-The operator disables routing when it observes that phase and selects the exact
-new original Primary Pod UID only after validated final native completion.
-`status.primaryNodeId` describes the native-admitted current Primary; the accepted
-allocation and node configurations remain immutable.
-
-This supports a primary application crash from fully admitted original 3/2
-membership, not another loss while reconfiguration/restoration is in progress.
-Interrupted reconfiguration, missing/invalid completion and original
-channel loss block rather than granting a new writer. Operator restart, whole
-Node/Pod loss, reconnection, Node replacement and network-partition failover remain
-unsupported. Routing withdrawal is not itself writer fencing.
-
-Teardown retains the failed replica's original epoch separately from the
-survivors' completed configuration. Every original replica still requires its
-actual normal deletion acknowledgement, and every original Node/application
-requires positive physical cleanup. A crashed application may remain an owned
-zombie until owned-host retirement; successful failover is not a reaping receipt.
+The FM commits the loss intent before asking a surviving Secondary to
+reconfigure. The RA drives GetLSN, quorum checks and Deactivate/Activate.
+Only the successful final native result can change the committed Primary
+and membership. See [pair recovery](docs/replica-manager/reconfiguration.md).
 
 ### Failover candidate redirection (scripted qualification)
 
@@ -216,63 +179,25 @@ bound limits the number of completed repair/failover cycles. Changed/foreign
 reports, unavailable control and further application loss still fail closed.
 
 State, mock-controller and native-wire tests qualify report validation, retries,
-stale completion fencing, final-selected-candidate publication, fresh same-Pod
+stale completion fencing, final-selected-candidate publication, fresh Pod
 repair, later handoff and deletion. They use scripted recommendations.
 **Genuine responsive unequal-progress RA-triggered redirection remains
 unqualified**; no sample apply barrier, fube code change or new CRD API is added.
 
 ### Replica restoration
 
-SF treats volatile app-host loss as terminal, not a persisted-replica Reopen.
-After final failover completion, the FM normally deletes the exact failed
-predecessor and retains its original epoch/identity. It allocates a replica ID
-and instance strictly above every current ID/instance, retaining the original
-Node instance, Pod UID and control sessions.
-
-Native `AddReplica` drives `CreateReplica` on the failed original Node. Fube
-validates committed predecessor deletion and the fresh native creation intent.
-The committed Open's registration lookup drives shared Node/Hosting activation:
-the original owner drains old IPC/native work, reaps the exited application,
-drains its owned group and removes its hosting root before acquiring a successor.
-Successful forced predecessor cleanup remains recorded but does not veto
-restoration; failed or incomplete cleanup still blocks it. The replacement
-receives a fresh host identity and consumer gate; old IPC sessions are never revived.
-
-Shared RA/RAP performs real copy/build to a Ready Idle. The FM then requests
-same-Primary P/P, S/S and I/S admission with a configuration-epoch increment and
-unchanged data-loss epoch/sizes. Only matched final native membership completion
-returns the set to `serving`. During `restoring`, the already admitted Primary
-remains selected; the new Idle does not become a voter merely because it opened.
-After full 3/2 restoration, another primary application failure can repeat this
-workflow. Diagnostic and exact-replay histories are bounded, not the number of
-restorations. A report or completion older than the retained exact-replay window
-is rejected rather than adopted as new authority.
+After removal commits, the operator releases only the terminated pair's
+resources and binds a fresh Pod and ConfigMap. The replacement joins as
+a non-voting Idle. Only a successful copy and a separate committed
+admission restore three voters. [Failed Idle retirement](docs/replica-manager/failed-idle-retirement.md)
+allows one further replacement without another election.
 
 ### Secondary application-crash repair
 
-From fully admitted Serving membership, the FM accepts only the exact current
-Secondary's native dropped-replica report at the committed epoch. It advances
-the configuration epoch by one, preserving the Primary and data-loss epoch,
-and requests native removal of that failed Secondary. Final completion must
-retain the exact surviving Primary/Secondary identities and endpoints before
-normal predecessor deletion and fresh replica copy/build can begin.
-
-The set stays `restoring` with the admitted Primary routed throughout removal
-and rebuild. A further same-Primary epoch increment admits the fresh Idle as a
-Secondary only after native final configuration completion. Another application
-loss during any repair stage blocks; no second writer, data-loss authority or
-Node/Pod replacement is inferred.
-
-Active replica identities and retired native/host lineage remain in the original
-in-memory backend, not restart-adoptable CRD authority. The frozen allocation and
-ConfigMaps retain their original identities. Deletion during an accepted restore
-waits for its native completion with client publication disabled, then deletes
-the current replicas and verifies all original Node/application cleanup.
-
-Native grounding: Service Fabric baseline `3988b451`,
-`ra/ReconfigurationAgent.cpp::AppHostClosedProcessor`,
-`ra/FailoverUnit.cpp::CanReopenDownReplica`, and
-`fm/FailoverUnit.cpp::CreateReplica` / `fm/Replica.cpp::Reuse`.
+Secondary loss removes the exact failed pair while preserving the Primary.
+The removal and later admission advance the configuration epoch separately.
+The two survivors can serve during rebuild, but disabled routing alone
+does not prove that a writer has stopped.
 
 ### Planned switchover
 
@@ -300,8 +225,8 @@ Healthy handoffs can repeat or reverse from current fully admitted 3/2
 membership, including freshly repaired replica incarnations. After completed
 handoff, loss of the new Primary runs native failover; loss of the former
 Primary or unchanged Secondary runs same-Primary removal. Both restore a fresh
-replica on that same original Node/Pod after positive predecessor cleanup and
-real copy/build, then permit another handoff. No application spare pool or
+replica on a new Pod after verified predecessor cleanup and real copy/build,
+then permit another handoff. No application spare pool or
 persisted Reopen is involved. After failover, the desired target follows the
 admitted Primary; a historical handoff receipt does not request automatic failback.
 

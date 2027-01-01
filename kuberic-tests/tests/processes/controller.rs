@@ -42,16 +42,6 @@ async fn disposable_pair_parent_deletion_after_removal_suppresses_replacement() 
 }
 
 #[tokio::test]
-async fn real_primary_app_crash_updates_controller_routing_without_replacing_original_cohort() {
-    lifecycle(false, Fault::Primary).await;
-}
-
-#[tokio::test]
-async fn real_secondary_app_crashes_preserve_controller_primary_routing_and_original_cohort() {
-    lifecycle(false, Fault::Secondary).await;
-}
-
-#[tokio::test]
 async fn real_planned_switchover_fences_old_writer_preserves_data_and_routes_either_secondary() {
     for candidate in [0, 2] {
         lifecycle(false, Fault::Switchover(candidate)).await;
@@ -72,8 +62,6 @@ enum Fault {
     Pair(usize),
     PairDelete,
     None,
-    Primary,
-    Secondary,
     Switchover(usize),
     Composition(usize, usize),
 }
@@ -86,9 +74,8 @@ async fn run_lifecycle(delete_during_bootstrap: bool, fault: Fault) {
     let api = support::api::MockApi::default();
     let client = api.client(NAMESPACE);
     let evidence = Arc::new(support::ProcessEvidence::new());
+    let replacement = matches!(fault, Fault::Pair(_) | Fault::Composition(..));
     let settings = support::settings();
-    let replacement = matches!(fault, Fault::Pair(_));
-    let pairs = replacement || fault == Fault::PairDelete;
     let (listener, advertised, proxy) =
         kuberic_tests::fm::discovery_listener_for(3 + usize::from(replacement)).await;
     let mut supervisor = Supervisor::new(
@@ -101,8 +88,7 @@ async fn run_lifecycle(delete_during_bootstrap: bool, fault: Fault) {
     let fm = Arc::new(ProcessFm::with_listener(listener));
     let operation_budget = Duration::from_millis(settings.teardown_timeout_ms);
     let sets: Api<KubericSet> = Api::namespaced(client.clone(), NAMESPACE);
-    let mut spec = support::spec("/opt/fube/package".into(), 19003);
-    spec.disposable_pairs = pairs;
+    let spec = support::spec("/opt/fube/package".into(), 19003);
     let set = sets
         .create(&PostParams::default(), &KubericSet::new(NAME, spec))
         .await
@@ -167,7 +153,7 @@ async fn run_lifecycle(delete_during_bootstrap: bool, fault: Fault) {
             selector.get(resources::POD_UID),
             Some(&cohort.bindings[1].pod_uid)
         );
-        if pairs {
+        if matches!(fault, Fault::Pair(_) | Fault::PairDelete) {
             let victim = if let Fault::Pair(victim) = fault {
                 victim
             } else {
@@ -220,10 +206,9 @@ async fn run_lifecycle(delete_during_bootstrap: bool, fault: Fault) {
                 let current = sets.get(NAME).await.unwrap();
                 let status = current.status.as_ref().unwrap();
                 let authority = status.native_authority.as_ref().unwrap();
-                assert_eq!(authority.schema_version, 2);
+                assert_eq!(authority.schema_version, 3);
                 if let Some(retirement) = &status.pair_retirement {
                     assert_eq!(retirement.predecessor, *old);
-                    assert!(!authority.repair.as_ref().unwrap().predecessor_deleted);
                     if retirement.removal_epoch.is_some() {
                         assert_eq!(authority.members.len(), 2);
                         removed = true;
@@ -250,7 +235,7 @@ async fn run_lifecycle(delete_during_bootstrap: bool, fault: Fault) {
                         previous.config_maps[victim].as_ref().unwrap().name_any(),
                         observation.config_maps[victim].as_ref().unwrap().name_any()
                     );
-                    assert_eq!(new.bindings[victim].pair.as_ref().unwrap().node_instance, 2);
+                    assert_eq!(new.bindings[victim].pair.node_instance, 2);
                     for index in (0..3).filter(|i| *i != victim) {
                         assert_eq!(cohort.bindings[index], new.bindings[index]);
                     }
@@ -287,7 +272,7 @@ async fn run_lifecycle(delete_during_bootstrap: bool, fault: Fault) {
                 supervisor: &mut supervisor,
                 sets: &sets,
                 services: &services,
-                cohort: &cohort,
+                cohort: cohort.clone(),
                 budget: operation_budget,
                 next_write: 2,
             };
@@ -304,93 +289,6 @@ async fn run_lifecycle(delete_during_bootstrap: bool, fault: Fault) {
                 ] {
                     started = journey.step(started, Step::Transfer(target)).await;
                 }
-            }
-        } else if fault != Fault::None {
-            let cycles = if fault == Fault::Primary {
-                [(1, 0), (0, 1)]
-            } else {
-                [(0, 1), (2, 1)]
-            };
-            for ((victim, primary), (before, command, after)) in cycles.into_iter().zip([
-                ("acknowledged", "write-more", "continued"),
-                ("continued", "write-final", "final"),
-            ]) {
-                let endpoint = started
-                    .status
-                    .as_ref()
-                    .unwrap()
-                    .service_endpoint
-                    .as_ref()
-                    .unwrap()
-                    .clone();
-                wait_replicated(&endpoint).await;
-                let config = &supervisor.configs[&cohort.bindings[victim].pod_uid];
-                let predecessor: Value = serde_json::from_slice(
-                    &fs::read(config.run_directory.join("status.json")).unwrap(),
-                )
-                .unwrap();
-                let lost = crash_application(config);
-                let deadline = Instant::now() + operation_budget;
-                started = loop {
-                    let outcome = reconcile(&controller, NAME).await.unwrap();
-                    assert!(
-                        outcome.blocked.is_none(),
-                        "{outcome:?}; FM={:?}",
-                        fm.observe().await.unwrap()
-                    );
-                    supervisor.tick(&set.uid().unwrap()).await;
-                    let current = sets.get(NAME).await.unwrap();
-                    let status = current.status.as_ref().unwrap();
-                    assert_eq!(status.cohort().as_ref(), Some(&cohort));
-                    let native: Value = serde_json::from_slice(
-                        &fs::read(
-                            supervisor.configs[&cohort.bindings[victim].pod_uid]
-                                .run_directory
-                                .join("status.json"),
-                        )
-                        .unwrap(),
-                    )
-                    .unwrap();
-                    if status.phase == ControllerPhase::Serving
-                        && status.primary_node_id.as_ref()
-                            == Some(&cohort.allocation.nodes[primary].node_id)
-                        && native["replica_id"].as_i64() > predecessor["replica_id"].as_i64()
-                        && native["local_configuration_complete"] == true
-                    {
-                        let next = status.service_endpoint.as_ref().unwrap();
-                        if fault == Fault::Secondary {
-                            assert_eq!(next, &endpoint);
-                        }
-                        assert!(application(next, "read")
-                            .await
-                            .contains(&format!("value={before}")));
-                        assert!(application(next, command).await.starts_with("OK"));
-                        assert!(application(next, "read")
-                            .await
-                            .contains(&format!("value={after}")));
-                        let selector = services
-                            .get(&resources::write_service_name(NAME))
-                            .await
-                            .unwrap()
-                            .spec
-                            .unwrap()
-                            .selector
-                            .unwrap();
-                        assert_eq!(
-                            selector.get(resources::POD_UID),
-                            Some(&cohort.bindings[primary].pod_uid)
-                        );
-                        assert_application_stopped(lost);
-                        break current;
-                    }
-                    assert!(
-                        Instant::now() < deadline,
-                        "controller failover timed out: {status:?}; FM={:?}; nodes={}",
-                        fm.observe().await.unwrap(),
-                        supervisor.diagnostics()
-                    );
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                };
             }
         }
     }
@@ -471,14 +369,15 @@ async fn run_lifecycle(delete_during_bootstrap: bool, fault: Fault) {
         let status: Value =
             serde_json::from_slice(&fs::read(config.run_directory.join("status.json")).unwrap())
                 .unwrap();
-        let crashed = pairs
-            && cohort.bindings[if let Fault::Pair(index) = fault {
-                index
-            } else {
-                1
-            }]
-            .pod_uid
-                == config.run_directory.file_name().unwrap().to_str().unwrap();
+        let victim = match fault {
+            Fault::Pair(index) | Fault::Composition(_, index) => Some(index),
+            Fault::PairDelete => Some(1),
+            _ => None,
+        };
+        let crashed = victim.is_some_and(|i| {
+            cohort.bindings[i].pod_uid
+                == config.run_directory.file_name().unwrap().to_str().unwrap()
+        });
         assert_eq!(status["cleanup"]["clean"], !crashed, "{status}");
         let pid = status["application_pid"].as_u64().unwrap();
         assert!(!Path::new("/proc").join(pid.to_string()).exists());
@@ -502,7 +401,7 @@ struct Composition<'a> {
     supervisor: &'a mut Supervisor,
     sets: &'a Api<KubericSet>,
     services: &'a Api<Service>,
-    cohort: &'a FrozenCohort,
+    cohort: FrozenCohort,
     budget: Duration,
     next_write: i64,
 }
@@ -576,7 +475,13 @@ impl Composition<'_> {
                 .await;
             let current = self.sets.get(NAME).await.unwrap();
             let status = current.status.as_ref().unwrap();
-            assert_eq!(status.cohort().as_ref(), Some(self.cohort));
+            let observed = status.cohort().unwrap();
+            assert_eq!(observed.allocation, self.cohort.allocation);
+            for (index, binding) in observed.bindings.iter().enumerate() {
+                if lost.is_none_or(|(victim, _)| victim != index) {
+                    assert_eq!(binding, &self.cohort.bindings[index]);
+                }
+            }
             let selector = self
                 .services
                 .get(&resources::write_service_name(NAME))
@@ -610,12 +515,11 @@ impl Composition<'_> {
                         swap.completed && swap.previous_configuration_epoch == epoch
                     }),
                     Step::Recover(victim) => {
-                        let native = self.native(victim);
-                        native["replica_id"].as_i64() > owners[victim]["replica_id"].as_i64()
-                            && native["local_configuration_complete"] == true
+                        observed.bindings[victim].pod_uid != self.cohort.bindings[victim].pod_uid
                     }
                 };
             if ready {
+                self.cohort = observed;
                 assert_eq!(
                     selector.get(resources::POD_UID),
                     Some(&self.cohort.bindings[primary].pod_uid)
@@ -642,18 +546,11 @@ impl Composition<'_> {
                 assert_ne!(native["application_pid"], owner["application_pid"]);
                 assert!(native["replica_id"].as_i64() > owner["replica_id"].as_i64());
                 assert!(native["replica_instance"].as_i64() > owner["replica_instance"].as_i64());
-                assert!(
-                    native["retired_applications"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|retired| {
-                            retired["pid"] == pid
-                                && retired["reaped"] == true
-                                && retired["group_drained"] == true
-                                && retired["root_removed"] == true
-                        }),
-                    "missing positive cleanup for node {victim}: {native}"
+                let old = &status.bindings.as_ref().unwrap()[victim];
+                assert!(self.supervisor.finished.contains(&old.pod_uid));
+                assert_ne!(
+                    self.cohort.bindings[victim].config_map_uid,
+                    old.config_map_uid
                 );
             } else {
                 for field in [

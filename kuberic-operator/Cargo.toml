@@ -13,6 +13,9 @@ name = "kuberic-node"
 path = "src/bin/kuberic-node.rs"
 doc = false
 
+[features]
+kind-faults = []
+
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true

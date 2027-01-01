@@ -474,12 +474,9 @@ listener or recovery opt-in; Kuberic's restart refusal is unchanged.
 See the [upstream extension's exact scope](../fube/docs/cluster/MinimalFmCluster.md#fm-authority-extension).
 
 **Selected integration: direct Kubernetes observation, not grant files.** The
-`kuberic_node::observer::NodeAuthority` pins the original cohort/Pod UID,
-validates canonical authority through shared `kuberic-api`, and re-reads the
-parent before each explicit local grant. It retains a bounded owner high-water
-mark and exact pending attempt, including an ambiguous local reply. New grants
-require stable full 3/2 membership; bootstrap, teardown/cleanup-only, repair,
-in-flight intent and same-holder generation-round recovery remain blocked.
+[Node observer](../kuberic-node/src/observer.rs) pins its launch allocation and Pod UID,
+validates canonical authority through shared `kuberic-api` and re-reads the
+parent before each grant. A changed assignment cannot reuse an old grant.
 
 Kuberic now owns the `kuberic-node` host crate and its configuration, native
 session/process composition and `kuberic_node::authority` delivery boundary.

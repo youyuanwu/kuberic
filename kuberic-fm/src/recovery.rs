@@ -18,22 +18,6 @@ pub struct RemovedPair {
     pub service_endpoint: Option<String>,
 }
 
-#[derive(Clone, Copy, Default)]
-pub struct ActivationRecovery {
-    pub original: bool,
-    pub promoted: bool,
-}
-
-impl ActivationRecovery {
-    fn allows(self, config: &Config, primary: usize) -> Result<bool> {
-        Ok(if primary == config.primary_index()? {
-            self.original
-        } else {
-            self.promoted
-        })
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Recovery {
     /// Required replay result, not authority to publish it.
@@ -404,45 +388,6 @@ impl Recovery {
         })
     }
 
-    /// Compare the intermediate Primary directly to the canonical request
-    /// reconstructed from the two completed Secondary inventories.
-    pub fn validate_activation(
-        &self,
-        config: &Config,
-        index: usize,
-        info: &FailoverUnitInfo,
-        request: &DoReconfiguration,
-        policy: ActivationRecovery,
-    ) -> Result<()> {
-        let (primary, _) = self.layout(config)?;
-        ensure!(
-            policy.allows(config, primary)?
-                && self.pending_admission.is_some()
-                && index == primary
-                && info.report_from_primary
-                && !info.local_deleted
-                && info.intermediate == info.unit.current
-                && info
-                    .replicas
-                    .0
-                    .iter()
-                    .all(|r| r.intermediate_role == r.description.current_role),
-            "activation replay requires the committed Primary's enabled intermediate configuration"
-        );
-        ensure!(
-            info.unit == request.configuration.unit
-                && info.service == request.configuration.service
-                && info
-                    .replicas
-                    .0
-                    .iter()
-                    .map(|r| &r.description)
-                    .eq(&request.configuration.replicas.0),
-            "activation inventory differs from accepted repair admission"
-        );
-        Ok(())
-    }
-
     fn inventory<'a>(
         &self,
         config: &Config,
@@ -562,7 +507,6 @@ impl Recovery {
         listener: &TcpListener,
         links: &mut [Option<Link>],
         state: &State,
-        resume_activation: ActivationRecovery,
         scope: crate::RecoveryScope,
     ) -> Result<State> {
         let (primary_index, _) = self.layout(config)?;
@@ -570,7 +514,6 @@ impl Recovery {
         let mut descriptions = vec![None; 3];
         let mut inventories = vec![Vec::new(); 3];
         let mut replay = None;
-        let mut activating = None;
         for _ in 0..3 - usize::from(self.removed.is_some()) {
             let (stream, source) = listener.accept().await?;
             let index = config
@@ -632,23 +575,14 @@ impl Recovery {
                 .await
                 .map_err(anyhow::Error::msg)?;
             let info = self.inventory(config, index, &body)?;
-            if index == primary_index && info.intermediate != Epoch::default() {
+            inventories[index] = self.stable_inventory(config, index, info)?;
+            if self.pending_build.is_none() {
+                let request = self.reconstruct(config, &inventories[index])?;
                 ensure!(
-                    resume_activation.allows(config, primary_index)?
-                        && self.pending_admission.is_some(),
-                    "intermediate Primary replay is disabled"
+                    replay.as_ref().is_none_or(|old| old == &request),
+                    "survivor LFUM views disagree"
                 );
-                activating = Some(info.clone());
-            } else {
-                inventories[index] = self.stable_inventory(config, index, info)?;
-                if self.pending_build.is_none() {
-                    let request = self.reconstruct(config, &inventories[index])?;
-                    ensure!(
-                        replay.as_ref().is_none_or(|old| old == &request),
-                        "survivor LFUM views disagree"
-                    );
-                    replay = Some(request);
-                }
+                replay = Some(request);
             }
             descriptions[index] = Some(body.node);
             ensure!(
@@ -678,9 +612,6 @@ impl Recovery {
                 .as_ref()
                 .context("missing recovery inventory")?
                 .request;
-            if let Some(info) = activating {
-                self.validate_activation(config, primary_index, &info, request, resume_activation)?;
-            }
             Command::DoReconfiguration(request.clone())
         };
         Delivery::new(primary_index, generation, request)?

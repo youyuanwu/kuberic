@@ -10,6 +10,9 @@ use crate::{next_replica_identity, PairTermination, Placement};
 #[serde(untagged, deny_unknown_fields)]
 pub enum PairEvent {
     Terminated(PairTermination),
+    RetireIdle {
+        idle: PairTermination,
+    },
     Replace {
         predecessor: PairTermination,
         removal_epoch: i64,
@@ -36,7 +39,9 @@ impl PairReplacement {
         ip: std::net::Ipv4Addr,
     ) -> Result<Self> {
         ensure!(
-            removal_epoch > predecessor.configuration_epoch,
+            removal_epoch > predecessor.configuration_epoch
+                || (removal_epoch == predecessor.configuration_epoch
+                    && predecessor.placement.identity.instance == 2),
             "missing removal epoch"
         );
         let mut replacement = predecessor.placement.clone();
@@ -68,8 +73,18 @@ impl PairReplacement {
     }
 
     pub fn validate(&self, deployment: &str, partition: &str) -> Result<()> {
+        self.validate_for(deployment, partition, false)
+    }
+
+    pub fn validate_for(
+        &self,
+        deployment: &str,
+        partition: &str,
+        retry_failed_idle: bool,
+    ) -> Result<()> {
         ensure!(
-            self.predecessor.deployment == deployment
+            (retry_failed_idle || self.removal_epoch > self.predecessor.configuration_epoch)
+                && self.predecessor.deployment == deployment
                 && self.predecessor.partition == partition
                 && *self
                     == Self::allocate(

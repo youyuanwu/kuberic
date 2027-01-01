@@ -8,11 +8,11 @@ their named parent and report observations over the control channel. They
 cannot patch status, issue a grant or elect an FM. A separate per-replica CRD
 would not make a lost RA's evidence more trustworthy.
 
-## Local version 2 records
+## Pair authority records
 
-`spec.disposablePairs` selects `nativeAuthority.schemaVersion: 2` only for
-a new allocation. The version 1 path keeps its original immutable bindings.
-In version 2, `bindings[i].pair` carries the current Node instance and
+The operator assigns `nativeAuthority.schemaVersion: 3` to new sets.
+This is distinct from the native disposable-pair wire profile (schema 2).
+`bindings[i].pair` carries the current Node instance and
 replica identity alongside the Pod UID, ConfigMap UID, IP and control port.
 `allocation.nodes[i]` remains the stable slot and initial seed.
 
@@ -44,9 +44,13 @@ cannot authorize [two-survivor replay](reconfiguration.md#completed-pair-removal
 
 If the [bound Idle fails before admission](reconfiguration.md#replacement-loss-during-copy),
 `failedReplacement` records its verified container exit without overwriting
-`pairRetirement`. It is valid only on a blocked set with that exact binding,
-the two-member removal epoch, no accepted intent and no published endpoint.
-It cannot authorize a new launch, peer update, native removal or slot reuse.
+`pairRetirement`. Physical exit alone cannot authorize slot reuse.
+The original owner commits it together with `repair.idleRemoved: false`,
+excluding `admitRepair` for A.2. Native removal acceptance changes that
+field to `true` before cleanup can mark `failedReplacement.vacated`.
+Only then can the FM allocate the next identity and bind new resource
+UIDs. A.1 and A.2 evidence stays until A.3 admission commits. This
+[protocol](failed-idle-retirement.md) does not support owner takeover.
 
 ## Proposed durable state
 

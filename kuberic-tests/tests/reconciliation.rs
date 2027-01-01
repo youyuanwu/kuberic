@@ -128,68 +128,6 @@ fn healthy_replay_reproduces_first_pair_readmission_after_either_role_is_lost() 
         let mut interrupted = recovery.clone();
         interrupted.pending_admission = Some(Box::new(pending));
         assert_eq!(interrupted.replay(&config, &members).unwrap(), original);
-        let activation = FailoverUnitInfo {
-            unit: original.configuration.unit.clone(),
-            intermediate: original.configuration.unit.current,
-            service: original.configuration.service.clone(),
-            report_from_primary: true,
-            replicas: ObjectArray(
-                original
-                    .configuration
-                    .replicas
-                    .0
-                    .iter()
-                    .map(|r| ReplicaInfo {
-                        description: r.clone(),
-                        intermediate_role: r.current_role,
-                    })
-                    .collect(),
-            ),
-            local_deleted: false,
-        };
-        let primary = admission.node;
-        let promoted = victim == config.primary_index().unwrap();
-        let policy = kuberic_fm::ActivationRecovery {
-            original: !promoted,
-            promoted,
-        };
-        let wrong_role = kuberic_fm::ActivationRecovery {
-            original: promoted,
-            promoted: !promoted,
-        };
-        assert!(recovery
-            .validate_activation(&config, primary, &activation, &original, policy)
-            .is_err());
-        assert!(interrupted
-            .validate_activation(&config, primary, &activation, &original, Default::default())
-            .is_err());
-        assert!(interrupted
-            .validate_activation(&config, primary, &activation, &original, wrong_role)
-            .is_err());
-        interrupted
-            .validate_activation(&config, primary, &activation, &original, policy)
-            .unwrap();
-        assert!(interrupted
-            .validate_activation(&config, victim, &activation, &original, policy)
-            .is_err());
-        for fault in 0..10 {
-            let mut bad = activation.clone();
-            match fault {
-                0 => bad.unit.previous.configuration -= 1,
-                1 => bad.intermediate.configuration -= 1,
-                2 => bad.replicas.0[2].intermediate_role = NativeReplicaRole::Idle,
-                3 => bad.replicas.0[2].description.previous_role = NativeReplicaRole::Secondary,
-                4 => bad.replicas.0[2].description.node.instance -= 1,
-                5 => bad.report_from_primary = false,
-                6 => bad.local_deleted = true,
-                7 => bad.replicas.0[1].description.state = NativeReplicaState::InBuild,
-                8 => bad.replicas.0[2].description.replication_endpoint.push('x'),
-                _ => bad.replicas.0[0].description.service_endpoint.push('x'),
-            }
-            assert!(interrupted
-                .validate_activation(&config, primary, &bad, &original, policy)
-                .is_err());
-        }
         assert!(interrupted.replay(&config, &survivors.replicas.0).is_err());
         let mut idle = members.clone();
         idle.iter_mut()
@@ -512,6 +450,157 @@ fn disposable_pair_never_promotes_on_timeout_stale_evidence_or_a_second_disconne
     assert_eq!(state.phase(), Phase::ControlUnknown);
     assert_eq!(state.authority_projection(), accepted);
     assert!(state.status().service_endpoint.is_none());
+}
+
+#[test]
+fn failed_idle_requires_exit_and_exact_primary_removal_before_one_new_assignment() {
+    for victim in [0, 1] {
+        for cut in ["copy", "queued", "ready"] {
+            let mut config = config();
+            config.schema_version = kuberic_fm::Lifetime::DisposablePair as u32;
+            config.retry_failed_idle = true;
+            let mut state = State::new(config.clone()).unwrap();
+            bootstrap(&mut state, &config);
+            let initial = decode_do_reconfiguration_reply(&serving(&mut state)[3].1)
+                .unwrap()
+                .0;
+            let original = pair_termination(&config, &initial, victim);
+            state.confirm_pair_termination(original.clone()).unwrap();
+            let removal = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
+            let survivors = completion(&removal.message);
+            state.observe(removal.node, &survivors).unwrap();
+            let survivors = decode_do_reconfiguration_reply(&survivors).unwrap().0;
+            let epoch = survivors.unit.current.configuration;
+            state.begin_pair_repair(original, epoch).unwrap();
+            let inventory = replica_up_message(
+                &ReplicaUp {
+                    last: true,
+                    ..Default::default()
+                },
+                Owner::Fm,
+            )
+            .unwrap();
+            config.nodes[victim] = state.status().pair_replacement.unwrap().replacement;
+            state.observe(victim, &node_up(&config, victim)).unwrap();
+            state.observe(victim, &inventory).unwrap();
+            let build = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
+            let add = completion(&build.message);
+            let pending =
+                (cut != "copy").then(|| state.propose_observation(build.node, &add).unwrap());
+            let idle = pair_termination(&config, &survivors, victim);
+            let event = kuberic_fm::PairEvent::RetireIdle { idle: idle.clone() };
+            if cut == "ready" {
+                state.accept_observation(pending.clone().unwrap()).unwrap();
+                let mut admitted = state.clone();
+                admitted.reconcile(Duration::ZERO).unwrap();
+                assert!(admitted
+                    .propose_native_pair(1, event.clone(), Duration::ZERO)
+                    .is_err());
+                assert!(admitted.disconnected(victim).is_err());
+            }
+            let before = state.authority_projection();
+            state.disconnected(victim).unwrap();
+            assert_eq!(state.phase(), Phase::AwaitingTermination);
+            assert!(state.reconcile(Duration::ZERO).unwrap().is_empty());
+            assert!(state
+                .clone()
+                .reconcile(Duration::from_millis(config.operation_timeout_ms))
+                .is_err());
+            assert!(state.begin_pair_repair(idle.clone(), epoch).is_err());
+            assert_eq!(state.authority_projection(), before);
+            if cut == "queued" {
+                state.accept_observation(pending.unwrap()).unwrap();
+                assert!(state.propose_admission().unwrap().is_none());
+            }
+            let retire = state.propose_native_pair(2, event, Duration::ZERO).unwrap();
+            state
+                .accept_native_proposal(retire, Duration::ZERO)
+                .unwrap();
+            state.observe(build.node, &add).unwrap();
+            let remove = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
+            let request = decode_remove_replica(&remove.message).unwrap().0;
+            let mut reply = decode_add_replica_reply(&add).unwrap().0;
+            assert_eq!(
+                request.replica,
+                if cut == "ready" {
+                    reply.replica.clone()
+                } else {
+                    decode_add_replica(&build.message).unwrap().0.replica
+                }
+            );
+            reply.replica.state = NativeReplicaState::Dropped;
+            let result = remove_replica_reply_message(&reply, Owner::Fm).unwrap();
+            assert!(state.propose_observation(2, &result).is_err());
+            for change in 0..5 {
+                let mut wrong = reply.clone();
+                match change {
+                    0 => wrong.error = -1,
+                    1 => wrong.unit.current.configuration += 1,
+                    2 => wrong.replica.instance += 1,
+                    3 => wrong.replica.state = NativeReplicaState::Ready,
+                    _ if cut == "ready" => wrong.replica.replication_endpoint.push_str("-changed"),
+                    _ => wrong.replica.replication_endpoint.clear(),
+                }
+                assert!(state
+                    .propose_observation(
+                        build.node,
+                        &remove_replica_reply_message(&wrong, Owner::Fm).unwrap()
+                    )
+                    .is_err());
+            }
+            let now = Duration::from_millis(config.retry_interval_ms);
+            let retry = state.reconcile(now).unwrap().pop().unwrap();
+            assert_eq!(remove, retry);
+            let accepted = state
+                .propose_native_observation(3, build.node, &result, now)
+                .unwrap();
+            assert_eq!(
+                accepted.before().repair.as_ref().unwrap().idle_removed,
+                Some(false)
+            );
+            assert_eq!(
+                accepted.after().repair.as_ref().unwrap().idle_removed,
+                Some(true)
+            );
+            assert!(state.begin_pair_repair(idle.clone(), epoch).is_err());
+            assert!(state
+                .clone()
+                .accept_native_proposal(
+                    accepted.clone(),
+                    Duration::from_millis(config.operation_timeout_ms)
+                )
+                .is_err());
+            state.accept_native_proposal(accepted, now).unwrap();
+            state.begin_pair_repair(idle.clone(), epoch).unwrap();
+            let assignment = state.status().pair_replacement.unwrap();
+            assert!(assignment
+                .validate(&config.deployment, &config.partition)
+                .is_err());
+            assignment
+                .validate_for(&config.deployment, &config.partition, true)
+                .unwrap();
+            config.nodes[victim] = assignment.replacement;
+            assert_eq!(config.nodes[victim].identity.instance, 3);
+            assert!(config.nodes[victim].replica_id > idle.placement.replica_id);
+            state.observe(victim, &node_up(&config, victim)).unwrap();
+            state.observe(victim, &inventory).unwrap();
+            let fresh = state.reconcile(now).unwrap().pop().unwrap();
+            state.observe(build.node, &result).unwrap();
+            state.observe(build.node, &add).unwrap();
+            assert!(state.clone().disconnected(victim).is_err());
+            assert!(state.propose_admission().unwrap().is_none());
+            state
+                .observe(fresh.node, &completion(&fresh.message))
+                .unwrap();
+            let admission = state.reconcile(now).unwrap().pop().unwrap();
+            assert_eq!(state.authority_projection().completed, before.completed);
+            state
+                .observe(admission.node, &completion(&admission.message))
+                .unwrap();
+            assert_eq!(state.phase(), Phase::Serving);
+            assert_eq!(state.status().configuration_epoch, Some(epoch + 1));
+        }
+    }
 }
 
 #[test]

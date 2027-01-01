@@ -1,12 +1,10 @@
 # Replace a failed repair Idle without losing the two voters
 
-**Implemented in [fube R12](#fube-r12), not enabled in Kuberic.** The
-original Kuberic proposal called this work R11. Upstream used R11 for
+**Automatic for KubericSets under the original live operator.** See
+[logical FM routing](../../kuberic-operator/README.md#logical-fm-routing).
+The original Kuberic proposal called this work R11. Upstream used R11 for
 persisted Node restart and delivered the volatile RA change in
 [youyuanwu/fube#143](https://github.com/youyuanwu/fube/pull/143) (`6e258b7`).
-Kuberic still [blocks on replacement loss](reconfiguration.md#replacement-loss-during-copy);
-the [FM and allocation policy](#kuberic-follow-up-after-upstream-qualification)
-remains a proposal.
 
 After voter A.1 exits, B and C complete removal or failover at epoch E.
 B is the Primary. A.2 starts empty on the same Node ID and dies during
@@ -153,17 +151,18 @@ outside this recovery path.
 
 ## Kuberic follow-up after upstream qualification
 
-This needs a new opt-in for fresh allocations, not adoption of an existing
-`Blocked` set. [Blocking invalidates the FM][block] today. For the eligible
-case, withdraw routing and suspend admission **before** invalidation while
-preserving both survivor sessions. [Kuberic FM][stop] currently refuses
-this loss. Disabled routing is not a writer fence.
+The operator freezes version 3 of the parent authority at allocation. It does
+not adopt an existing `Blocked` set. [Blocking invalidates the FM][block].
+For the eligible case [Kuberic FM][stop] suspends the original build
+without invalidating the survivor sessions. Disabled routing is not a writer fence.
 
 - Commit a pending retirement against the original parent revision, owner,
   two voters, E and exact A.2 assignment. Serialize it against `admitRepair`;
   on conflict reread, never infer the winner from delivery order. Require
   the existing [physical proof][proof] and record native acceptance
-  separately. Extend [typed FM dispatch][dispatch] for Remove and its reply.
+  separately. `nativeAuthority.repair.idleRemoved` is absent before retirement,
+  `false` while pending and `true` only after the successful matching reply
+  passes [typed FM dispatch][dispatch] and its parent write commits.
 - Stop Add retries and ignore late Add results. Join A.2's failed links
   but keep its placement configured. On B's live FM link retry the same
   Remove at E using the original InBuild descriptor if FM did not accept
@@ -173,9 +172,10 @@ this loss. Disabled routing is not a writer fence.
   a reply from A.2. Do not rebind on queued, in-flight or uncertain delivery.
 - Only after both proofs may cleanup release A.2's exact Pod finalizer
   and ConfigMap. Retain A.1's voter-loss history and A.2's failed binding.
-  Replace the [single-successor check][authority] with a versioned, bounded
-  second allocation by resource-version compare-and-swap. Advance past all
-  issued identities, bind fresh Pod and ConfigMap UIDs before launch, and
+  `failedReplacement.vacated` records cleanup, not native success. The
+  [authority check][authority] allows one more allocation by resource-version
+  compare-and-swap. Advance past all issued identities, bind fresh Pod
+  and ConfigMap UIDs before launch, and
   revalidate on both survivors. Reuse [fenced peer replacement][binding]
   on B and C. Only `Busy` is retryable within the original deadline. C
   needs no local RAP receipt for B's removal. Do not model A.2 as a removed voter.
@@ -190,7 +190,7 @@ this loss. Disabled routing is not a writer fence.
 |---|---|
 | fube RA and dispatch | Reject premature Add, failed removal, wrong binding, same/lower identity and a second live Idle. Verify removal replay before rebind and no mutation on rejected Add. After rebind, late A.2 Open, build, removal and FM replies cannot affect A.3 or satisfy its admission. |
 | fube processes | For both Primary histories, interrupt copy, hold a successful build reply, and lose an accepted Ready Idle before admission. Exercise cancellation then retry, and a lost Remove reply. Require unchanged B/C processes and E, one successful A.3 copy and one E+1 admission. Keep the existing [link-loss refusal][refusal]. |
-| Kuberic local and KinD | Race EOF, verified exit, admission and conflicting/lost status writes. No exit proof or no native removal means no A.3. Verify fresh UIDs, retained survivor identities, acknowledged data and continuing writes after promoting A.3, then finalizer-driven teardown. Keep [today's refusal tests][kind] with the opt-in off. |
+| Kuberic local and KinD | Race EOF, verified exit, admission and conflicting/lost status writes. No exit proof or no native removal means no A.3. Verify fresh UIDs, retained survivor identities, acknowledged data and continuing writes after promoting A.3, then finalizer-driven teardown. Keep [refusal cases][kind] as test-only controls. |
 
 [lifecycle]: https://learn.microsoft.com/en-us/azure/service-fabric/service-fabric-concepts-replica-lifecycle#replicas-of-stateful-services
 [snapshot]: https://github.com/microsoft/service-fabric/commit/3cccfcae4eac60f990e5fb31152d8aa93930619d
@@ -228,9 +228,9 @@ this loss. Disabled routing is not a writer fence.
 [process]: ../../fube/crates/tools/fube-cluster/src/node/report_tests/controlled/logical/process.rs#L405-L591
 [binding]: ../../fube/crates/libs/fube-node/src/control/controlled/bindings.rs#L229-L278
 [refusal]: ../../fube/crates/tools/fube-cluster/src/tests.rs#L7113-L7116
-[stop]: ../../kuberic-fm/src/state.rs#L3088-L3099
-[block]: ../../kuberic-operator/src/reconciler.rs#L947-L966
-[proof]: authority.md#local-version-2-records
+[stop]: ../../kuberic-fm/src/state.rs
+[block]: ../../kuberic-operator/src/reconciler.rs
+[proof]: authority.md#pair-authority-records
 [dispatch]: ../../kuberic-fm/src/operations.rs
-[authority]: ../../kuberic-api/src/authority.rs#L479-L505
-[kind]: ../../kuberic-kind-tests/README.md#replacement-loss-during-copy
+[authority]: ../../kuberic-api/src/authority.rs
+[kind]: ../../kuberic-kind-tests/README.md#retry-a-failed-idle

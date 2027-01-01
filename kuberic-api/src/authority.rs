@@ -33,6 +33,7 @@ pub fn restart_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
     };
     ensure!(
         set.metadata.deletion_timestamp.is_none()
+            && status.failed_replacement.is_none()
             && set.spec == cohort.allocation.spec
             && set.metadata.generation == Some(cohort.allocation.generation)
             && (status.phase == original_phase
@@ -77,11 +78,7 @@ pub fn restart_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
                         .as_ref()
                         .is_some_and(|id| !id.is_empty())
                     && retired.predecessor != cohort.bindings[index]
-                    && retired
-                        .predecessor
-                        .pair
-                        .as_ref()
-                        .is_some_and(|pair| pair.node_instance == 1)
+                    && retired.predecessor.pair.node_instance == 1
                     && repair.predecessor.identity.replica_id
                         == cohort.allocation.nodes[index].replica_id
                     && !expected.members.contains_key(&repair.node_id),
@@ -243,13 +240,9 @@ pub fn validate_authority(set: &KubericSet) -> Result<AuthorityProjection> {
                 .is_some_and(|revision| !revision.is_empty()),
         "native authority changed its parent identity or revision"
     );
-    let pairs = allocation.spec.disposable_pairs;
     let holder = uuid::Uuid::parse_str(&authority.owner.holder_id)?;
     ensure!(
-        authority.schema_version == if pairs { 2 } else { 1 }
-            && set.spec.disposable_pairs == pairs
-            && set.spec.logical_fm == allocation.spec.logical_fm
-            && (!set.spec.logical_fm || pairs)
+        authority.schema_version == crate::NativeAuthority::VERSION
             && !holder.is_nil()
             && authority.owner.instance >= allocation.fm.instance
             && authority.owner.instance > 0
@@ -259,10 +252,8 @@ pub fn validate_authority(set: &KubericSet) -> Result<AuthorityProjection> {
     );
     if let Some(cohort) = status.cohort() {
         cohort.fm_config()?;
-        if pairs {
-            validate_pairs(status, &cohort, authority)?;
-        }
-    } else if pairs {
+        validate_pairs(status, &cohort, authority)?;
+    } else {
         ensure!(
             matches!(authority.accepted, Some(AcceptedNativeIntent::Bootstrap))
                 && authority.members.is_empty()
@@ -271,12 +262,19 @@ pub fn validate_authority(set: &KubericSet) -> Result<AuthorityProjection> {
         );
     }
     ensure!(
-        status.pair_retirement.is_none() || (pairs && status.bindings.is_some()),
+        status.pair_retirement.is_none() || status.bindings.is_some(),
         "pair retirement has no versioned bindings"
     );
     ensure!(
         status.failed_replacement.is_none() || status.pair_retirement.is_some(),
         "failed replacement has no predecessor retirement"
+    );
+    ensure!(
+        authority
+            .repair
+            .as_ref()
+            .is_none_or(|r| r.idle_removed.is_none() || status.failed_replacement.is_some()),
+        "Idle removal lacks physical evidence or allocation authority"
     );
     let mut ids = std::collections::BTreeSet::new();
     ensure!(
@@ -380,7 +378,6 @@ pub fn validate_authority(set: &KubericSet) -> Result<AuthorityProjection> {
             ensure!(
                 completed.members.len() == 3
                     && repair.successor.is_none()
-                    && !repair.predecessor_deleted
                     && completed
                         .members
                         .get(&repair.node_id)
@@ -432,12 +429,11 @@ pub fn validate_authority(set: &KubericSet) -> Result<AuthorityProjection> {
                 .context("repair admission has no lineage")?;
             ensure!(
                 completed.members.len() == 2
-                    && (repair.predecessor_deleted || pairs)
                     && repair.successor.is_some()
                     && completed.configuration_epoch.checked_add(1) == Some(*configuration_epoch)
                     && (completed.configuration_epoch & !0xffff_ffff)
                         == (configuration_epoch & !0xffff_ffff),
-                "repair admission lacks deletion, allocation or its same-Primary epoch"
+                "repair admission lacks allocation or its same-Primary epoch"
             );
             Some(AcceptedIntent::AdmitRepair {
                 configuration_epoch: *configuration_epoch,
@@ -466,7 +462,7 @@ pub fn validate_authority(set: &KubericSet) -> Result<AuthorityProjection> {
                     && repair.predecessor.replica_id >= 0
                     && repair.predecessor.replica_instance > 0
                     && repair.predecessor.configuration_epoch > 0
-                    && (status.teardown.is_none() || (pairs && repair.successor.is_none())),
+                    && (status.teardown.is_none() || repair.successor.is_none()),
                 "repair changed its original predecessor scope"
             );
             if !matches!(accepted, Some(AcceptedIntent::Loss { .. })) {
@@ -476,7 +472,7 @@ pub fn validate_authority(set: &KubericSet) -> Result<AuthorityProjection> {
                         && repair.predecessor.configuration_epoch < completed.configuration_epoch,
                     "repair predecessor is still admitted or has contradictory history"
                 );
-                let expected = kuberic_fm::next_replica_identity(
+                let mut expected = kuberic_fm::next_replica_identity(
                     allocation
                         .nodes
                         .iter()
@@ -492,16 +488,29 @@ pub fn validate_authority(set: &KubericSet) -> Result<AuthorityProjection> {
                             repair.predecessor.replica_instance,
                         ))),
                 )?;
+                if let Some(failed) = &status.failed_replacement {
+                    let idle = &failed.binding.pair;
+                    ensure!(
+                        kuberic_fm::ReplicaIdentity::from(&idle.replica) == expected,
+                        "failed Idle was not the first issued successor"
+                    );
+                    if failed.vacated && repair.successor.as_ref() != Some(&idle.replica) {
+                        expected = kuberic_fm::next_replica_identity([(
+                            expected.replica_id,
+                            expected.replica_instance,
+                        )])?;
+                    }
+                }
                 ensure!(
-                    (pairs && repair.successor.is_none())
-                        || repair.successor.as_ref().is_some_and(|successor| {
-                            successor.replica_id == expected.replica_id
-                                && successor.replica_instance == expected.replica_instance
-                        }),
+                    repair.successor.as_ref().is_none_or(|successor| {
+                        successor.replica_id == expected.replica_id
+                            && successor.replica_instance == expected.replica_instance
+                    }),
                     "repair discarded or reallocated its fresh successor"
                 );
             }
             Ok(kuberic_fm::RepairIntent {
+                idle_removed: repair.idle_removed,
                 node_id: repair.node_id.clone(),
                 predecessor: kuberic_fm::PredecessorReplica {
                     identity: kuberic_fm::ReplicaIdentity {
@@ -511,7 +520,7 @@ pub fn validate_authority(set: &KubericSet) -> Result<AuthorityProjection> {
                     configuration_epoch: repair.predecessor.configuration_epoch,
                 },
                 successor: repair.successor.as_ref().map(Into::into),
-                predecessor_deleted: repair.predecessor_deleted,
+                predecessor_deleted: false,
             })
         })
         .transpose()?;
@@ -578,11 +587,11 @@ pub fn validate_authority(set: &KubericSet) -> Result<AuthorityProjection> {
 fn validate_pairs(
     status: &crate::KubericSetStatus,
     cohort: &crate::FrozenCohort,
-    authority: &crate::NativeAuthorityV1,
+    authority: &crate::NativeAuthority,
 ) -> Result<()> {
     let mut uids = std::collections::BTreeSet::new();
     for (slot, binding) in cohort.allocation.nodes.iter().zip(&cohort.bindings) {
-        let pair = binding.pair.as_ref().context("missing pair identity")?;
+        let pair = &binding.pair;
         ensure!(
             crate::component(&binding.pod_uid)
                 && crate::component(&binding.config_map_uid)
@@ -609,20 +618,39 @@ fn validate_pairs(
         .iter()
         .position(|slot| slot.node_id == retired.node_id)
         .context("foreign retired slot")?;
-    let old = retired
-        .predecessor
-        .pair
-        .as_ref()
-        .context("missing retired identity")?;
+    let old = &retired.predecessor.pair;
     let current = &cohort.bindings[node];
+    let mut previous = old;
     if let Some(failed) = &status.failed_replacement {
+        let retry = repair.idle_removed.is_some();
+        let rebound = current != &failed.binding;
+        let idle = &failed.binding.pair;
         ensure!(
-            status.phase == crate::ControllerPhase::Blocked
+            (status.phase == crate::ControllerPhase::Blocked
+                || (retry && status.phase == crate::ControllerPhase::Restoring))
                 && status.service_endpoint.is_none()
                 && status.teardown.is_none()
-                && authority.accepted.is_none()
+                && (authority.accepted.is_none()
+                    || (rebound
+                        && matches!(
+                            authority.accepted,
+                            Some(AcceptedNativeIntent::AdmitRepair { .. })
+                        )))
+                && (!retry
+                    || (old.node_instance == 1
+                        && idle.node_instance == 2
+                        && authority.owner.instance == cohort.allocation.fm.instance
+                        && authority.owner.generation == cohort.allocation.fm.generation))
+                && (!failed.vacated || repair.idle_removed == Some(true))
+                && (!rebound || failed.vacated)
+                && repair.successor.is_some()
+                && failed.binding.control_port == retired.predecessor.control_port
+                && failed.binding.pod_uid != retired.predecessor.pod_uid
+                && failed.binding.config_map_uid != retired.predecessor.config_map_uid
+                && crate::component(&failed.binding.pod_uid)
+                && crate::component(&failed.binding.config_map_uid)
+                && failed.binding.ip.parse::<std::net::Ipv4Addr>().is_ok()
                 && current != &retired.predecessor
-                && current == &failed.binding
                 && retired.removal_epoch == Some(failed.removal_epoch)
                 && !failed.container_id.is_empty()
                 && retired
@@ -632,13 +660,20 @@ fn validate_pairs(
                 && failed.host_pid > 1
                 && failed.application_pid > 1
                 && failed.host_pid != failed.application_pid,
-            "failed replacement must retain its blocked, unadmitted binding"
+            "invalid failed Idle retirement or successor authority"
         );
+        if rebound {
+            ensure!(
+                !uids.contains(&failed.binding.pod_uid)
+                    && !uids.contains(&failed.binding.config_map_uid),
+                "reused failed Idle resources"
+            );
+            previous = idle;
+        }
     }
     let loss = matches!(authority.accepted, Some(AcceptedNativeIntent::Loss { .. }));
     ensure!(
         retired.node_id == repair.node_id
-            && !repair.predecessor_deleted
             && old.replica.replica_id == repair.predecessor.replica_id
             && old.replica.replica_instance == repair.predecessor.replica_instance
             && if loss {
@@ -667,14 +702,18 @@ fn validate_pairs(
         "invalid abnormal retirement lineage"
     );
     if current != &retired.predecessor {
-        let new = current.pair.as_ref().context("missing successor")?;
+        let new = &current.pair;
         ensure!(
             retired.vacated
                 && current.pod_uid != retired.predecessor.pod_uid
                 && current.config_map_uid != retired.predecessor.config_map_uid
                 && current.control_port == retired.predecessor.control_port
-                && old.node_instance.checked_add(1) == Some(new.node_instance)
-                && repair.successor.as_ref() == Some(&new.replica),
+                && previous.node_instance.checked_add(1) == Some(new.node_instance)
+                && (repair.successor.as_ref() == Some(&new.replica)
+                    || status
+                        .failed_replacement
+                        .as_ref()
+                        .is_some_and(|failed| failed.vacated && current == &failed.binding)),
             "invalid replacement binding"
         );
     } else {

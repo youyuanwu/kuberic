@@ -12,7 +12,9 @@ use std::{
 use anyhow::{ensure, Context, Result};
 use async_trait::async_trait;
 use fube_ra::protocol::*;
-use k8s_openapi::api::core::v1::{Pod, PodCondition, PodStatus};
+use k8s_openapi::api::core::v1::{
+    ContainerState, ContainerStateTerminated, ContainerStatus, Pod, PodCondition, PodStatus,
+};
 use kube::{
     api::{ListParams, PostParams},
     Api, Client, ResourceExt,
@@ -30,8 +32,6 @@ pub const NAME: &str = "sample";
 
 pub fn spec(package: String, client_port: u16) -> KubericSetSpec {
     KubericSetSpec {
-        disposable_pairs: false,
-        logical_fm: false,
         replicas: 3,
         image: "sample:local".into(),
         package_path: package,
@@ -71,7 +71,6 @@ struct ScriptedSession {
     state: State,
     joined: bool,
     now: Duration,
-    configured: Option<ConfigurationReply>,
     prepared_switchovers: Vec<kuberic_fm::SwitchoverProposal>,
     pending: Option<kuberic_fm::NativeProposal>,
     pending_reply: bool,
@@ -176,10 +175,7 @@ impl ScriptedFm {
                     .unwrap()
             })
             .unwrap_or(outbound.node);
-        session.incoming.push_back((source, reply.clone(), false));
-        if fube_node::control::wire::action(&outbound.message).unwrap() == "DoReconfiguration" {
-            session.configured = Some(decode_do_reconfiguration_reply(&reply).unwrap().0);
-        }
+        session.incoming.push_back((source, reply, false));
     }
 
     pub async fn deliver(&self, node: usize, message: &furpc::Message) {
@@ -216,45 +212,6 @@ impl ScriptedFm {
         self.session.lock().await.as_ref().unwrap().commands.len()
     }
 
-    pub async fn loss_message(&self, node: usize) -> furpc::Message {
-        let session = self.session.lock().await;
-        let session = session.as_ref().unwrap();
-        let report = crate::fm::current_app_host_loss(
-            &session.cohort.fm_config().unwrap(),
-            session.configured.as_ref().unwrap(),
-            node,
-        );
-        replica_up_message(&report, Owner::Fm).unwrap()
-    }
-
-    pub async fn lose_primary(&self) {
-        let mut session = self.session.lock().await;
-        let session = session.as_mut().unwrap();
-        let config = session.cohort.fm_config().unwrap();
-        let primary = session.state.status().primary_node_id;
-        let node = config
-            .nodes
-            .iter()
-            .position(|node| node.identity.id == primary)
-            .unwrap();
-        let report =
-            crate::fm::current_app_host_loss(&config, session.configured.as_ref().unwrap(), node);
-        session
-            .incoming
-            .push_back((node, replica_up_message(&report, Owner::Fm).unwrap(), false));
-    }
-
-    pub async fn lose_application(&self, node: usize) {
-        let mut session = self.session.lock().await;
-        let session = session.as_mut().unwrap();
-        let config = session.cohort.fm_config().unwrap();
-        let report =
-            crate::fm::current_app_host_loss(&config, session.configured.as_ref().unwrap(), node);
-        session
-            .incoming
-            .push_back((node, replica_up_message(&report, Owner::Fm).unwrap(), false));
-    }
-
     pub async fn disconnect(&self, node: usize) {
         self.session
             .lock()
@@ -269,6 +226,35 @@ impl ScriptedFm {
 
 #[async_trait]
 impl FmApi for ScriptedFm {
+    async fn pair_event(&self, cohort: &FrozenCohort, event: kuberic_fm::PairEvent) -> Result<()> {
+        let mut session = self.session.lock().await;
+        let session = session.as_mut().unwrap();
+        assert_eq!(cohort, &session.cohort);
+        assert!(session.pending.is_none());
+        session.serial += 1;
+        session.pending = Some(session.state.propose_native_pair(
+            session.serial,
+            event,
+            session.now,
+        )?);
+        Ok(())
+    }
+
+    async fn bind_pair(
+        &self,
+        cohort: &FrozenCohort,
+        assignment: &kuberic_fm::PairReplacement,
+    ) -> Result<()> {
+        let mut session = self.session.lock().await;
+        let session = session.as_mut().unwrap();
+        assert_eq!(
+            session.state.status().pair_replacement.as_ref(),
+            Some(assignment)
+        );
+        session.cohort = cohort.clone();
+        Ok(())
+    }
+
     async fn owner_scope(
         &self,
         uid: &str,
@@ -365,7 +351,6 @@ impl FmApi for ScriptedFm {
             state: State::new(cohort.fm_config()?)?,
             joined: false,
             now: Duration::ZERO,
-            configured: None,
             prepared_switchovers: Vec::new(),
             pending: None,
             pending_reply: false,
@@ -382,7 +367,7 @@ impl FmApi for ScriptedFm {
         let session = session.as_mut().context("missing scripted FM")?;
         ensure!(session.cohort == *cohort, "different scripted shutdown");
         match session.state.phase() {
-            kuberic_fm::Phase::Serving => {
+            kuberic_fm::Phase::Serving | kuberic_fm::Phase::Degraded => {
                 session.state.request_shutdown(session.now)?;
                 self.shutdowns.fetch_add(1, Ordering::SeqCst);
             }
@@ -494,10 +479,6 @@ impl ProcessEvidence {
 
 #[async_trait]
 impl ProcessApi for ProcessEvidence {
-    fn supports_pairs(&self) -> bool {
-        true
-    }
-
     async fn pair_exit(&self) -> Result<Option<kuberic_operator::PairExit>> {
         Ok(self.exit.lock().await.clone())
     }
@@ -569,9 +550,7 @@ impl ProcessApi for ProcessEvidence {
         ensure!(
             observation
                 .as_ref()
-                .is_some_and(|observation| observation.cohort == *cohort
-                    || (cohort.allocation.spec.disposable_pairs
-                        && observation.cohort.allocation == cohort.allocation)),
+                .is_some_and(|observation| observation.cohort.allocation == cohort.allocation),
             "process owner cannot adopt another cohort"
         );
         Ok(observation.clone())
@@ -806,11 +785,64 @@ impl Fixture {
         }
     }
 
-    pub async fn restore(&self) {
-        for _ in 0..3 {
+    pub async fn exit_pair(&self, node: usize) {
+        let cohort = self.set().await.status.unwrap().cohort().unwrap();
+        *self.processes.exit.lock().await = Some(kuberic_operator::PairExit {
+            pod_uid: cohort.bindings[node].pod_uid.clone(),
+            placement: cohort.fm_config().unwrap().nodes[node].clone(),
+            container_id: Some(format!("containerd://{}", cohort.bindings[node].pod_uid)),
+            host_pid: 42,
+            application_pid: 43,
+        });
+    }
+
+    pub async fn propose_exit(&self, node: usize) {
+        self.exit_pair(node).await;
+        for _ in 0..2 {
+            assert!(self.controller.reconcile(NAME).await.unwrap().changed);
+        }
+    }
+
+    pub async fn bind_successor(&self, node: usize) {
+        self.drive().await;
+        let old = self.set().await.status.unwrap().cohort().unwrap();
+        let name = &old.allocation.nodes[node].pod_name;
+        self.api
+            .finalize(NAMESPACE, api::Kind::Pod, name, &old.bindings[node].pod_uid);
+        self.drive().await;
+        let pod = Api::<Pod>::namespaced(self.client.clone(), NAMESPACE)
+            .get(name)
+            .await
+            .unwrap();
+        assert_ne!(pod.uid().as_ref(), Some(&old.bindings[node].pod_uid));
+        publish_ip(&self.client, &pod, &old.bindings[node].ip, true).await;
+        self.drive().await;
+        let current = self.set().await.status.unwrap().cohort().unwrap();
+        let config = current.fm_config().unwrap();
+        self.deliver(node, &crate::fm::node_up(&config, node))
+            .await
+            .unwrap();
+        let inventory = replica_up_message(
+            &ReplicaUp {
+                last: true,
+                ..Default::default()
+            },
+            Owner::Fm,
+        )
+        .unwrap();
+        self.deliver(node, &inventory).await.unwrap();
+    }
+
+    pub async fn complete_repair(&self) {
+        for _ in 0..2 {
             let command = self.command().await;
             self.fm.complete(&command).await;
         }
+    }
+
+    pub async fn restore(&self, node: usize) {
+        self.bind_successor(node).await;
+        self.complete_repair().await;
     }
 
     pub async fn deliver(&self, node: usize, message: &furpc::Message) -> Option<furpc::Message> {
@@ -825,6 +857,15 @@ pub async fn publish_ip(client: &Client, pod: &Pod, ip: &str, ready: bool) {
     next.status = Some(PodStatus {
         phase: Some("Running".into()),
         pod_ip: Some(ip.into()),
+        container_statuses: Some(vec![ContainerStatus {
+            name: "node".into(),
+            container_id: Some(format!("containerd://{}", pod.uid().unwrap())),
+            state: Some(ContainerState {
+                running: Some(Default::default()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }]),
         conditions: Some(vec![PodCondition {
             type_: "Ready".into(),
             status: if ready { "True" } else { "False" }.into(),
@@ -839,4 +880,24 @@ pub async fn publish_ip(client: &Client, pod: &Pod, ip: &str, ready: bool) {
     .replace_status(&pod.name_any(), &PostParams::default(), &next)
     .await
     .unwrap();
+}
+
+pub fn finish_container(pod: &mut Pod, report: serde_json::Value) {
+    let container = &mut pod
+        .status
+        .as_mut()
+        .unwrap()
+        .container_statuses
+        .as_mut()
+        .unwrap()[0];
+    container.state = Some(ContainerState {
+        terminated: Some(ContainerStateTerminated {
+            container_id: container.container_id.clone(),
+            finished_at: Some(serde_json::from_str("\"2026-01-01T00:00:00Z\"").unwrap()),
+            exit_code: 0,
+            message: Some(report.to_string()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
 }

@@ -28,21 +28,8 @@ pub async fn run(scenario: Scenario) -> Result<()> {
     ))?;
     desired.metadata.namespace = Some(namespace.clone());
     desired.spec.image = image;
-    let pairs = scenario.disposable_pairs();
-    desired.spec.disposable_pairs = pairs;
-    desired.spec.logical_fm = std::env::var("KUBERIC_TEST_LOGICAL_FM").as_deref() == Ok("true");
-    if scenario == Scenario::CopyHeldSecondaryRepair {
-        desired.spec.package_path = "/opt/fube/gated-package".into();
-        let arguments = desired
-            .spec
-            .parameters
-            .get_mut("Arguments")
-            .context("sample arguments")?;
-        *arguments = format!(
-            "--kuberic-test-control-root {} {arguments}",
-            crate::driver::COPY_CONTROL_ROOT,
-        );
-    }
+    let pairs = scenario.repairs_pair();
+    let retry_idle = matches!(scenario, Scenario::RetryIdle { .. });
     let original = sets.create(&PostParams::default(), &desired).await?;
     let name = original.name_any();
     let uid = original.uid().context("missing original KubericSet UID")?;
@@ -307,23 +294,18 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                 .await?;
                 next_write += 1;
             }
+            cohort = current
+                .status
+                .as_ref()
+                .and_then(|s| s.cohort())
+                .context("missing final handoff cohort")?;
         }
-        if pairs
-            || matches!(
-                scenario,
-                Scenario::PrimaryAppFailover
-                    | Scenario::SecondaryAppRepair
-                    | Scenario::CopyHeldSecondaryRepair
-            )
-        {
-            let fixed_secondary = scenario != Scenario::PrimaryAppFailover && !pairs;
+        if pairs {
             let mut previous_endpoint = started
                 .status
                 .as_ref()
                 .and_then(|status| status.service_endpoint.clone());
-            let cycles = if fixed_secondary {
-                [(0, 1), (2, 1)]
-            } else if scenario.secondary_first() {
+            let cycles = if scenario.secondary_first() {
                 [(0, 1), (1, 0)]
             } else {
                 [(1, 0), (0, 1)]
@@ -347,7 +329,7 @@ pub async fn run(scenario: Scenario) -> Result<()> {
             for (cycle, ((victim, primary), (before, command, after))) in
                 cycles.into_iter().zip(writes).enumerate()
             {
-                let secondary = fixed_secondary || (scenario.secondary_first() && cycle == 0);
+                let secondary = scenario.secondary_first() && cycle == 0;
                 let missing = scenario.removed_slot() == Some(victim) && cycle == 0;
                 let pending_removal = missing && scenario.pending_removal();
                 let activation =
@@ -397,23 +379,10 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                         "cycle": cycle, "victim": victim, "primary_endpoint": previous_endpoint
                     })
                 );
-                if scenario.expects_refusal(started.spec.logical_fm)
-                    || scenario == Scenario::ReplacementLoss
-                {
-                    return interrupted_repair(&sets, &services, &started, &cohort, scenario).await;
-                }
-                if fixed_secondary {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "event": "repair_inspection_ready", "set_uid": uid, "cohort": cohort,
-                            "cycle": cycle, "victim": victim
-                        })
-                    );
-                    await_host_restoration(&client, &namespace, cycle, &uid).await?;
-                }
                 let deadline = Instant::now() + Duration::from_secs(180);
                 let mut removal = None;
+                let mut idle = None;
+                let mut removed_idle = false;
                 let mut loss: Option<kuberic_operator::KubericSetStatus> = None;
                 let mut removal_committed = false;
                 let mut admission: Option<kuberic_operator::KubericSetStatus> = None;
@@ -425,10 +394,55 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                     let status = current.status.as_ref().context("failover status")?;
                     ensure!(
                         current.uid().as_deref() == Some(&uid)
-                            && (pairs || status.cohort().as_ref() == Some(&cohort))
                             && status.phase != ControllerPhase::Blocked,
                         "failover changed original authority or blocked: {current:?}"
                     );
+                    if retry_idle && cycle == 0 {
+                        let current_cohort = status.cohort().context("missing pair bindings")?;
+                        let binding = &current_cohort.bindings[victim];
+                        let native = status
+                            .native_authority
+                            .as_ref()
+                            .context("missing native authority")?;
+                        if binding.pair.node_instance == 2 && idle.is_none() {
+                            ensure!(
+                                native.members.len() == 2 && native.accepted.is_none(),
+                                "Idle admitted before fault"
+                            );
+                            idle = Some(binding.clone());
+                            println!(
+                                "{}",
+                                serde_json::json!({"event":"idle_bound", "cohort":current_cohort, "set_uid":uid})
+                            );
+                        }
+                        if let Some(failed) = &status.failed_replacement {
+                            ensure!(
+                                Some(&failed.binding) == idle.as_ref()
+                                    && status.configuration_epoch == Some(admission_epoch - 1)
+                                    && native.members.len() == 2
+                                    && status.service_endpoint.is_none()
+                                    && !native
+                                        .members
+                                        .contains_key(&cohort.allocation.nodes[victim].node_id),
+                                "Idle loss changed membership or publication"
+                            );
+                            if !removed_idle
+                                && native.repair.as_ref().and_then(|r| r.idle_removed) == Some(true)
+                            {
+                                ensure!(
+                                    services
+                                        .get(&resources::write_service_name(&name))
+                                        .await?
+                                        .spec
+                                        .context("client Service")?
+                                        .selector
+                                        == Some(resources::disabled_selector(&current)?),
+                                    "routing restored before Idle admission"
+                                );
+                                removed_idle = true;
+                            }
+                        }
+                    }
                     if interrupt_admission {
                         let native = status
                             .native_authority
@@ -747,10 +761,9 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                     if status.phase == ControllerPhase::Serving
                         && status.primary_node_id.as_ref()
                             == Some(&cohort.allocation.nodes[primary].node_id)
-                        && (!pairs
-                            || status.cohort().is_some_and(|next| {
-                                next.bindings.get(victim) != cohort.bindings.get(victim)
-                            }))
+                        && status
+                            .cohort()
+                            .is_some_and(|next| next.bindings[victim] != cohort.bindings[victim])
                     {
                         break current;
                     }
@@ -760,42 +773,52 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                     );
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 };
-                if pairs {
+                ensure!(
+                    !interrupt_admission || admission.is_some(),
+                    "skipped admission restart"
+                );
+                ensure!(
+                    !missing || (removal.is_some() && (!pending_removal || removal_committed)),
+                    "repair skipped the missing-pair restart"
+                );
+                let status = promoted
+                    .status
+                    .as_ref()
+                    .context("missing restored status")?;
+                ensure!(
+                    !(missing || activation)
+                        || status.service_endpoint.as_ref() == Some(&promoted_endpoint),
+                    "replay did not retain the committed Primary's endpoint"
+                );
+                let next = status.cohort().context("missing new cohort")?;
+                let old = &cohort.bindings[victim];
+                let new = &next.bindings[victim];
+                if retry_idle && cycle == 0 {
+                    let idle = idle.context("missing A.2")?;
                     ensure!(
-                        !interrupt_admission || admission.is_some(),
-                        "skipped admission restart"
+                        removed_idle
+                            && status.failed_replacement.is_none()
+                            && new.pod_uid != idle.pod_uid
+                            && new.config_map_uid != idle.config_map_uid
+                            && next.fm_config()?.nodes[victim].identity.instance == 3
+                            && status.configuration_epoch == Some(admission_epoch),
+                        "missing accepted retirement and fresh A.3 admission"
                     );
-                    ensure!(
-                        !missing || (removal.is_some() && (!pending_removal || removal_committed)),
-                        "repair skipped the missing-pair restart"
-                    );
-                    let status = promoted
-                        .status
-                        .as_ref()
-                        .context("missing restored status")?;
-                    ensure!(
-                        !(missing || activation)
-                            || status.service_endpoint.as_ref() == Some(&promoted_endpoint),
-                        "replay did not retain the committed Primary's endpoint"
-                    );
-                    let next = status.cohort().context("missing new cohort")?;
-                    let old = &cohort.bindings[victim];
-                    let new = &next.bindings[victim];
-                    ensure!(
-                        next.allocation == cohort.allocation
-                            && status.pair_retirement.is_none()
-                            && old.pod_uid != new.pod_uid
-                            && old.config_map_uid != new.config_map_uid
-                            && old.ip != new.ip
-                            && (0..3)
-                                .filter(|i| *i != victim)
-                                .all(|i| next.bindings[i] == cohort.bindings[i])
-                            && next.fm_config()?.nodes[victim].identity.instance
-                                > cohort.fm_config()?.nodes[victim].identity.instance,
-                        "repair did not replace exactly one pair and its address: {next:?}"
-                    );
-                    cohort = next;
                 }
+                ensure!(
+                    next.allocation == cohort.allocation
+                        && status.pair_retirement.is_none()
+                        && old.pod_uid != new.pod_uid
+                        && old.config_map_uid != new.config_map_uid
+                        && old.ip != new.ip
+                        && (0..3)
+                            .filter(|i| *i != victim)
+                            .all(|i| next.bindings[i] == cohort.bindings[i])
+                        && next.fm_config()?.nodes[victim].identity.instance
+                            > cohort.fm_config()?.nodes[victim].identity.instance,
+                    "repair did not replace exactly one pair and its address: {next:?}"
+                );
+                cohort = next;
                 let service = services.get(&resources::write_service_name(&name)).await?;
                 ensure!(
                     service
@@ -852,8 +875,7 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                         "set_uid": uid, "cohort": cohort,
                         "primary_node_id": cohort.allocation.nodes[primary].node_id,
                         "cycle": cycle,
-                        "data_preserved": true, "writes_continued": true, "original_nodes_unchanged": !pairs,
-                        "pair_replaced": pairs
+                        "data_preserved": true, "writes_continued": true, "pair_replaced": true
                     })
                 );
                 previous_endpoint = promoted
@@ -874,9 +896,7 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                         "cycle": cycle, "victim": victim
                     })
                 );
-                if !fixed_secondary {
-                    await_host_restoration(&client, &namespace, cycle, &uid).await?;
-                }
+                await_host_restoration(&client, &namespace, cycle, &uid).await?;
                 if scenario.restart_after_repair() && cycle == 0 {
                     restart(&promoted, "continued", "write-final", "final").await?;
                 }
@@ -976,7 +996,6 @@ enum CandidateAccess {
     NoListener,
     CatchingUp,
     ReadOnly,
-    Writable,
 }
 
 async fn candidate_access(
@@ -1011,14 +1030,6 @@ async fn candidate_access(
             CandidateAccess::NoListener => unreachable!(),
             CandidateAccess::CatchingUp =>
                 read.trim() == "ERR NotPrimary" && write.trim() == "ERR NotPrimary" && after == read,
-            CandidateAccess::Writable =>
-                readable
-                    && read.contains("write=Granted ")
-                    && write.starts_with(
-                        "OK role=Primary epoch=1:8589934595 read=Granted write=Granted ",
-                    )
-                    && write.trim_end().ends_with("committed=2 value=continued")
-                    && after == write,
             CandidateAccess::ReadOnly =>
                 readable
                     && read.contains("write=ReconfigurationPending ")
@@ -1027,21 +1038,6 @@ async fn candidate_access(
         },
         "unexpected candidate access: {read:?}; {write:?}; {after:?}"
     );
-    if access == CandidateAccess::Writable {
-        let state: serde_json::Value =
-            serde_json::from_str(&application(&candidate, "state").await?)?;
-        let peers = state["peers"]
-            .as_array()
-            .context("missing promoted peers")?;
-        ensure!(
-            state["provider"]["last"] == 2
-                && peers.len() == 1
-                && peers[0]["replica"] == cohort.fm_config()?.nodes[2].replica_id
-                && peers[0]["configured"] == true
-                && peers[0]["applied"] == 2,
-            "direct write not applied by the original surviving Secondary: {state}"
-        );
-    }
     println!(
         "{}",
         serde_json::json!({
@@ -1050,412 +1046,6 @@ async fn candidate_access(
         })
     );
     Ok(())
-}
-
-async fn configuration_access(
-    cohort: &kuberic_operator::FrozenCohort,
-    primary: usize,
-    removed: Option<usize>,
-    held: bool,
-) -> Result<()> {
-    let endpoint = format!(
-        "{}:{}",
-        cohort.bindings[primary].ip, cohort.allocation.spec.client_port
-    );
-    let (before, command, value, lsn) = if held {
-        ("acknowledged", "write-more", "continued", 2)
-    } else {
-        ("continued", "write-final", "final", 3)
-    };
-    let epoch = if removed.is_some() {
-        0x1_0000_0003_i64
-    } else if primary == 1 {
-        0x1_0000_0004_i64
-    } else {
-        0x2_0000_0004_i64
-    };
-    let access = format!("OK role=Primary epoch=1:{epoch} read=Granted write=Granted ");
-    let read = application(&endpoint, "read").await?;
-    let write = application(&endpoint, command).await?;
-    let after = application(&endpoint, "read").await?;
-    ensure!(
-        read.starts_with(&access)
-            && read.trim_end().ends_with(&format!("value={before}"))
-            && write.starts_with(&access)
-            && write
-                .trim_end()
-                .ends_with(&format!("committed={lsn} value={value}"))
-            && after == write,
-        "unexpected direct configuration access: {read:?}; {write:?}; {after:?}"
-    );
-    // Check every remaining Secondary, not just the quorum acknowledgement.
-    let config = cohort.fm_config()?;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let state: serde_json::Value =
-            serde_json::from_str(&application(&endpoint, "state").await?)?;
-        let peers = state["peers"]
-            .as_array()
-            .context("missing replication peers")?;
-        if state["provider"]["last"] == lsn
-            && peers.len() == 2 - usize::from(removed.is_some())
-            && config
-                .nodes
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| *i != primary && Some(*i) != removed)
-                .all(|(_, node)| {
-                    peers.iter().any(|peer| {
-                        peer["replica"] == node.replica_id
-                            && peer["configured"] == true
-                            && peer["applied"] == lsn
-                    })
-                })
-        {
-            println!(
-                "{}",
-                serde_json::json!({"event": if removed.is_some() { "removal_access" } else { "admission_access" }, "held":held,
-                "set_uid":cohort.allocation.resource_uid, "write":write, "peers":peers})
-            );
-            return Ok(());
-        }
-        ensure!(
-            Instant::now() < deadline,
-            "configuration write not applied by the expected Secondaries: {state}"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-}
-
-async fn interrupted_repair(
-    sets: &Api<KubericSet>,
-    services: &Api<Service>,
-    started: &KubericSet,
-    original: &kuberic_operator::FrozenCohort,
-    scenario: Scenario,
-) -> Result<()> {
-    let promotion = scenario.promotion_barrier().is_some();
-    let removal = scenario == Scenario::LateRemovalFmRestart;
-    let loss = promotion || removal;
-    let late = scenario == Scenario::LatePromotionFmRestart;
-    let election = scenario == Scenario::PeerPromotionFmRestart(PeerCut::Election);
-    let admission = scenario.late_admission_slots();
-    let mut bound = None;
-    let uid = &original.allocation.resource_uid;
-    let name = started.name_any();
-    let deadline = Instant::now() + Duration::from_secs(180);
-    let mut before: Option<kuberic_operator::KubericSetStatus> = None;
-    let mut recovering = false;
-    loop {
-        let current = sets.get(&name).await?;
-        let status = current.status.as_ref().context("missing repair status")?;
-        let native = status
-            .native_authority
-            .as_ref()
-            .context("missing authority")?;
-        let cohort = status.cohort().context("missing repair cohort")?;
-        ensure!(
-            current.uid().as_ref() == Some(uid) && cohort.allocation == original.allocation,
-            "interruption changed the set"
-        );
-        if let Some(baseline) = &before {
-            let old = baseline
-                .native_authority
-                .as_ref()
-                .context("missing original owner")?;
-            ensure!(
-                status.cohort() == baseline.cohort()
-                    && status.configuration_epoch == baseline.configuration_epoch
-                    && status.primary_node_id == baseline.primary_node_id
-                    && status.target_primary_node_id == baseline.target_primary_node_id
-                    && native.members == old.members
-                    && native.accepted == old.accepted
-                    && native.repair == old.repair
-                    && status.pair_retirement == baseline.pair_retirement
-                    && (!loss || status.service_endpoint.is_none()),
-                "interruption changed membership or the original intent: {status:?}"
-            );
-            if scenario == Scenario::ReplacementLoss {
-                ensure!(
-                    native == old
-                        && matches!(
-                            status.phase,
-                            ControllerPhase::Restoring | ControllerPhase::Blocked
-                        ),
-                    "failed Idle changed authority or resumed repair: {status:?}"
-                );
-                if status.phase == ControllerPhase::Blocked {
-                    let idle = &cohort.fm_config()?.nodes[0];
-                    let target = format!(
-                        "replacement replica {}/{} on {}",
-                        idle.replica_id, idle.replica_instance, idle.identity.id
-                    );
-                    let service = services.get(&resources::write_service_name(&name)).await?;
-                    ensure!(
-                        status.service_endpoint.is_none()
-                            && status.reason.as_ref().is_some_and(|r| r.contains(&target))
-                            && service.spec.context("client Service")?.selector
-                                == Some(resources::disabled_selector(&current)?),
-                        "missing failed replacement or client routing fence: {status:?}"
-                    );
-                    let Some(failed) = &status.failed_replacement else {
-                        ensure!(
-                            Instant::now() < deadline,
-                            "missing verified Idle exit: {status:?}"
-                        );
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                        continue;
-                    };
-                    kuberic_api::validate_authority(&current)?;
-                    ensure!(
-                        failed.binding == cohort.bindings[0]
-                            && Some(failed.removal_epoch) == baseline.configuration_epoch
-                            && kuberic_api::restart_recovery(&current).is_err(),
-                        "wrong failed Idle or replayable repair: {status:?}"
-                    );
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "event":"replacement_loss_blocked", "set_uid":uid, "cohort":cohort,
-                            "failed_replacement":failed, "reason":status.reason
-                        })
-                    );
-                    return Ok(());
-                }
-            }
-            if native.owner != old.owner {
-                ensure!(
-                    native.owner.holder_id != old.owner.holder_id
-                        && kuberic_api::successor_of(&native.owner, &cohort.allocation.fm)
-                        && status.service_endpoint.is_none()
-                        && matches!(
-                            status.phase,
-                            ControllerPhase::Configuring
-                                | ControllerPhase::Recovering
-                                | ControllerPhase::Blocked
-                        ),
-                    "unexpected takeover during repair: {status:?}"
-                );
-                if status.phase != ControllerPhase::Configuring {
-                    let service = services.get(&resources::write_service_name(&name)).await?;
-                    ensure!(
-                        service.spec.context("client Service")?.selector
-                            == Some(resources::disabled_selector(&current)?),
-                        "client routing enabled during recovery"
-                    );
-                    if status.phase == ControllerPhase::Blocked {
-                        let expected = if promotion {
-                            format!(
-                                "candidate {} did not connect for promotion replay; native write access may still be granted",
-                                original.allocation.nodes[0].node_id
-                            )
-                        } else if let Some(primary) = scenario.final_update_primary() {
-                            let operation = if removal { "removal" } else { "admission" };
-                            format!(
-                                "Primary {} did not connect for {operation} replay; native write access may still be granted",
-                                original.allocation.nodes[primary].node_id
-                            )
-                        } else {
-                            format!(
-                                "Primary {} did not connect for build replay",
-                                original.allocation.nodes[1].node_id
-                            )
-                        };
-                        ensure!(
-                            recovering
-                                && status
-                                    .reason
-                                    .as_ref()
-                                    .is_some_and(|s| s.contains(&expected)),
-                            "unexpected recovery refusal: {status:?}"
-                        );
-                        if promotion {
-                            candidate_access(
-                                &cohort,
-                                if election {
-                                    CandidateAccess::NoListener
-                                } else if late {
-                                    CandidateAccess::Writable
-                                } else {
-                                    CandidateAccess::ReadOnly
-                                },
-                            )
-                            .await?;
-                        } else if let Some(primary) = scenario.final_update_primary() {
-                            configuration_access(&cohort, primary, scenario.removed_slot(), false)
-                                .await?;
-                        }
-                        let event = if promotion {
-                            "promotion_restart_blocked"
-                        } else if removal {
-                            "removal_restart_blocked"
-                        } else if admission.is_some() {
-                            "admission_restart_blocked"
-                        } else {
-                            "copy_restart_blocked"
-                        };
-                        println!(
-                            "{}",
-                            serde_json::json!({"event":event, "set_uid":uid, "cohort":cohort, "reason":status.reason})
-                        );
-                        return Ok(());
-                    }
-                    if !recovering {
-                        if election {
-                            candidate_access(&cohort, CandidateAccess::NoListener).await?;
-                        } else if matches!(scenario, Scenario::CatchupFmRestart(_)) {
-                            candidate_access(&cohort, CandidateAccess::CatchingUp).await?;
-                        } else if late || matches!(scenario, Scenario::PeerPromotionFmRestart(_)) {
-                            candidate_access(&cohort, CandidateAccess::ReadOnly).await?;
-                        }
-                        let event = if let Some(primary) = scenario.final_update_primary() {
-                            configuration_access(&cohort, primary, scenario.removed_slot(), true)
-                                .await?;
-                            "configuration_release_ready"
-                        } else if promotion {
-                            "promotion_release_ready"
-                        } else {
-                            "copy_release_ready"
-                        };
-                        println!(
-                            "{}",
-                            serde_json::json!({"event":event,"set_uid":uid,"cohort":cohort})
-                        );
-                        recovering = true;
-                    }
-                }
-            }
-        } else if let Some((fresh, primary)) = admission {
-            if cohort.bindings[fresh] != original.bindings[fresh] {
-                let replay = kuberic_api::restart_recovery(&current)?;
-                let epoch = if primary == 1 {
-                    0x1_0000_0004
-                } else {
-                    0x2_0000_0004
-                };
-                ensure!(
-                    status.phase == ControllerPhase::Restoring
-                        && status.configuration_epoch == Some(epoch - 1)
-                        && status.primary_node_id.as_ref()
-                            == Some(&original.allocation.nodes[primary].node_id)
-                        && native.members.len() == 2
-                        && !native
-                            .members
-                            .contains_key(&original.allocation.nodes[fresh].node_id)
-                        && started
-                            .status
-                            .as_ref()
-                            .and_then(|s| s.native_authority.as_ref())
-                            .is_some_and(|a| a.owner == native.owner)
-                        && (0..3)
-                            .filter(|i| *i != fresh)
-                            .all(|i| cohort.bindings[i] == original.bindings[i]),
-                    "late admission lost the original two-voter baseline: {status:?}"
-                );
-                if let Some(binding) = &bound {
-                    ensure!(
-                        &cohort == binding,
-                        "replacement reallocated before admission"
-                    );
-                    if replay.pending_admission.is_some() {
-                        ensure!(
-                            replay.expected.configuration_epoch == epoch,
-                            "unexpected admission epoch"
-                        );
-                        before = Some(status.clone());
-                        println!(
-                            "{}",
-                            serde_json::json!({"event":"restart_ready","set_uid":uid,"cohort":cohort})
-                        );
-                    }
-                } else {
-                    ensure!(replay.pending_build.is_some(), "missed held copy");
-                    println!(
-                        "{}",
-                        serde_json::json!({"event":"activation_bound","set_uid":uid,"cohort":cohort})
-                    );
-                    bound = Some(cohort);
-                }
-            }
-        } else if (loss && status.phase == ControllerPhase::Reconfiguring)
-            || (!loss && cohort.bindings[0] != original.bindings[0])
-        {
-            let recovery = kuberic_api::restart_recovery(&current)?;
-            if loss {
-                let victim = scenario.removed_slot().context("missing failed slot")?;
-                let config = original.fm_config()?;
-                let primary = if promotion {
-                    0
-                } else {
-                    config.primary_index()?
-                };
-                let initial = started.status.as_ref().context("initial status")?;
-                let voters = initial
-                    .native_authority
-                    .as_ref()
-                    .context("initial authority")?;
-                ensure!(
-                    &cohort == original
-                        && native.owner == voters.owner
-                        && native.members == voters.members
-                        && status.configuration_epoch == initial.configuration_epoch
-                        && status.primary_node_id == initial.primary_node_id
-                        && status.service_endpoint.is_none()
-                        && recovery.pending_removal.is_some()
-                        && recovery.primary_removed() == promotion
-                        && recovery.expected.primary_node_id == config.nodes[primary].identity.id
-                        && recovery
-                            .removed
-                            .as_ref()
-                            .is_some_and(|r| r.termination.placement == config.nodes[victim])
-                        && services
-                            .get(&resources::write_service_name(&name))
-                            .await?
-                            .spec
-                            .context("client Service")?
-                            .selector
-                            == Some(resources::disabled_selector(&current)?),
-                    "interruption did not preserve the original fenced loss: {status:?}"
-                );
-            } else {
-                ensure!(
-                    status.phase == ControllerPhase::Restoring
-                        && status.configuration_epoch == Some(0x1_0000_0003)
-                        && native.members.len() == 2
-                        && !native
-                            .members
-                            .contains_key(&original.allocation.nodes[0].node_id)
-                        && cohort.bindings[1..] == original.bindings[1..]
-                        && cohort.bindings[0].pod_uid != original.bindings[0].pod_uid
-                        && started
-                            .status
-                            .as_ref()
-                            .and_then(|s| s.native_authority.as_ref())
-                            .is_some_and(|a| a.owner == native.owner)
-                        && native.accepted.is_none()
-                        && status.primary_node_id.as_deref()
-                            == Some(&original.allocation.nodes[1].node_id)
-                        && recovery.pending_build.is_some(),
-                    "unexpected initial copy authority: {status:?}"
-                );
-            }
-            before = Some(status.clone());
-            let event = if scenario == Scenario::ReplacementLoss {
-                "idle_bound"
-            } else {
-                "restart_ready"
-            };
-            println!(
-                "{}",
-                serde_json::json!({"event":event,"set_uid":uid,"cohort":cohort})
-            );
-        }
-        ensure!(
-            Instant::now() < deadline && status.phase != ControllerPhase::Blocked,
-            "restart did not reach the expected refusal: {status:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
 }
 
 async fn await_host_restoration(
@@ -1703,14 +1293,6 @@ async fn recover_after_handoff(
             "primary_endpoint": before.service_endpoint,
         })
     );
-    println!(
-        "{}",
-        serde_json::json!({
-            "event": "repair_inspection_ready", "set_uid": uid, "cohort": cohort,
-            "cycle": cycle, "victim": victim,
-        })
-    );
-    await_host_restoration(client, namespace, cycle, &uid).await?;
     let deadline = Instant::now() + Duration::from_secs(180);
     let current = loop {
         let current = sets.get(&original.name_any()).await?;
@@ -1720,7 +1302,7 @@ async fn recover_after_handoff(
             .context("post-handoff repair status")?;
         ensure!(
             current.uid().as_deref() == Some(&uid)
-                && status.cohort().as_ref() == Some(&cohort)
+                && status.allocation.as_ref() == Some(&cohort.allocation)
                 && status.phase != ControllerPhase::Blocked,
             "post-handoff recovery lost original authority: {current:?}"
         );
@@ -1737,6 +1319,22 @@ async fn recover_after_handoff(
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
     let status = current.status.as_ref().context("repaired status")?;
+    let repaired = status.cohort().context("post-handoff pair bindings")?;
+    ensure!(
+        repaired.bindings[victim].pod_uid != cohort.bindings[victim].pod_uid
+            && repaired.bindings[victim].config_map_uid != cohort.bindings[victim].config_map_uid
+            && (0..3)
+                .filter(|i| *i != victim)
+                .all(|i| repaired.bindings[i] == cohort.bindings[i]),
+        "handoff repair did not replace exactly the failed pair"
+    );
+    println!(
+        "{}",
+        serde_json::json!({
+            "event":"repair_complete", "set_uid":uid, "cohort":repaired, "cycle":cycle, "victim":victim
+        })
+    );
+    await_host_restoration(client, namespace, cycle, &uid).await?;
     let service = services
         .get(&resources::write_service_name(&original.name_any()))
         .await?;
@@ -1766,9 +1364,9 @@ async fn recover_after_handoff(
         "{}",
         serde_json::json!({
             "event": if primary_loss { "primary_app_failover" } else { "secondary_app_repair" },
-            "set_uid": uid, "cohort": cohort, "cycle": cycle,
+            "set_uid": uid, "cohort": repaired, "cycle": cycle,
             "primary_node_id": cohort.allocation.nodes[primary].node_id,
-            "data_preserved": true, "writes_continued": true, "original_nodes_unchanged": true,
+            "data_preserved": true, "writes_continued": true, "pair_replaced": true,
         })
     );
     Ok(current)

@@ -196,22 +196,29 @@ async fn deleting_during_repair(secondary: bool, handoff: bool) {
         fixture.fm.complete(&command).await;
         fixture.drive().await;
     }
-    if secondary {
-        fixture.fm.lose_application(0).await;
+    let victim = if secondary {
+        0
+    } else if handoff {
+        2
     } else {
-        fixture.fm.lose_primary().await;
-    }
+        1
+    };
+    fixture.exit_pair(victim).await;
     request_delete(&fixture).await;
     fixture.drive().await;
     drive_unrouted(&fixture).await;
     let status = fixture.set().await.status.unwrap();
-    assert!(status.bootstrap_wait.is_some());
     assert!(status.teardown.is_none());
     let command = fixture.command().await;
     fixture.fm.complete(&command).await;
     drive_unrouted(&fixture).await;
-    assert!(fixture.set().await.status.unwrap().teardown.is_none());
-    fixture.restore().await;
+    let binding = &cohort.bindings[victim];
+    fixture.api.finalize(
+        NAMESPACE,
+        Kind::Pod,
+        &cohort.allocation.nodes[victim].pod_name,
+        &binding.pod_uid,
+    );
     drive_unrouted(&fixture).await;
     let status = fixture.set().await.status.unwrap();
     assert_eq!(status.cohort().as_ref(), Some(&cohort));
@@ -219,16 +226,8 @@ async fn deleting_during_repair(secondary: bool, handoff: bool) {
         status.teardown.unwrap().stage,
         TeardownStage::NativeDeletion
     );
-    pod_deletions(&fixture).await;
-    joined_processes(&fixture, &cohort).await;
-    fixture.drive().await;
-    assert!(
-        Api::<KubericSet>::namespaced(fixture.client.clone(), NAMESPACE)
-            .get_opt(NAME)
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert_eq!(status.native_authority.unwrap().members.len(), 2);
+    assert!(status.pair_retirement.unwrap().vacated);
     fixture.api.check();
 }
 
@@ -374,7 +373,6 @@ async fn new_owner_pod_barrier_rejects_an_already_queued_cleanup_retention_relea
 
 #[tokio::test]
 async fn original_cleanup_receipt_is_committed_before_fenced_retention_release() {
-    use k8s_openapi::api::core::v1::{ContainerState, ContainerStateTerminated, ContainerStatus};
     use kuberic_operator::{
         processes::{PodProcesses, FINALIZER as REPORT_FINALIZER},
         Reconciler, StaleObservation,
@@ -415,18 +413,7 @@ async fn original_cleanup_receipt_is_committed_before_fenced_retention_release()
         "pod_uid": uid, "node_id": node.node_id, "node_reaped": true, "node_exit_success": true,
         "application_reaped": true, "resources_joined": true, "forced": false
     });
-    pod.status.as_mut().unwrap().container_statuses = Some(vec![ContainerStatus {
-        name: "node".into(),
-        state: Some(ContainerState {
-            terminated: Some(ContainerStateTerminated {
-                exit_code: 0,
-                message: Some(report.to_string()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        }),
-        ..Default::default()
-    }]);
+    support::finish_container(&mut pod, report);
     let original = pods
         .replace_status(&node.pod_name, &PostParams::default(), &pod)
         .await

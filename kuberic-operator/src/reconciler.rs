@@ -17,7 +17,7 @@ use crate::{
     authority::AuthorityView,
     plan::{new_allocation, owned},
     resources::{self, POD_UID},
-    BootstrapWait, ControllerPhase, FmApi, KubericSet, KubericSetStatus, NativeAuthorityV1,
+    BootstrapWait, ControllerPhase, FmApi, KubericSet, KubericSetStatus, NativeAuthority,
     Observation, Plan, ProcessApi, ProjectionTarget, Settings, Teardown, TeardownStage,
 };
 
@@ -165,8 +165,7 @@ impl Reconciler {
             .as_mut()
             .context("missing recovery authority")?;
         ensure!(
-            self.processes.supports_pairs()
-                && self.fm.allocation().await?.is_none()
+            self.fm.allocation().await?.is_none()
                 && self.processes.allocation().await?.is_none()
                 && self
                     .fm
@@ -280,7 +279,6 @@ impl Reconciler {
         let node_access = self.access.observe(&name).await?;
         Ok(Observation {
             pair_exit: self.processes.pair_exit().await?,
-            supports_pairs: self.processes.supports_pairs(),
             set,
             pods,
             config_maps,
@@ -386,8 +384,7 @@ impl Reconciler {
                     native.owner.holder_id == self.fm.holder_id()
                         && ((native.owner.instance == allocation.fm.instance
                             && native.owner.generation == allocation.fm.generation)
-                            || (allocation.spec.disposable_pairs
-                                && kuberic_api::successor_of(&native.owner, &allocation.fm))),
+                            || kuberic_api::successor_of(&native.owner, &allocation.fm)),
                     StaleObservation::Owner
                 );
             }
@@ -561,7 +558,7 @@ impl Reconciler {
                 self.status(
                     set,
                     KubericSetStatus {
-                        native_authority: Some(NativeAuthorityV1::initial(
+                        native_authority: Some(NativeAuthority::initial(
                             self.fm.holder_id(),
                             &draft,
                         )),
@@ -722,6 +719,7 @@ impl Reconciler {
             Plan::Status(status) => {
                 if status.allocation != accepted.allocation
                     || status.pair_retirement != accepted.pair_retirement
+                    || status.failed_replacement != accepted.failed_replacement
                     || status.bindings != accepted.bindings
                     || status.native_authority != accepted.native_authority
                     || status.primary_node_id != accepted.primary_node_id
@@ -783,16 +781,6 @@ impl Reconciler {
                     .as_mut()
                     .context("missing retained teardown")?;
                 teardown.stage = stage;
-                if stage == TeardownStage::Pods && !teardown.cohort.allocation.spec.disposable_pairs
-                {
-                    teardown.native_deleted = teardown
-                        .cohort
-                        .allocation
-                        .nodes
-                        .iter()
-                        .map(|node| node.node_id.clone())
-                        .collect();
-                }
                 next.phase = if stage == TeardownStage::Complete {
                     ControllerPhase::Stopped
                 } else {
@@ -963,7 +951,13 @@ impl Reconciler {
                 }
             }
         }
-        let failed_replacement = crate::pairs::failed_replacement(&current);
+        let failed_replacement = crate::pairs::failed_replacement(&current).filter(|_| {
+            current
+                .set
+                .status
+                .as_ref()
+                .is_none_or(|s| s.failed_replacement.is_none())
+        });
         let mut changed = false;
         if let Some(mut service) = current.service {
             let original_service = current
@@ -1062,7 +1056,6 @@ impl Reconciler {
                 };
                 service.metadata = metadata;
                 if target == ProjectionTarget::ClientService
-                    && current.set.spec.disposable_pairs
                     && current.set.status.as_ref().is_some_and(|status| {
                         status.phase == ControllerPhase::Configuring
                             && status.configuration_epoch.is_some()
@@ -1115,9 +1108,7 @@ impl Reconciler {
                     .as_ref()
                     .and_then(|s| s.allocation.as_ref())
                     .context("missing discovery allocation")?;
-                if allocation.spec.disposable_pairs
-                    && kuberic_api::successor_of(owner, &allocation.fm)
-                {
+                if kuberic_api::successor_of(owner, &allocation.fm) {
                     ensure!(
                         !current.fm_foreign_endpoints
                             && endpoints

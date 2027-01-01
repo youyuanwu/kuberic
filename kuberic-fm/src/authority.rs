@@ -62,6 +62,9 @@ pub struct PredecessorReplica {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RepairIntent {
+    /// None before retirement, false while pending, true only after native success.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_removed: Option<bool>,
     pub node_id: String,
     pub predecessor: PredecessorReplica,
     pub successor: Option<ReplicaIdentity>,
