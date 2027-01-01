@@ -384,6 +384,8 @@ impl Cluster {
             "has(object.status.failedReplacement) && object.status.failedReplacement != null && has(object.status.failedReplacement.vacated) && object.status.failedReplacement.vacated == true"
         } else if scenario.retirement_restart() == Some(IdleRestart::Reserved) {
             "has(object.status.bindings) && object.status.bindings != null && object.status.bindings.exists(b, b.pair.nodeInstance == 3)"
+        } else if matches!(scenario, Scenario::ReservedReplacementFmRestart { .. }) {
+            "has(object.status.bindings) && object.status.bindings != null && object.status.bindings.exists(b, b.pair.nodeInstance == 2)"
         } else if scenario == Scenario::PendingVoterVacancyFmRestart {
             "has(object.status.pairRetirement) && object.status.pairRetirement != null && object.status.pairRetirement.vacated == true"
         } else if scenario == Scenario::PendingPromotionFmRestart {

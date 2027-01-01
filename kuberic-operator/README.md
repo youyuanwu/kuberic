@@ -90,11 +90,17 @@ Each requires that flag, a fresh set and the current generated CRD:
   interrupted election or a redirected promotion.
 
 In either case, the two-member configuration must already be committed
-and no replacement identity allocated. The operator rechecks kubelet and
-supervisor evidence before committing `pairRetirement.cleanupStarted`.
+and the old binding must still identify the removed voter. The operator
+rechecks kubelet and supervisor evidence before committing
+`pairRetirement.cleanupStarted`.
 Without that checkpoint, takeover requires the original failed Pod and
 ConfigMap. With it, the new owner can resume Pod finalization, ConfigMap
 deletion or a vacated slot. Worker loss alone is not termination proof.
+
+If the first replacement identity is already reserved, takeover requires
+the staged Pod and empty ConfigMap. The FM preserves the reservation while
+replaying the two-voter configuration. The Node cannot launch until its
+Pod binding commits. A bound replacement uses the build or admission path instead.
 
 Both surviving Nodes must report the same completed two-member configuration.
 The current Primary must replay its exact native result before the controller

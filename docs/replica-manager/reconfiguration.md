@@ -159,7 +159,7 @@ The [role-specific opt-ins](../../kuberic-operator/README.md#restart-after-pair-
 cover **one** failed pair from the initial configuration. The parent must
 already contain the two-member C, the exact predecessor at `0x1_0000_0002`
 and its [retirement record](authority.md#pair-authority-records). No pending
-T, successor allocation, handoff or set deletion is allowed.
+T, successor binding, handoff or set deletion is allowed.
 
 | Failed role | Required C | Replayed roles in initial admission order |
 |---|---|---|
@@ -181,9 +181,14 @@ T, successor allocation, handoff or set deletion is allowed.
    endpoints. The current Primary checks the full request against its
    retained intent. Its native duplicate reply must match both inventories,
    including the two active replicas, roles, endpoints and committed epoch.
-4. Restore `Degraded`, not `Serving`. Resume unfinished cleanup and keep
-   the removed slot closed until normal replacement allocation. After binding, the committed Primary
-   may serve with the surviving quorum during copy. Only final admission
+4. Restore `Degraded`, not `Serving`. If `repair.successor` is already
+   reserved, require committed vacancy, the next replica ID and instance,
+   a staged Pod with its UID label and IP, and an empty ConfigMap. Preserve
+   that reservation through replay. Do not create missing resources or
+   include the unbound Pod in either inventory. Otherwise resume cleanup
+   and normal allocation.
+5. Bind the exact replacement before launch. The committed Primary may
+   then serve with the surviving quorum during copy. Only final admission
    advances C again, by one.
 
 **Primary failover is not an admission replay.** Both RAs must retain a

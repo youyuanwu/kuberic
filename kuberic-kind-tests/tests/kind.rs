@@ -431,6 +431,24 @@ fn voter_cleanup_fm_restart_after_secondary_vacancy_commit() {
 
 #[test]
 #[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn reserved_replacement_fm_restart_after_secondary_removal() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::ReservedReplacementFmRestart { promoted: false })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn reserved_replacement_fm_restart_after_primary_failover() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::ReservedReplacementFmRestart { promoted: true })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
 fn disposable_pairs_replace_terminated_pods_and_preserve_service_writes() {
     Cluster::from_env()
         .unwrap()

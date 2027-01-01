@@ -189,7 +189,14 @@ impl<'a> AuthorityView<'a> {
             }
             next.reason = None;
         }
-        if proposal.replayed_idle().is_some() {
+        // Reusing a committed reservation changes the live assignment, not the projection.
+        if proposal.replayed_idle().is_some()
+            || (self.status.phase == ControllerPhase::Recovering
+                && matches!(
+                    proposal.pair_event(),
+                    Some(kuberic_fm::PairEvent::Replace { .. })
+                ))
+        {
             next.phase = ControllerPhase::Restoring;
             next.service_endpoint = None;
         }

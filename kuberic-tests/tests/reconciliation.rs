@@ -11,6 +11,7 @@ use support::*;
 
 fn stable_recovery(state: &State) -> kuberic_fm::Recovery {
     kuberic_fm::Recovery {
+        reserved_successor: None,
         idle_retirement: None,
         pending_removal: None,
         pending_build: None,
@@ -246,6 +247,7 @@ fn build_replay_matches_the_original_request_only_for_consistent_idle_views() {
         let pair = state.status().pair_replacement.unwrap();
         config.nodes[victim] = pair.replacement.clone();
         let recovery = kuberic_fm::Recovery {
+            reserved_successor: None,
             idle_retirement: None,
             pending_removal: None,
             pending_build: Some(Box::new(pair)),
@@ -324,6 +326,7 @@ fn removed_pair_replay_requires_the_committed_exit_and_both_survivors() {
             .unwrap();
         let removed = proposal.removed_pair();
         let recovery = kuberic_fm::Recovery {
+            reserved_successor: None,
             idle_retirement: None,
             pending_removal: None,
             pending_build: None,
@@ -348,6 +351,28 @@ fn removed_pair_replay_requires_the_committed_exit_and_both_survivors() {
         pending.pending_removal = Some(Box::new(loss.after().clone()));
         assert_eq!(loss.loss_replay(), recovery.removed.as_ref());
         assert_eq!(pending.replay(&config, &members).unwrap(), original);
+        let mut reserved = recovery.clone();
+        reserved.reserved_successor = Some(
+            kuberic_fm::next_replica_identity(
+                config
+                    .nodes
+                    .iter()
+                    .map(|n| (n.replica_id, n.replica_instance)),
+            )
+            .unwrap(),
+        );
+        assert_eq!(reserved.replay(&config, &members).unwrap(), original);
+        reserved
+            .pending_removal
+            .clone_from(&pending.pending_removal);
+        assert!(reserved.replay(&config, &members).is_err());
+        reserved.pending_removal = None;
+        reserved
+            .reserved_successor
+            .as_mut()
+            .unwrap()
+            .replica_instance += 1;
+        assert!(reserved.replay(&config, &members).is_err());
         for fault in 0..7 {
             let mut changed = pending.clone();
             let before = changed.pending_removal.as_mut().unwrap();

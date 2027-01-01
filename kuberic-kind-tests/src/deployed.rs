@@ -14,6 +14,29 @@ use crate::{
     PeerCut, Scenario,
 };
 
+fn staged_replacement(
+    pod: Option<Pod>,
+    map: Option<ConfigMap>,
+    repair: &kuberic_api::NativeRepairIntent,
+) -> Result<(String, String, kuberic_api::NativeReplicaIdentity)> {
+    let pod = pod.context("missing staged Pod")?;
+    let map = map.context("missing staged map")?;
+    ensure!(
+        map.data.as_ref().is_none_or(|d| d.is_empty())
+            && map.binary_data.as_ref().is_none_or(|d| d.is_empty())
+            && map.immutable != Some(true),
+        "replacement launched before binding"
+    );
+    Ok((
+        pod.uid().context("missing staged Pod UID")?,
+        map.uid().context("missing staged ConfigMap UID")?,
+        repair
+            .successor
+            .clone()
+            .context("missing reserved replica")?,
+    ))
+}
+
 pub async fn run(scenario: Scenario) -> Result<()> {
     kuberic_api::tls::ring_provider()
         .install_default()
@@ -331,6 +354,8 @@ pub async fn run(scenario: Scenario) -> Result<()> {
             {
                 let secondary = scenario.secondary_first() && cycle == 0;
                 let missing = scenario.removed_slot() == Some(victim) && cycle == 0;
+                let reserved =
+                    missing && matches!(scenario, Scenario::ReservedReplacementFmRestart { .. });
                 let pending_removal = missing && scenario.pending_removal();
                 let activation =
                     scenario.activation_slots() == Some((victim, primary)) && cycle == 0;
@@ -487,18 +512,7 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                         .get_opt(&format!("{}-i3", slot.config_map_name))
                                         .await?;
                                         if reserved {
-                                            let pod = pod.context("missing staged Pod")?;
-                                            let map = map.context("missing staged map")?;
-                                            ensure!(
-                                                map.data.as_ref().is_none_or(|d| d.is_empty())
-                                                    && map.immutable != Some(true),
-                                                "A.3 launched before binding"
-                                            );
-                                            staged = Some((
-                                                pod.uid(),
-                                                map.uid(),
-                                                repair.successor.clone(),
-                                            ));
+                                            staged = Some(staged_replacement(pod, map, repair)?);
                                         } else {
                                             ensure!(
                                                 pod.is_none() && map.is_none(),
@@ -748,6 +762,13 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                     release_role = false;
                                 }
                             } else if status.configuration_epoch == Some(*epoch) {
+                                if let Some((_, _, identity)) = &staged {
+                                    ensure!(
+                                        native.repair.as_ref().and_then(|r| r.successor.as_ref())
+                                            == Some(identity),
+                                        "takeover changed the committed reservation"
+                                    );
+                                }
                                 if pending_removal && !removal_committed {
                                     let before =
                                         loss.as_ref().context("missing interrupted loss")?;
@@ -816,7 +837,13 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                     || status.pair_retirement.as_ref().is_some_and(|r| {
                                         r.cleanup_started
                                             && r.vacated
-                                                == (scenario == Scenario::VacatedVoterFmRestart)
+                                                == (reserved
+                                                    || scenario == Scenario::VacatedVoterFmRestart)
+                                            && (!reserved
+                                                || native
+                                                    .repair
+                                                    .as_ref()
+                                                    .is_some_and(|r| r.successor.is_some()))
                                     }))
                                 && native.members.len() == 2)
                         {
@@ -837,6 +864,26 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                 "missed original pair removal"
                             );
                             let mut survivors = native.members.clone();
+                            if reserved {
+                                let slot = &cohort.allocation.nodes[victim];
+                                let pod = Api::<Pod>::namespaced(client.clone(), &namespace)
+                                    .get_opt(&slot.pod_name)
+                                    .await?;
+                                let map = Api::<ConfigMap>::namespaced(client.clone(), &namespace)
+                                    .get_opt(&format!("{}-i2", slot.config_map_name))
+                                    .await?;
+                                let staged_pair = staged_replacement(
+                                    pod,
+                                    map,
+                                    native.repair.as_ref().context("missing repair")?,
+                                )?;
+                                ensure!(
+                                    replay.reserved_successor == Some((&staged_pair.2).into())
+                                        && replay.pending_build.is_none(),
+                                    "staged replacement was treated as bound"
+                                );
+                                staged = Some(staged_pair);
+                            }
                             if pending_removal {
                                 ensure!(
                                     survivors.len() == 3
@@ -912,16 +959,16 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                 let next = status.cohort().context("missing new cohort")?;
                 let old = &cohort.bindings[victim];
                 let new = &next.bindings[victim];
+                if let Some((pod, map, replica)) = staged {
+                    ensure!(
+                        pod == new.pod_uid
+                            && map == new.config_map_uid
+                            && replica == new.pair.replica,
+                        "recovery replaced the staged reservation"
+                    );
+                }
                 if retry_idle && cycle == 0 {
                     let idle = idle.context("missing A.2")?;
-                    if let Some((pod, map, replica)) = staged {
-                        ensure!(
-                            pod.as_ref() == Some(&new.pod_uid)
-                                && map.as_ref() == Some(&new.config_map_uid)
-                                && replica.as_ref() == Some(&new.pair.replica),
-                            "recovery replaced the staged A.3 reservation"
-                        );
-                    }
                     ensure!(
                         removed_idle
                             && (retirement.is_none()

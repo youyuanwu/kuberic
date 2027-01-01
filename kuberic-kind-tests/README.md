@@ -175,6 +175,11 @@ admission policies hold the failed Secondary's Pod finalizer, the failed
 Primary's vacancy write, or creation of the new Secondary's ConfigMap
 after vacancy. The same two survivors must complete replay before repair.
 
+`reserved_replacement_fm_restart` rejects the first operator's A.2 binding
+write after Secondary removal or Primary failover. The driver checks the
+staged Pod and ConfigMap before restart and requires the same UIDs and
+reserved replica identity at admission.
+
 ## Restart during the Secondary removal status commit
 
 `pending_removal_fm_restart` leaves Pod deletion enabled. A scoped admission

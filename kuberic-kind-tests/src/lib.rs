@@ -137,6 +137,9 @@ pub enum Scenario {
     VoterFinalizerFmRestart,
     PendingVoterVacancyFmRestart,
     VacatedVoterFmRestart,
+    ReservedReplacementFmRestart {
+        promoted: bool,
+    },
     PendingRemovalFmRestart,
     PendingPromotionFmRestart,
     ActivePromotionFmRestart,
@@ -236,6 +239,7 @@ impl Scenario {
             Self::VoterFinalizerFmRestart
                 | Self::PendingVoterVacancyFmRestart
                 | Self::VacatedVoterFmRestart
+                | Self::ReservedReplacementFmRestart { .. }
         )
     }
 
@@ -285,6 +289,7 @@ impl Scenario {
     fn removed_slot(self) -> Option<usize> {
         match self {
             Self::LostConfigurationReply(cut) if !cut.admission() => Some(1 - cut.primary()),
+            Self::ReservedReplacementFmRestart { promoted } => Some(usize::from(promoted)),
             Self::RemovedSecondaryFmRestart
             | Self::PendingRemovalFmRestart
             | Self::VoterFinalizerFmRestart
@@ -305,6 +310,7 @@ impl Scenario {
             || matches!(
                 self,
                 Self::SecondaryRepairedFmRestart
+                    | Self::ReservedReplacementFmRestart { promoted: false }
                     | Self::RetryIdle {
                         promoted: false,
                         ..
@@ -395,6 +401,12 @@ impl Scenario {
             Self::VoterFinalizerFmRestart => "voter-finalizer-fm-restart",
             Self::PendingVoterVacancyFmRestart => "pending-voter-vacancy-fm-restart",
             Self::VacatedVoterFmRestart => "vacated-voter-fm-restart",
+            Self::ReservedReplacementFmRestart { promoted: false } => {
+                "reserved-replacement-fm-restart"
+            }
+            Self::ReservedReplacementFmRestart { promoted: true } => {
+                "promoted-reserved-replacement-fm-restart"
+            }
             Self::PendingRemovalFmRestart => "pending-removal-fm-restart",
             Self::PendingPromotionFmRestart => "pending-promotion-fm-restart",
             Self::ActivePromotionFmRestart => "active-promotion-fm-restart",

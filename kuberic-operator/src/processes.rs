@@ -179,7 +179,10 @@ impl PodProcesses {
                     .removal_replay
                     .as_ref()
                     .context("missing voter removal")?;
-                ensure!(repair.successor.is_none(), "replacement already allocated");
+                ensure!(
+                    repair.successor.is_none() || retired.vacated,
+                    "replacement before vacancy"
+                );
                 (
                     retired
                         .container_id
@@ -882,7 +885,19 @@ mod tests {
     }
 
     #[test]
-    fn vacant_idle_restart_distinguishes_staging_from_a_committed_reservation() {
+    fn vacant_restart_distinguishes_staging_from_a_committed_reservation() {
+        let mut voter = removed_set(0);
+        let retired = voter
+            .status
+            .as_mut()
+            .unwrap()
+            .pair_retirement
+            .as_mut()
+            .unwrap();
+        retired.cleanup_started = true;
+        retired.vacated = true;
+        check_staged_reservation(voter, 31);
+
         let mut set = retiring_set(0);
         let status = set.status.as_mut().unwrap();
         status.failed_replacement.as_mut().unwrap().cleanup_started = true;
@@ -895,7 +910,11 @@ mod tests {
             .as_mut()
             .unwrap()
             .idle_removed = Some(true);
-        let cohort = status.cohort().unwrap();
+        check_staged_reservation(set, 32);
+    }
+
+    fn check_staged_reservation(mut set: crate::KubericSet, id: i64) {
+        let cohort = set.status.as_ref().unwrap().cohort().unwrap();
         let mut map = resources::config_map(&set, &cohort.allocation, 0).unwrap();
         map.metadata.uid = Some("retry-map".into());
         let mut pod = resources::pod(&set, &cohort.allocation, 0).unwrap();
@@ -921,13 +940,43 @@ mod tests {
             .as_mut()
             .unwrap()
             .successor = Some(crate::NativeReplicaIdentity {
-            replica_id: 32,
-            replica_instance: 32,
+            replica_id: id,
+            replica_instance: id,
         });
         let replay = kuberic_api::restart_recovery(&set).unwrap();
-        assert!(replay.retiring_idle().unwrap().vacated);
+        if let Some(idle) = replay.retiring_idle() {
+            assert!(idle.vacated && replay.reserved_successor.is_none());
+        } else {
+            assert_eq!(replay.reserved_successor.unwrap().replica_id, id);
+            assert!(replay.removed.is_some() && replay.pending_removal.is_none());
+            for fault in 0..3 {
+                let mut changed = set.clone();
+                let status = changed.status.as_mut().unwrap();
+                let retired = status.pair_retirement.as_mut().unwrap();
+                match fault {
+                    0 => retired.vacated = false,
+                    1 => retired.cleanup_started = false,
+                    _ => {
+                        status
+                            .native_authority
+                            .as_mut()
+                            .unwrap()
+                            .repair
+                            .as_mut()
+                            .unwrap()
+                            .successor
+                            .as_mut()
+                            .unwrap()
+                            .replica_instance += 1
+                    }
+                }
+                assert!(kuberic_api::restart_recovery(&changed).is_err());
+            }
+        }
         assert!(replay.pending_build.is_none());
         assert!(vacancy(&set, None, None).is_err());
+        assert!(vacancy(&set, None, Some(&map)).is_err());
+        assert!(vacancy(&set, Some(&pod), None).is_err());
         assert!(vacancy(&set, Some(&pod), Some(&map)).is_err());
         pod.labels_mut()
             .insert(resources::POD_UID.into(), "retry-pod".into());

@@ -183,6 +183,8 @@ pub struct Recovery {
     pub expected: CompletedConfiguration,
     pub names: Vec<String>,
     pub removed: Option<RemovedPair>,
+    /// The first replacement's identity committed while its predecessor is still bound.
+    pub reserved_successor: Option<crate::ReplicaIdentity>,
     pub pending_removal: Option<Box<AuthorityProjection>>,
     pub pending_build: Option<Box<PairReplacement>>,
     pub idle_retirement: Option<Box<IdleRetirement>>,
@@ -307,6 +309,22 @@ impl Recovery {
 
     fn layout(&self, config: &Config) -> Result<(usize, Option<usize>)> {
         config.validate()?;
+        if let Some(reserved) = &self.reserved_successor {
+            ensure!(
+                self.removed.is_some()
+                    && self.pending_removal.is_none()
+                    && self.pending_build.is_none()
+                    && self.pending_admission.is_none()
+                    && *reserved
+                        == crate::next_replica_identity(
+                            config
+                                .nodes
+                                .iter()
+                                .map(|n| (n.replica_id, n.replica_instance))
+                        )?,
+                "invalid unbound replacement reservation"
+            );
+        }
         if let Some(idle) = &self.idle_retirement {
             ensure!(
                 config.retry_failed_idle

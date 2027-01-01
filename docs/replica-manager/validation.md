@@ -171,6 +171,9 @@ The Kubernetes journeys use disposable pairs and logical routing throughout.
   interrupts Pod finalization or either side of the vacancy commit. Require
   the committed exit and cleanup checkpoint, two surviving processes and
   replay of the same removal or promotion before replacement.
+- [x] **FM restart after A.2 reservation:** [KinD](../../kuberic-kind-tests/README.md#restart-with-two-survivors)
+  holds the first binding write after either voter loss. Require the
+  original reserved replica and staged resource UIDs after admission.
 - [x] **Secondary removal before status commit:** [KinD](../../kuberic-kind-tests/README.md#restart-during-the-secondary-removal-status-commit)
   rejects the first owner's two-voter write. Keep the original bindings
   and accepted three-voter loss until both survivors prove removal. Require

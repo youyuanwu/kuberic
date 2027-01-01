@@ -87,6 +87,7 @@ struct PairLoss {
     unit: FailoverUnit,
     report: Option<ReplicaUp>,
     termination: Option<PairTermination>,
+    reserved: Option<ReplicaIdentity>,
 }
 
 #[derive(Clone)]
@@ -714,6 +715,7 @@ impl State {
                 unit,
                 report: None,
                 termination: Some(removed.termination.clone()),
+                reserved: recovery.reserved_successor.clone(),
             });
             recovered.disconnected[node] = true;
         }
@@ -961,15 +963,12 @@ impl State {
                     },
                     configuration_epoch: termination.configuration_epoch,
                 },
-                successor: self
-                    .retiring_idle()
-                    .and_then(|loss| loss.reserved.clone())
-                    .or_else(|| {
-                        replacement.map(|pair| ReplicaIdentity {
-                            replica_id: pair.replacement.replica_id,
-                            replica_instance: pair.replacement.replica_instance,
-                        })
-                    }),
+                successor: self.reserved_successor().cloned().or_else(|| {
+                    replacement.map(|pair| ReplicaIdentity {
+                        replica_id: pair.replacement.replica_id,
+                        replica_instance: pair.replacement.replica_instance,
+                    })
+                }),
                 predecessor_deleted: false,
             })
         });
@@ -3210,6 +3209,13 @@ impl State {
         }
     }
 
+    fn reserved_successor(&self) -> Option<&ReplicaIdentity> {
+        self.pair_loss
+            .as_ref()
+            .and_then(|loss| loss.reserved.as_ref())
+            .or_else(|| self.retiring_idle().and_then(|loss| loss.reserved.as_ref()))
+    }
+
     fn retiring_idle(&self) -> Option<&IdleLoss> {
         self.idle_loss.as_ref().filter(|loss| {
             self.repair
@@ -3348,11 +3354,11 @@ impl State {
         let survivors =
             std::array::from_fn(|i| self.config.nodes[if i < node { i } else { i + 1 }].clone());
         let assignment = PairReplacement::allocate(predecessor, removal_epoch, survivors, ip)?;
-        if let Some(reserved) = self.retiring_idle().and_then(|loss| loss.reserved.as_ref()) {
+        if let Some(reserved) = self.reserved_successor() {
             ensure!(
                 assignment.replacement.replica_id == reserved.replica_id
                     && assignment.replacement.replica_instance == reserved.replica_instance,
-                "retry changed its committed replica identity"
+                "replacement changed its committed replica identity"
             );
         }
         ensure!(
@@ -3446,6 +3452,7 @@ impl State {
             unit,
             report: None,
             termination: None,
+            reserved: None,
         }))
     }
 

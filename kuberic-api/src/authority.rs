@@ -49,6 +49,7 @@ pub fn restart_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
     let config = cohort.fm_config()?;
     let mut pending_build = None;
     let mut idle_retirement = None;
+    let mut reserved_successor = None;
     let removed = match (
         &projection.accepted,
         &projection.repair,
@@ -59,7 +60,7 @@ pub fn restart_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
             intent @ (None | Some(AcceptedIntent::AdmitRepair { .. })),
             Some(repair),
             Some(retired),
-        ) if repair.successor.is_some() => {
+        ) if repair.successor.is_some() && !cohort.bindings.contains(&retired.predecessor) => {
             let index = config
                 .nodes
                 .iter()
@@ -167,9 +168,10 @@ pub fn restart_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
                         .container_id
                         .as_ref()
                         .is_some_and(|id| !id.is_empty())
-                    && repair.successor.is_none(),
-                "restart requires verified pair termination before replacement allocation"
+                    && (repair.successor.is_none() || (intent.is_none() && retired.vacated)),
+                "restart requires verified pair termination before replacement binding"
             );
+            reserved_successor.clone_from(&repair.successor);
             if let Some(AcceptedIntent::Loss {
                 configuration_epoch,
                 candidate_node_id,
@@ -210,6 +212,7 @@ pub fn restart_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
         _ => (None, None),
     };
     let recovery = kuberic_fm::Recovery {
+        reserved_successor,
         idle_retirement,
         pending_build,
         pending_removal,

@@ -159,7 +159,7 @@ pub(crate) fn cleanup_exit(
         .is_some_and(|s| s != &binding.pair.replica);
     ensure!(
         !allocated || pod.is_some(),
-        "allocated retry lost its staged Pod"
+        "allocated replacement lost its staged Pod"
     );
     for object in pod
         .map(|p| &p.metadata)
@@ -173,7 +173,7 @@ pub(crate) fn cleanup_exit(
                 .as_ref()
                 .and_then(|a| a.get(resources::REPLACES))
                 == Some(&exit.pod_uid),
-            "staged retry changed its predecessor"
+            "staged replacement changed its predecessor"
         );
     }
     if let Some(map) = map {
@@ -182,7 +182,7 @@ pub(crate) fn cleanup_exit(
                 && map.immutable != Some(true)
                 && map.data.as_ref().is_none_or(|d| d.is_empty())
                 && map.binary_data.as_ref().is_none_or(|d| d.is_empty()),
-            "retry configuration was published before binding"
+            "replacement configuration was published before binding"
         );
     }
     if let Some(pod) = pod {
@@ -218,7 +218,7 @@ pub(crate) fn cleanup_exit(
                             .as_ref()
                             .and_then(|s| s.pod_ip.as_ref())
                             .is_some())),
-            "invalid staged retry Pod"
+            "invalid staged replacement Pod"
         );
     }
     Ok(exit)
@@ -390,6 +390,22 @@ pub(crate) fn plan(observation: &Observation, settings: &Settings) -> Result<Opt
         "recovery requires the live process owner and no normal cleanup receipts"
     );
     let exit = exit.context("missing physical pair termination proof")?;
+    if !deleting
+        && status.cleanup_binding() == Some(binding)
+        && status.vacated_binding() == Some(binding)
+    {
+        // A reservation must not fall back to creating new resources after takeover.
+        ensure!(
+            cleanup_exit(
+                set,
+                &cohort,
+                index,
+                observation.pods[index].as_ref(),
+                observation.config_maps[index].as_ref()
+            )? == *exit,
+            "staged replacement changed the committed exit"
+        );
+    }
     let removed = idle
         && status
             .native_authority

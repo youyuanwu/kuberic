@@ -26,11 +26,13 @@ replica identity alongside the Pod UID, ConfigMap UID, IP and control port.
    its immutable ConfigMap. `vacated` records observation of both names
    absent. Neither normal receipt set credits the terminated pair.
 3. New resources carry the retired UID in the `operator.kuberic.io/replaces`
-   annotation. The operator commits the successor allocation and exact new
-   bindings before publishing a launch configuration. The local supervisor
-   relays the committed assignment to both survivors; deployed Nodes read
-   it directly from the named parent. The final three-member
-   completion clears the outstanding retirement.
+   annotation. The operator commits the successor identity in `repair.successor`,
+   then the exact new binding, before publishing a launch configuration.
+   Between those writes the old binding still identifies the removed voter.
+   A restart must preserve the reservation, not treat it as a built Idle.
+   The local supervisor relays the committed assignment to both survivors;
+   deployed Nodes read it directly from the named parent. The final
+   three-member completion clears the outstanding retirement.
 
 The deployed backend additionally checks the
 running and terminated container IDs and retains `pairRetirement.containerId`

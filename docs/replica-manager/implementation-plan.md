@@ -220,7 +220,7 @@ three Nodes must have the current implementation.
 The replay uses the current bindings, completed epoch and Primary without
 persisting RA state. The [two-survivor cut](reconfiguration.md#completed-pair-removal)
 supports the first completed Secondary removal or Primary failover through
-cleanup and vacancy before replacement allocation, with separate opt-ins.
+cleanup, vacancy and reservation before replacement binding, with separate opt-ins.
 [Pending Secondary removal](reconfiguration.md#pending-secondary-removal)
 and [pending Primary promotion](reconfiguration.md#pending-primary-promotion)
 cover a lost two-voter status write when the accepted loss retains the
