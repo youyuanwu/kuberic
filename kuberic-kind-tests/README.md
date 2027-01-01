@@ -325,6 +325,13 @@ supersession. Hold the final callback during removal, promotion and
 admission, and the replacement's role callback during activation. For
 admission and activation repeat under both the original and promoted Primary.
 
+The `logical_fm_finishes_activation` tests delay a real generation-one
+`Activate` retry on its original peer link. Deliver it just after the
+replacement's inventory vote with the original Primary, or after LFUM
+upload but before consumption confirmation with the promoted Primary.
+Both cases require the retry to drain without a new activation, election
+or copy, then exercise another failover and teardown.
+
 The configured-link refusal journeys below remain separate negative controls.
 
 ### Logical promotion recovery

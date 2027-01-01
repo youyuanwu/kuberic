@@ -307,7 +307,13 @@ impl Host {
     }
 
     async fn receive_peers(&mut self, stopping: bool) -> Result<()> {
-        let ordinary = self.is_logical()
+        let logical = self.is_logical();
+        let published = logical
+            && self
+                .coordination
+                .as_ref()
+                .is_some_and(|round| round.admission_published());
+        let ordinary = logical
             || (matches!(self.fm_binding, Binding::Open(_))
                 && !self.handover.negotiating()
                 && self.control_error().is_none());
@@ -326,6 +332,26 @@ impl Host {
                 continue;
             };
             let link = peer.link.as_ref().expect("registered peer");
+            // Simulate a native retry still in transit when the original
+            // Secondary callback finishes and its readiness vote is sent.
+            #[cfg(feature = "kind-faults")]
+            if self
+                .delayed_activate
+                .as_ref()
+                .is_some_and(|(binding, _)| *binding == id)
+            {
+                let gate = self.config.run_directory.join("kind-ActivateRetry.block");
+                let phase = match self.handover {
+                    handover::Handover::Ready(_) => "ready",
+                    handover::Handover::Uploaded(_) => "uploaded",
+                    _ => continue,
+                };
+                if std::fs::read_to_string(&gate).map_err(super::err)? != phase {
+                    continue;
+                }
+                std::fs::remove_file(gate).map_err(super::err)?;
+                peer.incoming = self.delayed_activate.take().map(|(_, frame)| *frame);
+            }
             if peer.incoming.is_none() {
                 match link
                     .receive_checked(Instant::now() + Duration::from_millis(1))
@@ -355,6 +381,11 @@ impl Host {
                     Err(wire::ReceiveError::Invalid(error)) => return Err(error),
                 }
             }
+            // Do not start new RA work after voting. Coordination checks the
+            // buffered frame; fube consumes exact retries as stale after activation.
+            if published {
+                continue;
+            }
             // Service the bounded wire handoff even while RA admission is paused.
             if !ordinary
                 && !self.handover.waiting_for_activation_replay()
@@ -372,6 +403,19 @@ impl Host {
             let generation = decode_activate(&frame.message)
                 .ok()
                 .map(|(_, header)| header.number.generation);
+            #[cfg(feature = "kind-faults")]
+            if generation == Some(1)
+                && self.activate_submissions == 1
+                && self
+                    .config
+                    .run_directory
+                    .join("kind-ActivateRetry.block")
+                    .try_exists()
+                    .map_err(super::err)?
+            {
+                self.delayed_activate = Some((id, Box::new(frame)));
+                continue;
+            }
             let get_lsn = generation.is_none() && decode_get_lsn(&frame.message).is_ok();
             match node.admit_peer(id, frame)? {
                 Admission::Retained(frame) => peer.incoming = Some(*frame),

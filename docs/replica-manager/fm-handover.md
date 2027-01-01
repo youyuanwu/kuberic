@@ -137,7 +137,12 @@ does not contain the live evidence needed to reconstruct the request.
    account for host-held and in-transit peer work before **any**
    `GenerationUpdate`. A local empty queue is not distributed readiness.
    Before answering a challenge, wait for any new peer work to settle.
-   Invalidate published readiness on changed evidence. Keep waiting for copy or
+   Invalidate published readiness on changed evidence. During admission, a
+   late, exact `Activate` or `ActivateReply` retry for the completed replacement
+   is not a new transition. Keep it in the original peer's receive slot until
+   activation, then submit it unchanged for the RA's stale-generation check.
+   [Check the original generation, peer and completed request](../../kuberic-node/src/handover.rs);
+   reject other input rather than treating it as a duplicate. Keep waiting for copy or
    `End` outside the individual wire receive deadline, within the
    [overall recovery budget](../../kuberic-fm/src/runtime.rs#L315-L347).
 3. **Confirm upload consumption.** `LogicalNode` [accepts proposals only while negotiating][admit]. Require a positive

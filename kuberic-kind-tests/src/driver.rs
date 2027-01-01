@@ -301,6 +301,17 @@ pub fn copy_barrier(
                 "not the original role before transition: {status}"
             );
             std::fs::write(&gate, b"hold configuration callback")?;
+            if activation && cohort.allocation.spec.logical_fm {
+                let release_at = if node_index == cohort.fm_config()?.primary_index()? {
+                    "uploaded"
+                } else {
+                    "ready"
+                };
+                std::fs::write(
+                    config.run_directory.join("kind-ActivateRetry.block"),
+                    release_at,
+                )?;
+            }
         } else if release {
             ensure!(
                 held.exists()

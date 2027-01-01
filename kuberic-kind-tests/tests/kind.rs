@@ -125,14 +125,20 @@ fn logical_fm_recovers_a_held_admission_on_either_primary() {
 
 #[test]
 #[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
-fn logical_fm_finishes_activation_before_inventory_on_either_primary() {
-    let cluster = Cluster::from_env().unwrap();
-    for scenario in [
-        Scenario::ActivationFmRestart,
-        Scenario::PromotedActivationFmRestart,
-    ] {
-        cluster.logical_scenario(scenario).unwrap();
-    }
+fn logical_fm_finishes_activation_before_inventory_on_original_primary() {
+    Cluster::from_env()
+        .unwrap()
+        .logical_scenario(Scenario::ActivationFmRestart)
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn logical_fm_finishes_activation_before_inventory_on_promoted_primary() {
+    Cluster::from_env()
+        .unwrap()
+        .logical_scenario(Scenario::PromotedActivationFmRestart)
+        .unwrap();
 }
 
 #[test]

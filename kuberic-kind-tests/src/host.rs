@@ -687,6 +687,19 @@ impl Cluster {
                             if status["fm_connected"] != true {
                                 continue;
                             }
+                            if logical {
+                                let original = self.repair_barrier(
+                                    namespace,
+                                    &cohort,
+                                    fresh,
+                                    false,
+                                    false,
+                                    Barrier::Activation,
+                                )?;
+                                if original["status"]["delayed_activate"] != true {
+                                    continue;
+                                }
+                            }
                             self.repair_barrier(
                                 namespace,
                                 &cohort,
@@ -1961,6 +1974,16 @@ impl Cluster {
                         status["last_activate_generation"] == if logical { 1 } else { generation },
                         "replacement did not receive the current generation's Activate: {status}"
                     );
+                    if logical && generation == 2 {
+                        ensure!(
+                            status["delayed_activate"] == false
+                                && status["control_pending"]["held_input"] == 0
+                                && status["activate_submissions"]
+                                    .as_u64()
+                                    .is_some_and(|n| n >= 2),
+                            "late Activate did not drain through the original peer: {status}"
+                        );
+                    }
                 } else {
                     processes.push(status["activate_submissions"].clone());
                 }

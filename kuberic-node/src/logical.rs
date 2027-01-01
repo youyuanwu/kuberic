@@ -126,7 +126,7 @@ impl Host {
             unreachable!()
         };
         let (binding, phase) = node.route();
-        if phase != RoutePhase::Reconciling || self.peers.iter().any(|p| p.incoming.is_some()) {
+        if phase != RoutePhase::Reconciling {
             return Err("logical replay route changed".into());
         }
         if !node.inventory_ready() || node.control().pending_fm_replies().count() < 2 {

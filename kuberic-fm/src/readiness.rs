@@ -152,21 +152,41 @@ pub(crate) struct Barrier {
 
 impl Barrier {
     async fn check(&mut self, phase: u8) -> Result<()> {
+        let step = if phase == INVENTORY {
+            "inventory"
+        } else {
+            "LFUM consumption"
+        };
         for channel in &mut self.channels {
             let mut challenge = [phase; 17];
             challenge[1..].copy_from_slice(Uuid::new_v4().as_bytes());
             let stream = &mut channel.stream;
-            stream.write_all(&challenge).await?;
+            let peer = stream.peer_addr()?.ip();
+            stream
+                .write_all(&challenge)
+                .await
+                .with_context(|| format!("sending {step} challenge to {peer}"))?;
             let mut answer = [0; 17];
-            stream.read_exact(&mut answer).await?;
+            stream
+                .read_exact(&mut answer)
+                .await
+                .with_context(|| format!("missing {step} confirmation from {peer}"))?;
             ensure!(challenge == answer, "stale or duplicate recovery readiness");
             if phase == INVENTORY {
                 ensure!(
-                    stream.read_u32().await? as usize == channel.grant.len(),
+                    stream
+                        .read_u32()
+                        .await
+                        .with_context(|| format!("missing recovery grant size from {peer}"))?
+                        as usize
+                        == channel.grant.len(),
                     "wrong recovery grant size"
                 );
                 let mut received = vec![0; channel.grant.len()];
-                stream.read_exact(&mut received).await?;
+                stream
+                    .read_exact(&mut received)
+                    .await
+                    .with_context(|| format!("incomplete recovery grant from {peer}"))?;
                 ensure!(received == channel.grant, "foreign recovery grant");
             } else {
                 ensure!(
@@ -222,7 +242,11 @@ mod tests {
                 .inventory(async { Err("owner changed".into()) })
                 .await
         });
-        assert!(result.is_err());
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(
+            error.contains("missing inventory confirmation from 127.0.0.1"),
+            "{error}"
+        );
         assert_eq!(refused.unwrap_err().to_string(), "owner changed");
     }
 

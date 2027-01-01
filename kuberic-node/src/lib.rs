@@ -121,6 +121,8 @@ struct Host {
     reply_attempt: Option<(ActionId, ActionKind)>,
     #[cfg(feature = "kind-faults")]
     held_peer_reply: Option<ActionId>,
+    #[cfg(feature = "kind-faults")]
+    delayed_activate: Option<(BindingId, Box<Incoming>)>,
     build_reply_writes: u64,
     configuration_reply_writes: u64,
     configuration_replays: u64,
@@ -220,6 +222,8 @@ impl Host {
             reply_attempt: None,
             #[cfg(feature = "kind-faults")]
             held_peer_reply: None,
+            #[cfg(feature = "kind-faults")]
+            delayed_activate: None,
             build_reply_writes: 0,
             configuration_reply_writes: 0,
             configuration_replays: 0,
@@ -359,6 +363,7 @@ impl Host {
             status["logical_replays"] = self.logical_replays.into();
             #[cfg(feature = "kind-faults")]
             {
+                status["delayed_activate"] = self.delayed_activate.is_some().into();
                 let logs = self
                     .node
                     .as_ref()

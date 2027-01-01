@@ -785,6 +785,41 @@ impl ActivationDrain {
     }
 }
 
+fn completed_activation_retry(
+    state: &ra::EntityState,
+    peer: &NodeInstance,
+    frame: &Incoming,
+    previous: &GenerationHeader,
+) -> bool {
+    let Some(completed) = state.reconfiguration.as_ref().filter(|c| {
+        c.stage == ra::ConfigurationStage::Complete
+            && c.error == 0
+            && c.request.unit.current == state.body.unit.current
+    }) else {
+        return false;
+    };
+    let request = &completed.request;
+    let [primary, _, fresh] = request.replicas.0.as_slice() else {
+        return false;
+    };
+    if state.fm_primary {
+        return completed.activated.contains(peer)
+            && decode_activate_reply(&frame.message).is_ok_and(|(reply, header)| {
+                header == *previous && exact_activation_reply(request, peer, &reply)
+            });
+    }
+    primary.node == *peer
+        && fresh.node == state.body.replica.node
+        && fresh.previous_role == NativeReplicaRole::Idle
+        && decode_activate(&frame.message).is_ok_and(|(body, header)| {
+            header == *previous
+                && body.configuration == *request
+                && state.peer_creation.as_ref().is_some_and(|origin| {
+                    origin.source == *peer && origin.deactivation == body.deactivation
+                })
+        })
+}
+
 fn exact_activation_reply(
     request: &Configuration,
     peer: &NodeInstance,
@@ -834,6 +869,14 @@ enum Exchange {
 }
 
 impl Coordination {
+    pub(super) fn admission_published(&self) -> bool {
+        self.recovery.pending_admission.is_some()
+            && matches!(
+                self.exchange,
+                Exchange::Connected(_) | Exchange::Confirming(_) | Exchange::Confirmed
+            )
+    }
+
     pub fn authorized(&mut self, binding: BindingId) -> Result<bool> {
         if binding != self.binding || Instant::now() >= self.until {
             return Err("retired recovery grant".into());
@@ -991,10 +1034,16 @@ impl Host {
     }
 
     pub(super) fn block_handover(&mut self, reason: String) -> Result<()> {
+        let diagnostic = serde_json::json!({
+            "event": "handover_blocked", "error": reason,
+            "node": self.config.node.identity, "fm_instance": self.config.fm.identity.instance,
+            "held_input": self.held_input(),
+        });
         self.coordination = None;
         self.fm_loss = Some(reason);
         self.handover = Handover::Blocked;
-        self.revoke_fm(wire::deadline())
+        self.revoke_fm(wire::deadline())?;
+        crate::emit(&mut std::io::stderr().lock(), &diagnostic)
     }
 
     pub(super) async fn advance_handover(&mut self) -> Result<()> {
@@ -1193,13 +1242,45 @@ impl Host {
         Ok(())
     }
 
+    fn peer_work_pending(&self, round: &Coordination) -> Result<bool> {
+        if self.peers.iter().all(|p| p.incoming.is_none()) {
+            return Ok(false);
+        }
+        if !self.is_logical() || !round.admission_published() {
+            return Ok(true);
+        }
+        let snapshot = self.node.as_ref().expect("attached Node").snapshot();
+        let state = snapshot.committed.ok_or("missing admission state")?;
+        let original = self
+            .config
+            .authority
+            .as_ref()
+            .ok_or("missing launch binding")?;
+        let mut previous = self.config.generation()?;
+        previous.number.generation = original.cohort.allocation.fm.generation;
+        for peer in &self.peers {
+            let Some(frame) = &peer.incoming else {
+                continue;
+            };
+            let link = peer.link.as_ref().ok_or("missing activation peer")?;
+            if snapshot.fenced
+                || !link.is_live()
+                || !matches!(peer.binding, Binding::Open(_))
+                || !completed_activation_retry(&state, link.remote(), frame, &previous)
+            {
+                return Err("unexpected peer input after admission readiness".into());
+            }
+        }
+        Ok(false)
+    }
+
     fn coordinate(&mut self, replay: Replay) -> Result<()> {
         let round = self.coordination.as_ref().ok_or("missing recovery grant")?;
         if self.fm_binding != Binding::Open(round.binding) || Instant::now() >= round.until {
             return Err("retired recovery grant".into());
         }
-        let logical = self.node.as_ref().and_then(Owner::logical);
-        if let Some(owner) = logical {
+        let peer_input = self.peer_work_pending(round)?;
+        if let Some(owner) = self.node.as_ref().and_then(Owner::logical) {
             if matches!(
                 self.handover,
                 Handover::Negotiating(_) | Handover::Updated(_)
@@ -1207,6 +1288,9 @@ impl Host {
                 return Ok(());
             }
             if matches!(self.handover, Handover::Replay(_)) {
+                if peer_input {
+                    return Err("logical replay route changed".into());
+                }
                 return self.finish_logical_replay();
             }
             // GetLSN installs the new epoch on the Secondary before Deactivate
@@ -1224,10 +1308,7 @@ impl Host {
             {
                 return Ok(());
             }
-            if !owner.inventory_ready()
-                || self.peers.iter().any(|p| p.incoming.is_some())
-                || owner.pending().closing != 0
-            {
+            if !owner.inventory_ready() || peer_input || owner.pending().closing != 0 {
                 // A participant can be awaiting its challenge while another
                 // finishes copy. No inventory vote has been released yet.
                 if matches!(round.exchange, Exchange::Waiting | Exchange::Inventory(_)) {
@@ -1238,9 +1319,7 @@ impl Host {
         } else if !self.fm.as_ref().is_some_and(Link::is_live) {
             return Err("lost configured recovery link".into());
         }
-        if self.peers.iter().any(|p| p.incoming.is_some())
-            || self.recovery_replay(&round.recovery)? != replay
-        {
+        if peer_input || self.recovery_replay(&round.recovery)? != replay {
             return Err("participant changed during recovery readiness".into());
         }
         let round = self.coordination.as_mut().unwrap();
