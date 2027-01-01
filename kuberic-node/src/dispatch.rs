@@ -185,6 +185,16 @@ impl Host {
 
     pub(super) fn poll_events(&mut self) -> Result<()> {
         let node = self.node.as_mut().expect("attached Node");
+        // A logical read owns the frame even if local work prevents immediate
+        // admission. Leave the generation update on the link until it can apply.
+        if matches!(self.handover, handover::Handover::Ready(_)) {
+            if let Some(logical) = node.logical() {
+                let round = self.coordination.as_ref().ok_or("missing recovery grant")?;
+                if !logical.inventory_ready() || round.check_inventory(logical.control()).is_err() {
+                    return Ok(());
+                }
+            }
+        }
         if let Some(result) = node.next_event().now_or_never() {
             match result {
                 Ok(event) => self.event(event)?,

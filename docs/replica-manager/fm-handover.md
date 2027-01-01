@@ -137,7 +137,10 @@ does not contain the live evidence needed to reconstruct the request.
    account for host-held and in-transit peer work before **any**
    `GenerationUpdate`. A local empty queue is not distributed readiness.
    Before answering a challenge, wait for any new peer work to settle.
-   Invalidate published readiness on changed evidence. During admission, a
+   Keep the voted RA state in memory until activation. A local timer or receipt
+   may temporarily make the Node busy: wait for it to drain within the original
+   deadline, checking that the committed state and binding are unchanged. Never
+   consume a generation update or confirm the upload while busy. During admission, a
    late, exact `Activate` or `ActivateReply` retry for the completed replacement
    is not a new transition. Keep it in the original peer's receive slot until
    activation, then submit it unchanged for the RA's stale-generation check.

@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use fube_node::control::{
     controlled::{Admission, BindingId, PendingWork, RebindPermit},
@@ -858,6 +858,7 @@ pub(super) struct Coordination {
     grant: Grant,
     until: Instant,
     exchange: Exchange,
+    inventory: Option<Arc<ra::EntityState>>,
 }
 
 enum Exchange {
@@ -869,6 +870,16 @@ enum Exchange {
 }
 
 impl Coordination {
+    pub(super) fn check_inventory(&self, node: &ControlledNode) -> Result<()> {
+        if let Some(voted) = &self.inventory {
+            let snapshot = node.snapshot();
+            if snapshot.fenced || snapshot.committed.as_ref() != Some(voted) {
+                return Err("committed inventory changed after readiness".into());
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn admission_published(&self) -> bool {
         self.recovery.pending_admission.is_some()
             && matches!(
@@ -1090,6 +1101,7 @@ impl Host {
                 grant,
                 until,
                 exchange: Exchange::Waiting,
+                inventory: None,
             });
             self.handover = Handover::Negotiating(replay);
             return Ok(());
@@ -1211,6 +1223,7 @@ impl Host {
                     grant,
                     until: Instant::now() + Duration::from_secs(45),
                     exchange: Exchange::Waiting,
+                    inventory: None,
                 });
                 self.handover = Handover::Negotiating(replay);
             }
@@ -1281,6 +1294,7 @@ impl Host {
         }
         let peer_input = self.peer_work_pending(round)?;
         if let Some(owner) = self.node.as_ref().and_then(Owner::logical) {
+            round.check_inventory(owner.control())?;
             if matches!(
                 self.handover,
                 Handover::Negotiating(_) | Handover::Updated(_)
@@ -1308,10 +1322,27 @@ impl Host {
             {
                 return Ok(());
             }
-            if !owner.inventory_ready() || peer_input || owner.pending().closing != 0 {
+            let pending = owner.pending();
+            if !owner.inventory_ready() || peer_input || pending.closing != 0 {
                 // A participant can be awaiting its challenge while another
                 // finishes copy. No inventory vote has been released yet.
                 if matches!(round.exchange, Exchange::Waiting | Exchange::Inventory(_)) {
+                    return Ok(());
+                }
+                // A local timer or receipt can temporarily make execution busy
+                // without changing the committed inventory. Never confirm while busy.
+                if round.inventory.is_some()
+                    && !peer_input
+                    && pending.closing == 0
+                    && pending.in_flight.is_none()
+                    && pending.uncertain.is_empty()
+                    && owner.control().peer_command_error().is_none()
+                    && !pending
+                        .actions
+                        .iter()
+                        .any(|a| matches!(a.destination, Destination::Peer(_)))
+                    && self.recovery_replay(&round.recovery)? == replay
+                {
                     return Ok(());
                 }
                 return Err("logical inventory readiness changed".into());
@@ -1367,6 +1398,10 @@ impl Host {
                 };
                 if let Some(result) = task.now_or_never() {
                     round.exchange = Exchange::Connected(result?);
+                    if node.logical().is_some() {
+                        round.inventory =
+                            Some(node.snapshot().committed.ok_or("missing voted inventory")?);
+                    }
                     self.handover = Handover::Ready(replay);
                 }
             }
