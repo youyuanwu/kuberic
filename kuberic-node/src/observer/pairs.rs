@@ -112,6 +112,10 @@ fn checked(
 ) -> Result<(FrozenCohort, NativeOwner)> {
     validate_authority(set)?;
     let status = set.status.as_ref().context("missing pair status")?;
+    ensure!(
+        status.failed_replacement.is_none(),
+        "failed Idle cannot authorize pair launch or peer replacement"
+    );
     let cohort = status.cohort().context("missing pair bindings")?;
     let owner = &status
         .native_authority
@@ -590,6 +594,23 @@ mod tests {
             .container_id = Some("another-container".into());
         validate_authority(&changed).unwrap();
         assert!(revalidate(&expected, changed).is_err());
+
+        let mut failed = set.clone();
+        let status = failed.status.as_mut().unwrap();
+        status.phase = ControllerPhase::Blocked;
+        status.service_endpoint = None;
+        let cohort = status.cohort().unwrap();
+        status.failed_replacement = Some(Box::new(kuberic_api::FailedReplacement {
+            binding: cohort.bindings[0].clone(),
+            removal_epoch: status.configuration_epoch.unwrap(),
+            container_id: "idle-container".into(),
+            host_pid: 18,
+            application_pid: 23,
+        }));
+        validate_authority(&failed).unwrap();
+        assert!(checked(&failed, &cohort, 0).is_err());
+        assert!(checked(&failed, &cohort, 1).is_err());
+        assert!(revalidate(&expected, failed).is_err());
 
         set.status
             .as_mut()

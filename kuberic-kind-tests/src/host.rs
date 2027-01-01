@@ -1236,6 +1236,21 @@ impl Cluster {
                 "-o",
                 "json",
             ])?)?;
+            let receipt = set
+                .status
+                .as_ref()
+                .and_then(|s| s.failed_replacement.as_ref())
+                .context("failed Idle exit was not retained")?;
+            ensure!(
+                receipt.binding == cohort.bindings[0]
+                    && receipt.removal_epoch == 0x1_0000_0003
+                    && Some(&receipt.container_id) == termination.container_id.as_ref()
+                    && proof["host_pid"] == receipt.host_pid
+                    && proof["application_pid"] == receipt.application_pid
+                    && events.iter().any(|e| e["event"] == "replacement_loss_blocked"
+                        && e["failed_replacement"] == json!(receipt)),
+                "failed Idle receipt changed or differs from the terminated supervisor: {receipt:?}"
+            );
             ensure!(
                 set.status.as_ref().is_some_and(|s| s.phase
                     == kuberic_operator::ControllerPhase::Blocked

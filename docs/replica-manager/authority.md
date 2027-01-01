@@ -42,6 +42,12 @@ cross-checks against the retained crash report, never proof of termination.
 The local supervisor does not write this record. Older records without it
 cannot authorize [two-survivor replay](reconfiguration.md#completed-pair-removal).
 
+If the [bound Idle fails before admission](reconfiguration.md#replacement-loss-during-copy),
+`failedReplacement` records its verified container exit without overwriting
+`pairRetirement`. It is valid only on a blocked set with that exact binding,
+the two-member removal epoch, no accepted intent and no published endpoint.
+It cannot authorize a new launch, peer update, native removal or slot reuse.
+
 ## Proposed durable state
 
 Start with the [existing authority contract](../operator-restart-state.md).

@@ -194,8 +194,9 @@ multi-address loopback uses configured links; do not relax source checks.
    retain the completed swap.
 
 [Replacement loss before admission](reconfiguration.md#replacement-loss-during-copy)
-still needs a separate Kuberic retirement and allocation decision. No
-timeout, connection failure or replay exclusion authorizes another pair.
+records the verified exit separately from the predecessor's retirement.
+Neither this record nor a timeout, connection failure or replay exclusion
+authorizes another pair.
 
 ## Service Fabric evidence
 

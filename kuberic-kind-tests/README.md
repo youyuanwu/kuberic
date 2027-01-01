@@ -97,7 +97,8 @@ has no workload mutation privileges.
 
 ## Replacement loss during copy
 
-`replacement_loss_during_copy` crashes a Secondary application, then
+Run `replacement_loss_during_copy` to select both configured and logical
+FM profiles. Each journey crashes a Secondary application, then
 holds the original Primary's copy stream for the newly bound Idle. With
 the build still pending, the host kills that Idle's RA host. Release the
 copy stream after FM disconnect unless it was already cancelled, then
@@ -106,9 +107,10 @@ operator stays up. The parent must enter `Blocked`, disable the
 client Service and retain the same two voters, removal epoch, retirement
 record and replacement binding without accepting `admitRepair`.
 
-The host checks the supervisor crash report against the targeted application
-and placement, and verifies the failed Pod, its finalizer and its mounted
-ConfigMap are retained. This is a refusal, not a second repair or a normal
+The host compares `status.failedReplacement` with the terminated container,
+supervisor PIDs, removal epoch and original Idle binding after the callback
+deadline. The failed Pod, its finalizer and its mounted ConfigMap must be
+retained. This is a refusal, not a second repair or a normal
 teardown. The owned cluster's deletion removes the blocked namespace.
 
 ## Healthy FM restart

@@ -274,6 +274,10 @@ pub fn validate_authority(set: &KubericSet) -> Result<AuthorityProjection> {
         status.pair_retirement.is_none() || (pairs && status.bindings.is_some()),
         "pair retirement has no versioned bindings"
     );
+    ensure!(
+        status.failed_replacement.is_none() || status.pair_retirement.is_some(),
+        "failed replacement has no predecessor retirement"
+    );
     let mut ids = std::collections::BTreeSet::new();
     ensure!(
         authority.members.iter().all(|(node, replica)| {
@@ -611,6 +615,26 @@ fn validate_pairs(
         .as_ref()
         .context("missing retired identity")?;
     let current = &cohort.bindings[node];
+    if let Some(failed) = &status.failed_replacement {
+        ensure!(
+            status.phase == crate::ControllerPhase::Blocked
+                && status.service_endpoint.is_none()
+                && status.teardown.is_none()
+                && authority.accepted.is_none()
+                && current != &retired.predecessor
+                && current == &failed.binding
+                && retired.removal_epoch == Some(failed.removal_epoch)
+                && !failed.container_id.is_empty()
+                && retired
+                    .container_id
+                    .as_ref()
+                    .is_some_and(|id| !id.is_empty() && id != &failed.container_id)
+                && failed.host_pid > 1
+                && failed.application_pid > 1
+                && failed.host_pid != failed.application_pid,
+            "failed replacement must retain its blocked, unadmitted binding"
+        );
+    }
     let loss = matches!(authority.accepted, Some(AcceptedNativeIntent::Loss { .. }));
     ensure!(
         retired.node_id == repair.node_id

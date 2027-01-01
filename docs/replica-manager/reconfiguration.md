@@ -381,11 +381,38 @@ cannot treat that as another loss from a stable three-member configuration.
 It retains the two-member result and the assignment and reports control
 uncertainty. A disconnect is not proof of physical exit.
 
-Even a verified supervisor exit does not authorize reusing the slot. The
-operator blocks, withdraws routing and retains the repair, failed Pod and
-ConfigMap. A new allocation would require a separate retirement decision
-for this successor. The [KinD case](../../kuberic-kind-tests/README.md#replacement-loss-during-copy)
-keeps the original FM owner and interrupts copy before `admitRepair`.
+The operator blocks and withdraws routing without waiting for the kubelet.
+When the retained Failed Pod confirms the observed running container and
+exact supervisor report, [record the physical exit](../../kuberic-operator/src/pairs.rs)
+in `status.failedReplacement` by parent resource-version CAS. The record
+binds the failed successor's Pod, immutable ConfigMap, placement, container
+and two PIDs to the removal epoch. It can arrive after `Blocked`. Keep the
+original `pairRetirement`, two voters, assignment, failed Pod and finalizer.
+An accepted `admitRepair` is a different cut and cannot acquire this record.
+The [KinD cases](../../kuberic-kind-tests/README.md#replacement-loss-during-copy)
+keep the original FM owner and interrupt copy before `admitRepair`.
+
+**No further allocation.** Physical exit is not proof that the Primary
+retired the remote Idle. In R10 even successful [native removal](../../fube/crates/libs/fube-ra/src/peer.rs#L1535-L1566)
+retains the old `RemoteIdle` result. A [different Node instance](../../fube/crates/libs/fube-ra/src/peer.rs#L542-L552)
+does not overwrite that entry. [Repair admission](../../fube/crates/libs/fube-ra/src/reconfiguration.rs#L1244-L1257)
+requires exactly one remote Idle for the current unit. Changing just the
+peer link or allocating another Pod cannot satisfy that contract.
+
+Continuation requires a successful native retirement that fences late
+build results and excludes the retired Idle from the next admission.
+Then a separate parent CAS would have to preserve both failed identities,
+advance the Node instance and replica identifiers past both, and bind a
+fresh Pod and ConfigMap without changing the two voters or their epoch.
+Only a new build and separate admission could give that replica a vote.
+
+The narrow upstream regression case is A.1 removed, A.2 lost during copy,
+then A.3 built on the same Node ID. After the Primary completes the exact
+`RemoveReplica` for A.2 and the host fences and replaces its peer, fube
+must distinguish that retired entry from a live build. Require A.3 admission
+with a single fresh copy, ignore late A.2 completions, and still refuse
+admission with an unresolved A.2 removal. Do not relax the one-live-Idle
+check or change same-instance retry semantics.
 
 ### Completed build before admission
 

@@ -134,8 +134,9 @@ in the current fixed-Node profile or evidence that an RA store is required.
   Pod IPs, scoped Node API access, two rebuilds and live ClusterIP routing.
   It requires an intact supervisor, a running operator and healthy workers.
 - [x] **Replacement host loss during copy (refusal only):** [KinD](../../kuberic-kind-tests/README.md#replacement-loss-during-copy)
-  kills the bound Idle's RA host after Secondary loss. Retain the two voters,
-  assignment and failed resources with routing disabled. Check the original
+  kills the bound Idle's RA host after Secondary loss on both FM profiles.
+  Match `status.failedReplacement` against the actual container exit. Retain
+  the two voters, assignment and failed resources with routing disabled. Check the original
   survivors after the copy callback deadline. The [FM state test](../../kuberic-tests/tests/reconciliation.rs)
   also rejects staged build and admission replies after a disconnect.
 - [x] **Healthy FM restart:** the [KinD restart journeys](../../kuberic-kind-tests/README.md#healthy-fm-restart)
@@ -387,7 +388,7 @@ a successful availability test.
 | FM exits while copy is active | Preserve the original build. Configured links block on an unsent reply. With `LogicalNode`, negotiate with that result held and prove exact replay without another copy. |
 | FM exits during the first replacement's Secondary callback | Require the matching activation flag, both completed Secondary views and the committed Primary's exact pending activation. After promotion also require completed failover history. Otherwise block. |
 | FM exits during the Primary's final admission update | Do not count completed Secondary views or replication progress as FM acceptance. Preserve the allocation and account for an active writer. |
-| Replacement fails before admission | Do not count its vote or reuse its identity. Block further allocation until retirement and a new allocation fence are defined. |
+| Replacement fails before admission | Record only a verified exit. Do not count its vote, reuse its identity or allocate another pair without native retirement and a new allocation fence. |
 | B.1 loses volatile state after A.1+B.1 acknowledge X; A.1 then disappears | B.2+C.1 must not elect a Primary or claim X survived. |
 | FM dies after promotion, before C is committed | Recover the exact result from original participants or block. A role label alone is insufficient. |
 | FM dies with a progress, deactivation or activation reply still on the surviving Secondary | Configured links block at the original stage. [R10 integration](fm-handover.md#connection-lifecycle) must finish the original exchange between survivors before generation updates. Do not count an unsent reply or restart the election. |

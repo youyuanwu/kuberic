@@ -158,6 +158,11 @@ when the first replacement has completed native copy but the operator
 exited before committing `admitRepair`. The two voters and the bound Idle
 must still be running. Neither removal nor admission restart flags are needed.
 
+If the bound Idle exits before `admitRepair`, both FM profiles block instead.
+`status.failedReplacement` records a [verified physical exit](../docs/replica-manager/reconfiguration.md#replacement-loss-during-copy)
+separately from `status.pairRetirement`. A disconnect alone leaves this field
+absent. Neither a restart nor another allocation is authorized by the record.
+
 The successor disables routing and checks all three inventories. The Primary
 must retain the exact successful build and return the same `AddReplicaReply`.
 Only then can normal repair commit the admission intent and serve through

@@ -180,6 +180,17 @@ pub struct PairRetirement {
     pub vacated: bool,
 }
 
+/// Physical exit of a bound, unadmitted Idle, not a native removal receipt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FailedReplacement {
+    pub binding: Binding,
+    pub removal_epoch: i64,
+    pub container_id: String,
+    pub host_pid: u32,
+    pub application_pid: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RemovalReplay {
@@ -533,6 +544,8 @@ impl From<&kuberic_fm::Switchover> for SwitchoverStatus {
 pub struct KubericSetStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pair_retirement: Option<Box<PairRetirement>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_replacement: Option<Box<FailedReplacement>>,
     pub phase: ControllerPhase,
     pub allocation: Option<Allocation>,
     pub bindings: Option<Vec<Binding>>,

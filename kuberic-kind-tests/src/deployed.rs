@@ -1198,10 +1198,26 @@ async fn interrupted_repair(
                                 == Some(resources::disabled_selector(&current)?),
                         "missing failed replacement or client routing fence: {status:?}"
                     );
+                    let Some(failed) = &status.failed_replacement else {
+                        ensure!(
+                            Instant::now() < deadline,
+                            "missing verified Idle exit: {status:?}"
+                        );
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    };
+                    kuberic_api::validate_authority(&current)?;
+                    ensure!(
+                        failed.binding == cohort.bindings[0]
+                            && Some(failed.removal_epoch) == baseline.configuration_epoch
+                            && kuberic_api::restart_recovery(&current).is_err(),
+                        "wrong failed Idle or replayable repair: {status:?}"
+                    );
                     println!(
                         "{}",
                         serde_json::json!({
-                            "event":"replacement_loss_blocked", "set_uid":uid, "cohort":cohort, "reason":status.reason
+                            "event":"replacement_loss_blocked", "set_uid":uid, "cohort":cohort,
+                            "failed_replacement":failed, "reason":status.reason
                         })
                     );
                     return Ok(());
