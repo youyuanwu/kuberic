@@ -179,6 +179,9 @@ pub struct PairRetirement {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FailedReplacement {
+    /// Exact exit and native removal rechecked before deleting the failed pair.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cleanup_started: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub vacated: bool,
     pub binding: Binding,

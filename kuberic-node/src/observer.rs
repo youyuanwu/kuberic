@@ -627,6 +627,7 @@ mod tests {
         status.service_endpoint = None;
         let cohort = status.cohort().unwrap();
         status.failed_replacement = Some(Box::new(kuberic_api::FailedReplacement {
+            cleanup_started: false,
             vacated: false,
             binding: cohort.bindings[0].clone(),
             removal_epoch: status.configuration_epoch.unwrap(),

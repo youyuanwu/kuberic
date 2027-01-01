@@ -106,6 +106,9 @@ pub enum IdleRestart {
     None,
     PendingRemoval,
     Removed,
+    PodFinalizer,
+    ConfigMapDeletion,
+    PendingVacancy,
     Vacated,
     Reserved,
     Build,
@@ -152,6 +155,9 @@ impl Scenario {
                 restart:
                     cut @ (IdleRestart::PendingRemoval
                     | IdleRestart::Removed
+                    | IdleRestart::PodFinalizer
+                    | IdleRestart::ConfigMapDeletion
+                    | IdleRestart::PendingVacancy
                     | IdleRestart::Vacated
                     | IdleRestart::Reserved),
                 ..
@@ -203,14 +209,14 @@ impl Scenario {
 
     fn holds_repair_commit(self) -> bool {
         self.replays_admission()
+            || self
+                .retirement_restart()
+                .is_some_and(|cut| cut != IdleRestart::Removed)
             || matches!(
                 self,
                 Self::PendingRemovalFmRestart
                     | Self::RetryIdle {
-                        restart: IdleRestart::PendingRemoval
-                            | IdleRestart::Vacated
-                            | IdleRestart::Reserved
-                            | IdleRestart::Build,
+                        restart: IdleRestart::Build,
                         ..
                     }
                     | Self::PendingPromotionFmRestart
@@ -320,6 +326,18 @@ impl Scenario {
                 restart: IdleRestart::Removed,
                 ..
             } => "removed-idle-fm-restart",
+            Self::RetryIdle {
+                restart: IdleRestart::PodFinalizer,
+                ..
+            } => "idle-finalizer-fm-restart",
+            Self::RetryIdle {
+                restart: IdleRestart::ConfigMapDeletion,
+                ..
+            } => "idle-map-fm-restart",
+            Self::RetryIdle {
+                restart: IdleRestart::PendingVacancy,
+                ..
+            } => "pending-vacancy-fm-restart",
             Self::RetryIdle {
                 restart: IdleRestart::Vacated,
                 ..

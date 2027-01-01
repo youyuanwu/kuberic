@@ -28,7 +28,13 @@ struct PairTracker {
 }
 
 impl PairTracker {
-    fn observe(&mut self, pod: &Pod, cohort: &FrozenCohort, index: usize) -> Result<bool> {
+    fn observe(
+        &mut self,
+        pod: &Pod,
+        cohort: &FrozenCohort,
+        index: usize,
+        allow_cleanup: bool,
+    ) -> Result<bool> {
         let uid = &cohort.bindings[index].pod_uid;
         let spec = pod.spec.as_ref().context("missing pair Pod spec")?;
         ensure!(
@@ -97,8 +103,9 @@ impl PairTracker {
             return Ok(false);
         }
         ensure!(
-            pod.metadata.deletion_timestamp.is_none()
-                && pod.finalizers().iter().any(|f| f == FINALIZER)
+            ((pod.metadata.deletion_timestamp.is_none()
+                && pod.finalizers().iter().any(|f| f == FINALIZER))
+                || (allow_cleanup && pod.metadata.deletion_timestamp.is_some()))
                 && terminated.exit_code == 1
                 && terminated.signal.unwrap_or(0) == 0,
             "unverified abnormal container termination"
@@ -136,9 +143,9 @@ impl PairTracker {
 }
 
 impl PodProcesses {
-    /// Only the committed exit, native removal and vacancy together survive
+    /// Only the committed exit, native removal and cleanup intent together survive
     /// deletion of the failed Pod. Absence is not termination evidence.
-    pub(crate) fn vacated_exit(status: &crate::KubericSetStatus) -> Result<PairExit> {
+    pub(crate) fn cleanup_exit(status: &crate::KubericSetStatus) -> Result<PairExit> {
         let failed = status
             .failed_replacement
             .as_ref()
@@ -155,12 +162,12 @@ impl PodProcesses {
             .and_then(|a| a.repair.as_ref())
             .context("missing Idle retirement")?;
         ensure!(
-            failed.vacated
+            failed.cleanup_started
                 && repair.idle_removed == Some(true)
                 && repair.node_id == cohort.allocation.nodes[index].node_id
                 && status.configuration_epoch == Some(failed.removal_epoch)
                 && !failed.container_id.is_empty(),
-            "unconfirmed Idle vacancy"
+            "unconfirmed Idle cleanup"
         );
         Ok(PairExit {
             pod_uid: failed.binding.pod_uid.clone(),
@@ -204,9 +211,9 @@ impl PodProcesses {
         if status
             .failed_replacement
             .as_ref()
-            .is_some_and(|f| f.vacated)
+            .is_some_and(|f| f.cleanup_started)
         {
-            self.pairs.get_mut().exit = Some(Self::vacated_exit(status)?);
+            self.pairs.get_mut().exit = Some(Self::cleanup_exit(status)?);
             return Ok(());
         }
         let (binding, id) = Self::retained_container(status)?;
@@ -255,7 +262,7 @@ impl PodProcesses {
             .iter()
             .position(|b| b == binding)
             .context("missing retained Pod binding")?;
-        let exit = Self::confirmed_exit(pod, cohort, index, id)?;
+        let exit = Self::confirmed_exit(pod, cohort, index, id, false)?;
         ensure!(
             exit.placement == termination.placement
                 && exit.host_pid == termination.host_pid
@@ -270,6 +277,7 @@ impl PodProcesses {
         cohort: &FrozenCohort,
         index: usize,
         container_id: &str,
+        allow_cleanup: bool,
     ) -> Result<PairExit> {
         let mut tracker = PairTracker::default();
         tracker
@@ -279,7 +287,7 @@ impl PodProcesses {
             pod.status
                 .as_ref()
                 .is_some_and(|s| s.phase.as_deref() == Some("Failed"))
-                && tracker.observe(pod, cohort, index)?,
+                && tracker.observe(pod, cohort, index, allow_cleanup)?,
             "pair is not verifiably terminated"
         );
         tracker.exit.context("missing retained exit")
@@ -433,7 +441,7 @@ impl ProcessApi for PodProcesses {
                         });
                         continue;
                     }
-                    match self.pairs.lock().await.observe(&pod, cohort, index) {
+                    match self.pairs.lock().await.observe(&pod, cohort, index, false) {
                         Ok(false) => {}
                         result => {
                             nodes.push(NodeCleanup {
@@ -717,6 +725,7 @@ mod tests {
         let native = status.native_authority.as_mut().unwrap();
         native.repair.as_mut().unwrap().idle_removed = Some(false);
         status.failed_replacement = Some(Box::new(kuberic_api::FailedReplacement {
+            cleanup_started: false,
             vacated: false,
             binding: status.bindings.as_ref().unwrap()[victim].clone(),
             removal_epoch: status.configuration_epoch.unwrap(),
@@ -728,9 +737,97 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_idle_cleanup_requires_intent_and_checks_every_remaining_resource() {
+        let mut set = retiring_set(0);
+        let status = set.status.as_mut().unwrap();
+        status.failed_replacement.as_mut().unwrap().cleanup_started = true;
+        assert!(kuberic_api::restart_recovery(&set).is_err());
+        let status = set.status.as_mut().unwrap();
+        status
+            .native_authority
+            .as_mut()
+            .unwrap()
+            .repair
+            .as_mut()
+            .unwrap()
+            .idle_removed = Some(true);
+        let cohort = status.cohort().unwrap();
+        let binding = &cohort.bindings[0];
+        let exit = PodProcesses::cleanup_exit(status).unwrap();
+        let mut map = resources::config_map(&set, &cohort.allocation, 0).unwrap();
+        map.metadata.uid = Some(binding.config_map_uid.clone());
+        map.immutable = Some(true);
+        map.data.as_mut().unwrap().insert(
+            "node.json".into(),
+            serde_json::to_string(&resources::runner_config(&cohort, 0).unwrap()).unwrap(),
+        );
+        let mut pod = resources::pod(&set, &cohort.allocation, 0).unwrap();
+        pod.metadata.uid = Some(binding.pod_uid.clone());
+        pod.labels_mut()
+            .insert(resources::POD_UID.into(), binding.pod_uid.clone());
+        pod.metadata.deletion_timestamp =
+            Some(serde_json::from_str("\"2026-01-01T00:00:01Z\"").unwrap());
+        pod.metadata.finalizers = Some(vec![FINALIZER.into()]);
+        let report = serde_json::json!({
+            "resource_uid": cohort.allocation.resource_uid, "pod_uid":binding.pod_uid,
+            "deployment":cohort.allocation.deployment, "placement":exit.placement,
+            "host_pid":exit.host_pid, "application_pid":exit.application_pid,
+        });
+        pod.status = Some(
+            serde_json::from_value(serde_json::json!({
+                "phase":"Failed", "podIP":binding.ip, "containerStatuses":[{
+                    "name":"node","image":"node","imageID":"sample","ready":false,"restartCount":0,
+                    "containerID":exit.container_id,"state":{"terminated":{
+                        "containerID":exit.container_id,"exitCode":1,
+                        "finishedAt":"2026-01-01T00:00:00Z","message":report.to_string()
+                    }}
+                }]}
+            ))
+            .unwrap(),
+        );
+        let check = |pod: Option<&Pod>, map: Option<&k8s_openapi::api::core::v1::ConfigMap>| {
+            crate::pairs::cleanup_exit(&set, &cohort, 0, pod, map)
+        };
+        assert_eq!(check(Some(&pod), Some(&map)).unwrap(), exit);
+        pod.metadata.finalizers = None;
+        assert_eq!(check(Some(&pod), Some(&map)).unwrap(), exit);
+        assert_eq!(check(None, Some(&map)).unwrap(), exit);
+        assert_eq!(check(None, None).unwrap(), exit);
+        assert!(check(Some(&pod), None).is_err());
+        pod.status
+            .as_mut()
+            .unwrap()
+            .container_statuses
+            .as_mut()
+            .unwrap()[0]
+            .restart_count = 1;
+        assert!(check(Some(&pod), Some(&map)).is_err());
+        map.metadata.uid = Some("foreign".into());
+        assert!(check(None, Some(&map)).is_err());
+        let failed = set
+            .status
+            .as_mut()
+            .unwrap()
+            .failed_replacement
+            .as_mut()
+            .unwrap();
+        failed.cleanup_started = false;
+        assert!(crate::pairs::cleanup_exit(&set, &cohort, 0, None, None).is_err());
+        set.status
+            .as_mut()
+            .unwrap()
+            .failed_replacement
+            .as_mut()
+            .unwrap()
+            .vacated = true;
+        assert!(kuberic_api::restart_recovery(&set).is_err());
+    }
+
+    #[test]
     fn vacant_idle_restart_distinguishes_staging_from_a_committed_reservation() {
         let mut set = retiring_set(0);
         let status = set.status.as_mut().unwrap();
+        status.failed_replacement.as_mut().unwrap().cleanup_started = true;
         status.failed_replacement.as_mut().unwrap().vacated = true;
         status
             .native_authority
@@ -748,7 +845,7 @@ mod tests {
         let vacancy = |set: &crate::KubericSet,
                        pod: Option<&Pod>,
                        map: Option<&k8s_openapi::api::core::v1::ConfigMap>| {
-            crate::pairs::vacancy(set, &cohort, 0, pod, map)
+            crate::pairs::cleanup_exit(set, &cohort, 0, pod, map)
         };
         let replay = kuberic_api::restart_recovery(&set).unwrap();
         assert_eq!(
@@ -864,6 +961,7 @@ mod tests {
                 .as_mut()
                 .unwrap();
             repair.idle_removed = Some(true);
+            status.failed_replacement.as_mut().unwrap().cleanup_started = true;
             status.failed_replacement.as_mut().unwrap().vacated = true;
             let binding = &mut status.bindings.as_mut().unwrap()[victim];
             binding.pod_uid = "third-pod".into();
@@ -943,6 +1041,7 @@ mod tests {
             let status = set.status.as_mut().unwrap();
             status.phase = crate::ControllerPhase::Blocked;
             status.failed_replacement = Some(Box::new(kuberic_api::FailedReplacement {
+                cleanup_started: false,
                 vacated: false,
                 binding: status.bindings.as_ref().unwrap()[victim].clone(),
                 removal_epoch: status.configuration_epoch.unwrap(),

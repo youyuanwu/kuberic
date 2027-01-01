@@ -436,12 +436,19 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                     crate::IdleRestart::Vacated | crate::IdleRestart::Reserved
                                 );
                                 let reserved = cut == crate::IdleRestart::Reserved;
+                                let cleanup = matches!(
+                                    cut,
+                                    crate::IdleRestart::PodFinalizer
+                                        | crate::IdleRestart::ConfigMapDeletion
+                                        | crate::IdleRestart::PendingVacancy
+                                );
                                 let repair = native
                                     .repair
                                     .as_ref()
                                     .context("missing failed Idle repair")?;
                                 if !retirement_held
                                     && repair.idle_removed == Some(committed)
+                                    && (!cleanup || failed.cleanup_started)
                                     && failed.vacated == vacant
                                     && (repair.successor.as_ref()
                                         != Some(&failed.binding.pair.replica))

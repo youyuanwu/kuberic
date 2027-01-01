@@ -486,10 +486,15 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
         None
     };
     let removed = recovery.as_ref().and_then(kuberic_fm::Recovery::exited);
-    let vacant = recovery
+    let cleanup_slot = recovery
         .as_ref()
         .and_then(kuberic_fm::Recovery::retiring_idle)
-        .filter(|idle| idle.vacated)
+        .filter(|_| {
+            status
+                .failed_replacement
+                .as_ref()
+                .is_some_and(|f| f.cleanup_started)
+        })
         .and_then(|idle| {
             allocation
                 .nodes
@@ -523,6 +528,9 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
         );
     }
     for (index, pod) in observation.pods.iter().enumerate() {
+        if cleanup_slot == Some(index) {
+            continue;
+        }
         if let Some(pod) = pod {
             metadata(&pod.metadata, set, allocation, false)?;
             let desired = resources::pod(set, allocation, index)?;
@@ -545,7 +553,11 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
             );
         }
     }
-    for map in observation.config_maps.iter().flatten() {
+    for (index, map) in observation.config_maps.iter().enumerate() {
+        let Some(map) = map else { continue };
+        if cleanup_slot == Some(index) {
+            continue;
+        }
         metadata(&map.metadata, set, allocation, false)?;
         ensure!(
             map.binary_data.as_ref().is_none_or(BTreeMap::is_empty),
@@ -558,8 +570,8 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
     if let Some(cohort) = &cohort {
         ensure!(cohort.bindings.len() == 3, "incomplete frozen Pod bindings");
         for (index, binding) in cohort.bindings.iter().enumerate() {
-            if vacant == Some(index) {
-                let exit = crate::pairs::vacancy(
+            if cleanup_slot == Some(index) {
+                let exit = crate::pairs::cleanup_exit(
                     set,
                     cohort,
                     index,
@@ -611,7 +623,7 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
     if let Some(plan) = crate::access::provision(observation)? {
         return Ok(plan);
     }
-    if vacant.is_none() {
+    if cleanup_slot.is_none() {
         if let Some(index) = observation.config_maps.iter().position(Option::is_none) {
             return Ok(Plan::CreateConfigMap(index));
         }
@@ -661,7 +673,7 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
         return Ok(Plan::Freeze(bindings));
     };
     for (index, pod) in observation.pods.iter().enumerate() {
-        if vacant == Some(index) {
+        if cleanup_slot == Some(index) {
             continue;
         }
         let pod = pod.as_ref().context("missing original Pod")?;
@@ -699,7 +711,7 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
                 "recovery requires a committed fenced successor"
             );
             for (index, map) in observation.config_maps.iter().enumerate() {
-                if vacant == Some(index) {
+                if cleanup_slot == Some(index) {
                     continue;
                 }
                 ensure!(

@@ -149,6 +149,9 @@ The Kubernetes journeys use disposable pairs and logical routing throughout.
   interrupts the removal status write or holds cleanup of the failed Pod.
   Require exact successful native removal replay, unchanged voters and
   epoch, fresh A.3 admission and continuing writes after promoting A.3.
+- [x] **FM restart during Idle cleanup:** [KinD](../../kuberic-kind-tests/README.md#restart-during-idle-retirement)
+  interrupts finalizer release, ConfigMap deletion or the vacancy commit.
+  Require the cleanup checkpoint and native replay before resuming cleanup.
 - [x] **FM restart after committed Idle cleanup:** [KinD](../../kuberic-kind-tests/README.md#restart-during-idle-retirement)
   holds the first retry resource creation or the binding write. Require
   two-survivor removal replay and reuse of any reserved A.3 identity.

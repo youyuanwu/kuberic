@@ -138,6 +138,11 @@ deletion after native removal commits. Both cases restart the operator with
 the failed Pod retained, require the same two survivor processes, admit A.3
 and then promote it after another Primary failure.
 
+`idle_cleanup_fm_restart` waits for committed cleanup intent and rejects
+the first operator's Pod finalizer release, ConfigMap deletion or vacancy
+status write. The successor must recover with a terminating Pod, only the
+ConfigMap, or neither resource, respectively.
+
 `vacant_idle_fm_restart` blocks either creation of A.3's ConfigMap after
 committed cleanup or publication of its binding after allocation. Recovery
 must preserve both voters and any staged Pod UID, ConfigMap UID and replica

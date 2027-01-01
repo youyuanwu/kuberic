@@ -238,11 +238,10 @@ interruption of later repairs, switchover and teardown remain unsupported.
 ### Remaining recovery blockers
 
 [Failed Idle takeover](failed-idle-retirement.md#fm-restart-during-retirement)
-covers completed native removal with the failed Pod retained or after
-committed cleanup, including a reserved but unbound A.3. Once A.3 is
-bound, the build and admission gates above apply. Remaining gaps include
-unfinished removal, an unsent removal reply and interruption during
-cleanup before vacancy commits.
+covers completed native removal with the failed Pod retained, during
+checkpointed cleanup, and after vacancy, including a reserved but unbound
+A.3. Once A.3 is bound, the build and admission gates above apply.
+Unfinished removal and an unsent removal reply remain unsupported.
 
 [The R10 recovery contract](fm-handover.md#r10-recovery-contract) provides typed bindings,
 membership-aware replay, fenced replacement and attach-first startup.

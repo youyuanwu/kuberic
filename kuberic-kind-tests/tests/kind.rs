@@ -76,6 +76,45 @@ fn idle_retirement_fm_restart_after_removal_commit() {
 
 #[test]
 #[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn idle_cleanup_fm_restart_during_pod_finalization() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RetryIdle {
+            cut: IdleCut::Ready,
+            promoted: true,
+            restart: IdleRestart::PodFinalizer,
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn idle_cleanup_fm_restart_before_config_map_deletion() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RetryIdle {
+            cut: IdleCut::Queued,
+            promoted: false,
+            restart: IdleRestart::ConfigMapDeletion,
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn idle_cleanup_fm_restart_before_vacancy_commit() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RetryIdle {
+            cut: IdleCut::Queued,
+            promoted: true,
+            restart: IdleRestart::PendingVacancy,
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
 fn vacant_idle_fm_restart_before_creating_retry_resources() {
     Cluster::from_env()
         .unwrap()

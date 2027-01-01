@@ -367,6 +367,28 @@ async fn idle_retirement_with_status_retries() {
         )
         .await;
     commit(&pod).await;
+    step().await.unwrap();
+    commit(&pod).await;
+    let cleaning = fixture.controller.observe(NAME).await.unwrap();
+    let failed = cleaning
+        .set
+        .status
+        .as_ref()
+        .unwrap()
+        .failed_replacement
+        .as_ref()
+        .unwrap();
+    assert!(failed.cleanup_started && !failed.vacated);
+    assert!(cleaning.pods[0]
+        .as_ref()
+        .unwrap()
+        .metadata
+        .deletion_timestamp
+        .is_none());
+    assert_eq!(
+        evaluate(&cleaning, &support::settings()),
+        Plan::DeletePod(0)
+    );
     fixture.drive().await;
     fixture
         .api

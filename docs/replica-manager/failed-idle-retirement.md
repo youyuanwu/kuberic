@@ -170,8 +170,10 @@ without invalidating the survivor sessions. Disabled routing is not a writer fen
   success from the exact Primary and generation for the right unit and A.2
   incarnation, with Dropped state and matching known endpoint. Do not require
   a reply from A.2. Do not rebind on queued, in-flight or uncertain delivery.
-- Only after both proofs may cleanup release A.2's exact Pod finalizer
-  and ConfigMap. Retain A.1's voter-loss history and A.2's failed binding.
+- Only after both proofs may cleanup start. Recheck the failed Pod and
+  commit `failedReplacement.cleanupStarted` before requesting its deletion.
+  Release A.2's exact Pod finalizer, wait for the Pod to disappear, then
+  delete its ConfigMap. Retain A.1's voter-loss history and A.2's failed binding.
   `failedReplacement.vacated` records cleanup, not native success. The
   [authority check][authority] allows one more allocation by resource-version
   compare-and-swap. Advance past all issued identities, bind fresh Pod
@@ -192,8 +194,10 @@ allows one successor while the binding still names A.2.
 does not let the successor skip replay.
 
 1. Recheck the kubelet termination and supervisor PIDs against A.2, not
-   A.1. After committed cleanup, require the retained physical receipt,
-   `idleRemoved: true` and `failedReplacement.vacated: true` instead.
+   A.1. A deleting or missing Pod requires the retained physical receipt,
+   `idleRemoved: true` and `failedReplacement.cleanupStarted: true`.
+   Until vacancy commits, require the original UID and configuration of
+   any remaining ConfigMap. It cannot disappear before the Pod.
    Retain A.1's removal epoch and placement separately. Fence the old
    owner and disable routing before negotiating with B and C only.
 2. Both survivors must retain the removal of A.1 and the binding of A.2.
@@ -202,7 +206,8 @@ does not let the successor skip replay.
 3. Replay the frozen InBuild or Ready request at B. Validate the new
    generation's reply through the normal Idle removal completion checks.
    Commit `idleRemoved: true` and return to `Restoring` before releasing
-   A.2. No voter removal or second election is involved.
+   A.2 or resuming interrupted cleanup. Commit vacancy only after both
+   names are absent. No voter removal or second election is involved.
 
 After vacancy, validate any staged Pod and empty ConfigMap against the
 parent and the `replaces` annotation for A.2. Neither participates in

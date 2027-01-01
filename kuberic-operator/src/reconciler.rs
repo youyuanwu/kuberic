@@ -153,19 +153,25 @@ impl Reconciler {
                 .context("missing retired slot")?;
             let slot = &allocation.nodes[index];
             let cohort = next.cohort().context("missing cohort")?;
-            if recovery.retiring_idle().is_some_and(|idle| idle.vacated) {
-                let previous = resources::incarnation_config_map_name(
-                    &slot.config_map_name,
-                    cohort.bindings[index].pair.node_instance,
-                );
-                ensure!(
-                    self.maps.get_opt(&previous).await?.is_none(),
-                    "vacated Idle ConfigMap still exists"
-                );
+            if let Some(failed) = next
+                .failed_replacement
+                .as_ref()
+                .filter(|f| f.cleanup_started)
+            {
+                if failed.vacated {
+                    let previous = resources::incarnation_config_map_name(
+                        &slot.config_map_name,
+                        cohort.bindings[index].pair.node_instance,
+                    );
+                    ensure!(
+                        self.maps.get_opt(&previous).await?.is_none(),
+                        "vacated Idle ConfigMap still exists"
+                    );
+                }
                 let map = resources::config_map_name(set, index, &slot.config_map_name)?;
                 let pod = self.pods.get_opt(&slot.pod_name).await?;
                 let map = self.maps.get_opt(&map).await?;
-                crate::pairs::vacancy(set, &cohort, index, pod.as_ref(), map.as_ref())?;
+                crate::pairs::cleanup_exit(set, &cohort, index, pod.as_ref(), map.as_ref())?;
             } else {
                 let pod = self.pods.get(&slot.pod_name).await?;
                 crate::plan::metadata(&pod.metadata, set, &allocation, false)?;

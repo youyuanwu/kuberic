@@ -718,7 +718,8 @@ fn validate_pairs(
                         )))
                 && (!retry
                     || (old.node_instance == 1 && idle.node_instance == 2 && retirement_owner))
-                && (!failed.vacated || repair.idle_removed == Some(true))
+                && (!failed.cleanup_started || repair.idle_removed == Some(true))
+                && (!failed.vacated || failed.cleanup_started)
                 && (!rebound || failed.vacated)
                 && repair.successor.is_some()
                 && failed.binding.control_port == retired.predecessor.control_port

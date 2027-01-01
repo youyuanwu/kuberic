@@ -380,6 +380,8 @@ impl Cluster {
         // Reject only the first owner's selected write.
         let cut = if scenario.retirement_restart() == Some(IdleRestart::PendingRemoval) {
             "has(object.status.nativeAuthority.repair) && object.status.nativeAuthority.repair != null && has(object.status.nativeAuthority.repair.idleRemoved) && object.status.nativeAuthority.repair.idleRemoved == true"
+        } else if scenario.retirement_restart() == Some(IdleRestart::PendingVacancy) {
+            "has(object.status.failedReplacement) && object.status.failedReplacement != null && has(object.status.failedReplacement.vacated) && object.status.failedReplacement.vacated == true"
         } else if scenario.retirement_restart() == Some(IdleRestart::Reserved) {
             "has(object.status.bindings) && object.status.bindings != null && object.status.bindings.exists(b, b.pair.nodeInstance == 3)"
         } else if scenario == Scenario::PendingPromotionFmRestart {
@@ -393,21 +395,28 @@ impl Cluster {
         } else {
             "object.status.configurationEpoch == 8589934596"
         };
-        let (rule, condition, expression) = if scenario.retirement_restart()
-            == Some(IdleRestart::Vacated)
-        {
-            (
+        let (rule, condition, expression) = match scenario.retirement_restart() {
+            Some(IdleRestart::PodFinalizer) => (
+                json!({"apiGroups":[""],"apiVersions":["v1"],"operations":["UPDATE"],"resources":["pods"]}),
+                format!("request.namespace == '{namespace}' && has(oldObject.metadata.deletionTimestamp) && has(oldObject.metadata.annotations) && 'operator.kuberic.io/replaces' in oldObject.metadata.annotations"),
+                "object.metadata.annotations['operator.kuberic.io/writer-generation'] != '1' || (has(object.metadata.finalizers) && 'operator.kuberic.io/cleanup-report' in object.metadata.finalizers)".to_string(),
+            ),
+            Some(IdleRestart::ConfigMapDeletion) => (
+                json!({"apiGroups":[""],"apiVersions":["v1"],"operations":["DELETE"],"resources":["configmaps"]}),
+                format!("request.namespace == '{namespace}' && request.name.endsWith('-i2')"),
+                "oldObject.metadata.annotations['operator.kuberic.io/writer-generation'] != '1'".to_string(),
+            ),
+            Some(IdleRestart::Vacated) => (
                 json!({"apiGroups":[""],"apiVersions":["v1"],"operations":["CREATE"],"resources":["configmaps"]}),
                 format!(
                     "request.namespace == '{namespace}' && object.metadata.name.endsWith('-i3')"
                 ),
                 "object.metadata.annotations['operator.kuberic.io/writer-generation'] != '1'"
                     .to_string(),
-            )
-        } else {
-            (json!({"apiGroups":["operator.kuberic.io"],"apiVersions":["v1alpha2"],"operations":["UPDATE"],"resources":["kubericsets/status"]}),
+            ),
+            _ => (json!({"apiGroups":["operator.kuberic.io"],"apiVersions":["v1alpha2"],"operations":["UPDATE"],"resources":["kubericsets/status"]}),
              format!("request.namespace == '{namespace}' && request.name == 'sample'"),
-             format!("!(has(object.status.configurationEpoch) && object.status.nativeAuthority.owner.generation == 1 && {cut})"))
+             format!("!(has(object.status.configurationEpoch) && object.status.nativeAuthority.owner.generation == 1 && {cut})")),
         };
         self.apply(&json!({
             "apiVersion":"admissionregistration.k8s.io/v1", "kind":"ValidatingAdmissionPolicy",

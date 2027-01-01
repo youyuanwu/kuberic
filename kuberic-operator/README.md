@@ -186,14 +186,19 @@ new generation. Only the matching successful reply and parent status
 commit allow cleanup and allocation of A.3. Routing stays disabled until
 A.3 admission.
 
-After cleanup, both `idleRemoved: true` and `failedReplacement.vacated: true`
-must be committed. The same flag covers an empty slot, staged resources,
-or an allocated but unbound A.3. The successor still requires native replay
-and preserves any issued A.3 identity. Once A.3 is bound, use the build
-or admission restart flag instead.
+Before requesting Pod deletion, the operator rechecks the exact failed
+container and commits `failedReplacement.cleanupStarted: true`. The same
+flag then covers a terminating Pod, a remaining ConfigMap, or both objects
+gone before the vacancy write. The successor verifies any remaining
+resources and replays removal before resuming cleanup. Only a committed
+`failedReplacement.vacated: true` allows A.3 allocation.
+
+After vacancy, the successor can recover an empty slot, staged resources,
+or an allocated but unbound A.3. It preserves any issued A.3 identity.
+Once A.3 is bound, use the build or admission restart flag instead.
 
 An unfinished native removal, an undelivered reply, or a missing Pod
-without a committed vacancy remains unsupported.
+without a committed cleanup checkpoint remains unsupported.
 
 ## Restart before the admission status commit
 
