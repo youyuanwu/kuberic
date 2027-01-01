@@ -393,12 +393,10 @@ The [KinD cases](../../kuberic-kind-tests/README.md#replacement-loss-during-copy
 keep the original FM owner and interrupt copy before `admitRepair`.
 
 **No further allocation today.** Physical exit does not prove that the
-Primary retired its remote Idle. R10 has separate admission paths after
-Secondary loss and Primary promotion; they do not count retired builds
-the same way. The [R11 proposal](failed-idle-retirement.md) covers the
-Service Fabric evidence, native retirement and a separate allocation
-decision for A.3. Neither A.2's loss nor A.3's build changes the two
-voters or their epoch.
+Primary retired its remote Idle. [fube R12](failed-idle-retirement.md#fube-r12)
+handles a fresh Add after retirement for both Primary histories. Kuberic
+still needs to accept native removal and separately authorize A.3.
+Neither A.2's loss nor A.3's build changes the two voters or their epoch.
 
 ### Completed build before admission
 

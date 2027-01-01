@@ -1,11 +1,12 @@
-# R11 proposal: replace a failed repair Idle without losing the two voters
+# Replace a failed repair Idle without losing the two voters
 
-**Proposed, not enabled.** Change the Primary RA's [FM Add path][fm-add],
-not the admission quorum check. On a fenced, higher Node instance, replace
-the exact retired repair Idle instead of appending a second record. This
-was sufficient in [six local process experiments](#process-results).
+**Implemented in [fube R12](#fube-r12), not enabled in Kuberic.** The
+original Kuberic proposal called this work R11. Upstream used R11 for
+persisted Node restart and delivered the volatile RA change in
+[youyuanwu/fube#143](https://github.com/youyuanwu/fube/pull/143) (`6e258b7`).
 Kuberic still [blocks on replacement loss](reconfiguration.md#replacement-loss-during-copy);
-it needs a separate allocation policy before enabling recovery.
+the [FM and allocation policy](#kuberic-follow-up-after-upstream-qualification)
+remains a proposal.
 
 After voter A.1 exits, B and C complete removal or failover at epoch E.
 B is the Primary. A.2 starts empty on the same Node ID and dies during
@@ -67,7 +68,7 @@ SF implementation details.
 
 ## What R10 already does
 
-The [pin][r10] already has typed [RemoveReplica and reply][wire], [RAP
+The [R10 baseline][r10] already had typed [RemoveReplica and reply][wire], [RAP
 cancellation and tombstones][runtime], [RA removal and replay][removal],
 and [late build suppression][late]. The [RA replacement test][same-peer]
 advances replica identity on an unchanged peer. The [SQLite restart
@@ -78,8 +79,9 @@ disposable Node. Do not port SQLite or the cluster ledger into Kuberic.
 
 ## Process results
 
-Temporary probes compared R10 production code with one experimental change to
-`fube-ra/src/peer.rs`. They are not checked-in tests or a new fube pin.
+Before R12, temporary probes compared R10 production code with one
+experimental change to `fube-ra/src/peer.rs`. The [permanent upstream
+tests](#fube-r12) now cover these cases and transfer the Primary role to A.3.
 The [logical process fixture][process] kept one FM generation and both
 survivors alive. A.1 and A.2 ran as separate standalone Nodes in succession;
 B, C and fresh A.3 used embedded `LogicalNode` owners with real applications
@@ -99,36 +101,15 @@ next Remove completed it. After promotion, `DoReconfiguration` then failed
 before catch-up with `repair requires exactly one freshly built Idle and
 every surviving peer`. Both peers were present.
 
-The [full-instance lookup][lookup] misses A.2 when [creating A.3][create].
-Removal has cleared A.2 from the configuration, but its `RemoteIdle`
-remains for reply replay. The [two admission paths][selection] see two
-entries for the same unit: the unchanged Primary selects the single Ready,
-unremoved FM Idle, whereas the promoted Primary counts both entries.
+In R10 the [full-instance lookup][lookup] missed A.2 when [creating A.3][create].
+Removal cleared A.2 from the configuration, but its `RemoteIdle`
+remained for reply replay. The [two admission paths][selection] saw two
+entries for the same unit: the unchanged Primary selected the single Ready,
+unremoved FM Idle, whereas the promoted Primary counted both entries.
 Changing only Add left one entry for that unit. All six runs then returned
 a successful three-member configuration, with one new build and one A.3
 Secondary role callback. B still read `committed=3` and committed write 4.
-This did not test promotion of A.3, FM failure or Kubernetes.
-
-### Reproduction recipe
-
-1. Extend [the process case][process] for both `SecondaryExit` and
-   `PrimaryExit`. Complete the A.1 loss normally, without injecting FM loss.
-   Reuse [standalone spawn, kill and exit verification][original] for A.2.
-   The [standalone launcher][slot] treats placement one as the initial
-   Primary. For the promoted case the probe used a non-Primary launch slot
-   for A.2, preserving its Node identity, replica identity and peer bindings.
-   A permanent fixture should select the Idle startup role explicitly.
-2. At each cut, verify A.2 exit and join its links. Try the premature
-   rebind, then remove A.2 on B, repeat the request before rebinding,
-   and assign A.3 on the same Node ID with higher instance and replica
-   identifiers. Build A.3 and send the same-Primary E+1 admission. Inspect
-   `remote_idles` **for E**, not the total vector length: entries from
-   older units can legitimately survive.
-3. Independently drive the in-memory RA using the [same-Primary][unchanged]
-   and [promoted-Primary][promoted] fixtures. For each, use the three cuts
-   above, a normal A.2-only control, and the four premature Add cases below.
-   Supply peer and RAP completions explicitly and check both the first
-   catch-up effect and the final reply. These are RA tests, not exit proofs.
+The temporary experiments did not test promotion of A.3, FM failure or Kubernetes.
 
 ### Which layer enforces retirement?
 
@@ -147,36 +128,28 @@ rebind in both histories. The probe intentionally skipped the documented
 host precondition. Local completion is not FM acceptance; a caller must
 not use a successful rebind to establish that acceptance.
 
-## Proposed fube change
+## fube R12
 
-**One production change in `fube-ra`, plus permanent regression tests.**
-Keep the [existing exact-instance Add and retry path][fm-add]. Only when
-that lookup misses, before creating a new remote, apply this rule:
+The [FM Add path][fm-add] still handles exact-instance retries first. On a
+miss, [supersede_repair_idle][supersede] checks the volatile 3/2 repair at
+E. It requires a single matching old Idle, a successful Open and FM-owned
+Dropped removal, two Ready surviving voters, and strictly higher Node and
+replica identities. Only the tentative state loses A.2. Normal creation
+must accept A.3 on its new binding before publishing the change. The
+one-fresh-Idle admission check is unchanged.
 
-1. For volatile 3/2 after completed Secondary removal or Primary failover,
-   look for an older `RemoteIdle` for this logical Node ID and the current
-   unit at E. With no match, use normal creation. Reject ambiguous matches.
-   Do not touch unrelated entries, older units or active members.
-2. Require the new peer binding, same service and unit, strictly higher
-   Node instance, replica ID and replica instance. The old remote must
-   have an FM-owned Add, successful peer Open, [successful FM-owned
-   removal][result] with a Dropped descriptor, and no remaining configuration
-   entry for that Node. Reject an unopened echo, missing or failed removal,
-   or changed membership. Never select a replacement just because the old
-   build is not Ready or `removal.is_some()`.
-3. In the tentative RA state, remove only that old record, then run normal
-   `create_remote` validation and install the new FM request and operation.
-   Publish both changes together. A rejected or deferred Add must preserve
-   A.2's terminal record; after success A.2 must no longer consume a live
-   slot or satisfy an A.3 operation. Keep exact stale-message checks.
+The [RA tests][ra-tests] cover rejected Adds without mutation, manual
+creation, unopened cleanup, failed or pending removal, replay and stale
+A.2 traffic. The [six process cases][process-cuts] kill the standalone
+replacement at each cut above, lose and replay the first successful
+removal reply, then [rebuild, admit and transfer to A.3][process].
+They check one fresh build, two voters at E until admission at E+1,
+acknowledged data and a new write through A.3.
 
-Do not weaken `remote_idles.len() == 1`, globally change lookup to Node ID,
-or delete the old result on RAP completion. The FM may still need to retry
-Remove. No new `fube-node` API, wire action, RAP operation, queue discard or
-durable state was needed. A `Busy` guard for a queued removal reply would
-be separate defensive work and could not prove FM acceptance after a write.
-FM restart, partitions, persisted services, forced cleanup and unbounded
-replacement chains are outside R11.
+**Boundary:** the fixture [scripts FM cancellation and acceptance][process-cuts].
+It does not grant Kuberic permission to rebind on EOF, a local write or a
+queued reply. FM restart, partitions and further replacement failures are
+outside this recovery path.
 
 ## Kuberic follow-up after upstream qualification
 
@@ -236,25 +209,23 @@ this loss. Disabled routing is not a writer fence.
 [tests]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/fm/StateMachineTask.Test.cpp#L715-L823
 [reconfigure]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/fm/ReconfigurationTask.cpp#L37-L64
 [r10]: https://github.com/youyuanwu/fube/commit/7098c33e1ab79c9a24f1bc47e78aed062518346f
-[fm-add]: ../../fube/crates/libs/fube-ra/src/peer.rs#L909-L1029
-[result]: ../../fube/crates/libs/fube-ra/src/peer.rs#L313-L322
+[fm-add]: ../../fube/crates/libs/fube-ra/src/peer.rs#L973-L1095
+[supersede]: ../../fube/crates/libs/fube-ra/src/peer.rs#L916-L971
+[ra-tests]: ../../fube/crates/libs/fube-ra/tests/entity/repair_idle.rs
+[process-cuts]: ../../fube/crates/tools/fube-cluster/src/node/report_tests/controlled/logical/process/retirement.rs
 [executor]: ../../fube/crates/libs/fube-ra/src/peer.rs#L406-L458
 [logical]: ../../fube/crates/libs/fube-node/src/control/controlled/logical.rs#L473-L514
-[unchanged]: ../../fube/crates/libs/fube-ra/tests/entity.rs#L9219-L9280
-[promoted]: ../../fube/crates/libs/fube-ra/tests/entity.rs#L7866-L8225
-[original]: ../../fube/crates/tools/fube-cluster/src/node/report_tests/controlled/logical/process.rs#L16-L98
-[slot]: ../../fube/crates/tools/fube-cluster/src/node.rs#L182-L241
 [wire]: ../../fube/crates/libs/fube-node/src/control/wire/contract.rs#L119-L167
 [runtime]: ../../fube/crates/libs/fube-runtime/src/remote_replicas.rs#L149-L253
-[removal]: ../../fube/crates/libs/fube-ra/src/peer.rs#L1386-L1566
-[late]: ../../fube/crates/libs/fube-ra/src/peer.rs#L1238-L1253
-[same-peer]: ../../fube/crates/libs/fube-ra/tests/entity.rs#L15308-L15406
+[removal]: ../../fube/crates/libs/fube-ra/src/peer.rs#L1452-L1632
+[late]: ../../fube/crates/libs/fube-ra/src/peer.rs#L1304-L1319
+[same-peer]: ../../fube/crates/libs/fube-ra/tests/entity.rs#L15320-L15418
 [sqlite]: ../../fube/crates/tools/fube-cluster/src/tests/restart.rs#L1681-L1970
 [sqlite-proof]: ../../fube/crates/tools/fube-cluster/src/fm/node_lifecycle.rs#L794-L839
-[lookup]: ../../fube/crates/libs/fube-ra/src/peer.rs#L542-L552
-[create]: ../../fube/crates/libs/fube-ra/src/peer.rs#L852-L899
+[lookup]: ../../fube/crates/libs/fube-ra/src/peer.rs#L543-L553
+[create]: ../../fube/crates/libs/fube-ra/src/peer.rs#L859-L906
 [selection]: ../../fube/crates/libs/fube-ra/src/reconfiguration.rs#L1194-L1274
-[process]: ../../fube/crates/tools/fube-cluster/src/node/report_tests/controlled/logical/process.rs#L301-L466
+[process]: ../../fube/crates/tools/fube-cluster/src/node/report_tests/controlled/logical/process.rs#L405-L591
 [binding]: ../../fube/crates/libs/fube-node/src/control/controlled/bindings.rs#L229-L278
 [refusal]: ../../fube/crates/tools/fube-cluster/src/tests.rs#L7113-L7116
 [stop]: ../../kuberic-fm/src/state.rs#L3088-L3099
