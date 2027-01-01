@@ -76,6 +76,32 @@ fn idle_retirement_fm_restart_after_removal_commit() {
 
 #[test]
 #[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn retried_idle_fm_restart_replays_build_without_recopying() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RetryIdle {
+            cut: IdleCut::Ready,
+            promoted: false,
+            restart: IdleRestart::Build,
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn retried_idle_fm_restart_commits_admission_under_promoted_primary() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RetryIdle {
+            cut: IdleCut::Queued,
+            promoted: true,
+            restart: IdleRestart::Admission,
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
 fn healthy_fm_restart_after_two_primary_repairs() {
     Cluster::from_env()
         .unwrap()

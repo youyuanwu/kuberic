@@ -300,7 +300,7 @@ pub(super) enum Replay {
 
 impl Replay {
     fn for_recovery(recovery: &Recovery) -> Self {
-        if recovery.retiring_idle.is_some() {
+        if recovery.retiring_idle().is_some() {
             Self::IdleRemoval
         } else if recovery.pending_build.is_some() {
             Self::Build
@@ -705,12 +705,7 @@ impl Host {
                     }
                 }
             }
-            let lost = recovery
-                .removed
-                .as_ref()
-                .map(|r| &r.termination)
-                .or_else(|| recovery.repair_assignment().map(|p| &p.predecessor));
-            if let Some(lost) = lost {
+            if let Some(lost) = recovery.removed_voter() {
                 let old = &lost.placement;
                 let peer = recovery.repair_assignment().map_or(old, |p| &p.replacement);
                 if !self.config.peers.contains(peer)
@@ -738,7 +733,7 @@ impl Host {
                     return Err("recovery changed the retained removal".into());
                 }
             }
-            if let Some(retirement) = &recovery.retiring_idle {
+            if let Some(retirement) = recovery.retiring_idle() {
                 if self.config.node.identity.id == recovery.expected.primary_node_id {
                     let request = retirement
                         .request(state.body.unit.clone(), state.body.service.clone())

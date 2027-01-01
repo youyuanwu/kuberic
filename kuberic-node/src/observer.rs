@@ -128,7 +128,8 @@ fn checked(
                     .is_some_and(|bindings| !bindings.contains(&failed.binding)))
                 || (status.phase == ControllerPhase::Recovering
                     && launch.bindings[local] != failed.binding
-                    && kuberic_api::restart_recovery(set).is_ok_and(|r| r.retiring_idle.is_some()))
+                    && kuberic_api::restart_recovery(set)
+                        .is_ok_and(|r| r.retiring_idle().is_some()))
         }),
         "failed Idle cannot authorize pair launch or peer replacement"
     );

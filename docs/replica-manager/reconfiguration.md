@@ -338,10 +338,14 @@ Neither A.2's loss nor A.3's build changes the two voters or their epoch.
 ### Completed build before admission
 
 The [build opt-in](../../kuberic-operator/README.md#restart-after-copy-before-admission)
-covers the first bound replacement when C contains two voters and there is
-no `admitRepair` intent yet. Losing the FM loses any in-memory build reply.
+covers the first bound replacement or its verified retry when C contains
+two voters and there is no `admitRepair` intent yet. Losing the FM loses
+any in-memory build reply.
 The parent retains the predecessor, removal epoch and exact successor, not
-the reply or an RA snapshot.
+the reply or an RA snapshot. For A.3, verify both A.1 to A.2 and A.2 to
+A.3 assignments, committed A.2 removal and cleanup. The survivors retain
+the voter removal of A.1 but their live peer is A.3. A.2 is neither a
+participant nor an absent voter. Never replay its removal after rebind.
 
 1. Withdraw routing and negotiate a new generation on all three current
    Nodes. The [controlled owner](../../fube/crates/libs/fube-node/src/control/controlled.rs)
@@ -361,8 +365,9 @@ the reply or an RA snapshot.
 4. Require the exact successful `AddReplicaReply` matching both Idle views.
    Restore the completed build, not a third vote. The normal reconciler must
    commit `admitRepair` before dispatching admission at C's next epoch.
-   The surviving Primary can serve during normal repair; only the final
-   native result and status CAS admit the replacement.
+   The surviving Primary can serve during normal repair, but A.3 recovery
+   keeps routing disabled until admission. Only the final native result
+   and status CAS admit the replacement.
 
 ### Copy in progress at FM disconnect
 
@@ -387,6 +392,8 @@ handles the gap between successful native repair admission and the parent
 CAS. C still lists two members. T is `admitRepair` at C's next same-Primary
 epoch. The retired slot is vacated and its exact allocated successor is
 already bound. The new owner must not infer that T ran from the binding.
+If this is the retry, keep both retirement records until A.3 admission
+commits. Do not allocate another replica or rerun copy.
 
 1. Claim the successor term without changing C, T, the predecessor or the
    allocation. Disable routing and fence the current children. All three

@@ -62,11 +62,12 @@ Separate opt-ins cover a lost status write after the first native
 [Secondary removal](kuberic-operator/README.md#restart-before-the-secondary-removal-status-commit)
 or [Primary promotion](kuberic-operator/README.md#restart-before-the-promotion-status-commit).
 A [build restart](kuberic-operator/README.md#restart-after-copy-before-admission)
-can replay a completed copy before the first replacement's admission intent
+can replay a completed copy before the replacement's admission intent
 is committed. Logical routing lets the original copy finish; it does not start another copy.
 An [admission restart](kuberic-operator/README.md#restart-before-the-admission-status-commit)
-can recover the first replacement's completed native result if the parent
-status write was interrupted.
+can recover the replacement's completed native result if the parent
+status write was interrupted. Both apply to the first repair and its
+bound retry after a failed Idle.
 The same gate covers [interrupted activation](kuberic-operator/README.md#restart-during-secondary-activation):
 the original or newly promoted Primary must finish the peer exchange
 before the Nodes upload their inventories.

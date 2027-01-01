@@ -70,7 +70,7 @@ pub(crate) struct RepairRecoveryPolicy {
 
 impl RepairRecoveryPolicy {
     pub(crate) fn allows(self, recovery: &kuberic_fm::Recovery) -> bool {
-        if recovery.retiring_idle.is_some() {
+        if recovery.retiring_idle().is_some() {
             self.idle_retirement
         } else if recovery.pending_removal.is_some() && recovery.primary_removed() {
             self.pending_promotion
@@ -210,7 +210,8 @@ impl Operator {
                 })
         });
         if let Some(status) = recovery.filter(|s| {
-            s.pair_retirement.as_ref().is_some_and(|r| !r.vacated) || s.failed_replacement.is_some()
+            s.pair_retirement.as_ref().is_some_and(|r| !r.vacated)
+                || s.failed_replacement.as_ref().is_some_and(|f| !f.vacated)
         }) {
             processes.retain_container(status)?;
         }

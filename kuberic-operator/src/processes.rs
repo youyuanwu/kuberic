@@ -697,7 +697,7 @@ mod tests {
                 let recovery = kuberic_api::restart_recovery(&retained).unwrap();
                 assert!(kuberic_api::healthy_recovery(&retained).is_err());
                 assert!(!crate::runtime::RepairRecoveryPolicy::default().allows(&recovery));
-                let replay = recovery.retiring_idle.unwrap();
+                let replay = recovery.retiring_idle().unwrap();
                 assert_eq!(
                     replay.before,
                     kuberic_api::validate_authority(&retained).unwrap()
@@ -749,7 +749,32 @@ mod tests {
             pair.replica.replica_instance = 32;
             repair.successor = Some(pair.replica.clone());
             let after = kuberic_api::validate_authority(&set).unwrap();
-            assert!(kuberic_api::restart_recovery(&set).is_err());
+            let build = kuberic_api::restart_recovery(&set).unwrap();
+            assert!(build.exited().is_none());
+            assert!(build.retiring_idle().is_none());
+            assert_eq!(build.idle_retirement.as_ref().unwrap().before, after);
+            let assignment = build.pending_build.unwrap();
+            assert_eq!(assignment.predecessor.placement.identity.instance, 2);
+            assert_eq!(assignment.replacement.replica_id, 32);
+            let mut admitting = set.clone();
+            let status = admitting.status.as_mut().unwrap();
+            let epoch = status.configuration_epoch.unwrap() + 1;
+            status.native_authority.as_mut().unwrap().accepted =
+                Some(crate::AcceptedNativeIntent::AdmitRepair {
+                    configuration_epoch: epoch,
+                });
+            let admission = kuberic_api::restart_recovery(&admitting).unwrap();
+            assert!(admission.exited().is_none());
+            assert_eq!(admission.expected.configuration_epoch, epoch);
+            assert_eq!(
+                admission.pending_admission.as_ref().unwrap().completed,
+                after.completed
+            );
+            assert_eq!(
+                admission.expected.members[&assignment.replacement.identity.id].replica_id,
+                32
+            );
+            assert!(kuberic_api::healthy_recovery(&admitting).is_err());
             assert_eq!(before.completed, after.completed);
             assert_eq!(
                 before.repair.unwrap().predecessor,

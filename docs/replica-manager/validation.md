@@ -149,6 +149,10 @@ The Kubernetes journeys use disposable pairs and logical routing throughout.
   interrupts the removal status write or holds cleanup of the failed Pod.
   Require exact successful native removal replay, unchanged voters and
   epoch, fresh A.3 admission and continuing writes after promoting A.3.
+- [x] **FM restart with A.3 bound:** [KinD](../../kuberic-kind-tests/README.md#restart-during-idle-retirement)
+  interrupts the A.3 admission intent or its final membership write. Require
+  the same three live processes, no repeated copy, and a single admission
+  before promoting A.3.
 - [x] **FM restart with one removed pair:** [KinD](../../kuberic-kind-tests/README.md#restart-with-two-survivors)
   holds the failed Pod after Secondary removal or completed Primary failover.
   It restarts the operator, checks the committed Primary and both surviving

@@ -360,10 +360,10 @@ async fn drive(
                 "FM recovery deadline".to_string()
             }
         })??;
-        let replayed = if let Some(idle) = recovery.retiring_idle {
+        let replayed = if let Some(idle) = recovery.retiring_idle() {
             Some((
-                idle.before,
-                crate::native::NativeDecision::ReplayedIdle(Box::new(idle.exit)),
+                idle.before.clone(),
+                crate::native::NativeDecision::ReplayedIdle(Box::new(idle.exit.clone())),
             ))
         } else {
             recovery

@@ -148,8 +148,8 @@ another election or replacement.
 ## Restart after copy, before admission
 
 `--experimental-build-restart` requires `--experimental-healthy-fm-restart`. Use it
-when the first replacement has completed native copy but the operator
-exited before committing `admitRepair`. The two voters and the bound Idle
+when the first replacement or its bound retry has completed native copy
+but the operator exited before committing `admitRepair`. The two voters and the bound Idle
 must still be running. Neither removal nor admission restart flags are needed.
 
 If the bound Idle exits before `admitRepair`, the build flag does not apply.
@@ -159,8 +159,10 @@ absent. Neither a restart nor another allocation is authorized by the record.
 
 The successor disables routing and checks all three inventories. The Primary
 must retain the exact successful build and return the same `AddReplicaReply`.
-Only then can normal repair commit the admission intent and serve through
-the two-member quorum. An opened Idle or active copy is insufficient; see
+Only then can normal repair commit the admission intent. For A.3, the
+successor preserves the original voter loss and A.2's completed removal;
+routing stays disabled until A.3 admission. An opened Idle or active copy
+is insufficient; see
 the [replay contract](../docs/replica-manager/reconfiguration.md#completed-build-before-admission).
 
 If the operator exits **during** copy, the original build can finish with
@@ -183,14 +185,16 @@ the Primary's exact successful removal. It replays `RemoveReplica` in the
 new generation. Only the matching successful reply and parent status
 commit allow cleanup and allocation of A.3. Routing stays disabled until
 A.3 admission. A pending or failed native removal, an undelivered reply,
-missing exit evidence, or an already vacated failed Pod is not covered.
+missing exit evidence, or an already vacated failed Pod is not covered by
+this flag. Once A.3 is bound, use the build or admission restart flag
+instead. No restart is supported between A.2 cleanup and A.3 binding.
 
 ## Restart before the admission status commit
 
 `--experimental-admission-restart` requires `--experimental-healthy-fm-restart`. It does
 not require either removed-role flag. Use it for one specific crash window:
-the first replacement is bound, `admitRepair` is committed and native
-admission finished, but the parent still lists two members.
+the first replacement or its retry is bound, `admitRepair` is committed
+and native admission finished, but the parent still lists two members.
 
 The successor keeps the allocated replica and all three running Pods. It
 requires three matching inventories at the target epoch and exact replay

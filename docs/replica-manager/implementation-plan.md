@@ -229,8 +229,9 @@ nominated candidate's completed swap and original progress exchange.
 replays the exact successful `AddReplica` after the old FM lost its result
 and before `admitRepair` was committed. [Completed admission with pending
 status](reconfiguration.md#completed-admission-with-pending-status) supports
-the first bound successor when all three native participants have completed
-T but its final status write was interrupted. [Activation](reconfiguration.md#interrupted-secondary-activation)
+the first bound successor or its verified retry when all three native
+participants have completed T but its final status write was interrupted.
+[Activation](reconfiguration.md#interrupted-secondary-activation)
 must complete on the original peers before inventory. Candidate redirection,
 interruption of later repairs, switchover and teardown remain unsupported.
 
@@ -239,7 +240,8 @@ interruption of later repairs, switchover and teardown remain unsupported.
 [Failed Idle takeover](failed-idle-retirement.md#fm-restart-during-retirement)
 covers completed native removal with the failed Pod retained. The remaining
 gaps include unfinished removal, an unsent removal reply and interruption
-after cleanup but before the retried Idle's admission commits.
+after cleanup but before the retried Idle is bound. Once A.3 is bound,
+the build and admission gates above apply.
 
 [The R10 recovery contract](fm-handover.md#r10-recovery-contract) provides typed bindings,
 membership-aware replay, fenced replacement and attach-first startup.

@@ -98,6 +98,24 @@ struct IdleLoss {
     removed: bool,
 }
 
+impl IdleLoss {
+    fn from_retirement(
+        idle: &crate::IdleRetirement,
+        unit: &FailoverUnit,
+        service: &Service,
+        started: Duration,
+        removed: bool,
+    ) -> Result<Self> {
+        Ok(Self {
+            original: idle.assignment.predecessor.clone(),
+            target: idle.request(unit.clone(), service.clone())?.replica,
+            started,
+            termination: Some(idle.exit.clone()),
+            removed,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Status {
     pub deployment: String,
@@ -565,19 +583,16 @@ impl State {
         node: usize,
         voters: ConfigurationReply,
     ) -> Result<(Self, Delivery)> {
-        let idle = recovery
-            .retiring_idle
-            .as_ref()
-            .context("missing failed Idle")?;
+        let idle = recovery.retiring_idle().context("missing failed Idle")?;
         let mut restored = self.restore_nodes(recovery, descriptions)?;
         let service = &self.initial.service;
-        restored.idle_loss = Some(IdleLoss {
-            original: idle.assignment.predecessor.clone(),
-            target: idle.request(voters.unit.clone(), service.clone())?.replica,
-            started: self.now,
-            termination: Some(idle.exit.clone()),
-            removed: false,
-        });
+        restored.idle_loss = Some(IdleLoss::from_retirement(
+            idle,
+            &voters.unit,
+            service,
+            self.now,
+            false,
+        )?);
         restored.configured = Some(voters);
         restored.disconnected[node] = true;
         restored.repair = Some(Repair {
@@ -635,6 +650,15 @@ impl State {
             "build reply differs from Idle inventory"
         );
         recovered.configured = Some(replay.baseline);
+        if let Some(idle) = &recovery.idle_retirement {
+            recovered.idle_loss = Some(IdleLoss::from_retirement(
+                idle,
+                &replay.request.unit,
+                &replay.request.service,
+                self.now,
+                true,
+            )?);
+        }
         recovered.repair = Some(Repair {
             node: replay.node,
             target: replay.request.replica,
@@ -648,8 +672,12 @@ impl State {
             built: Some(reply.clone()),
         });
         ensure!(
-            recovered.completed_configuration().as_ref() == Some(&recovery.expected),
-            "build replay changed the committed voters"
+            recovered.completed_configuration().as_ref() == Some(&recovery.expected)
+                && recovery
+                    .idle_retirement
+                    .as_ref()
+                    .is_none_or(|idle| recovered.authority_projection() == idle.before),
+            "build replay changed the committed voters or retirement"
         );
         recovered.record_completion(&evidence);
         Ok(recovered)

@@ -384,8 +384,10 @@ impl Cluster {
             "object.status.configurationEpoch == 8589934595 && size(object.status.nativeAuthority.members) == 2"
         } else if scenario == Scenario::PendingRemovalFmRestart {
             "object.status.configurationEpoch == 4294967299 && size(object.status.nativeAuthority.members) == 2"
-        } else if scenario == Scenario::BuildFmRestart {
+        } else if scenario.replays_build() {
             "has(object.status.nativeAuthority.accepted) && object.status.nativeAuthority.accepted != null && object.status.nativeAuthority.accepted.kind == 'admitRepair'"
+        } else if scenario.secondary_first() {
+            "object.status.configurationEpoch == 4294967300"
         } else {
             "object.status.configurationEpoch == 8589934596"
         };
@@ -1569,8 +1571,10 @@ impl Cluster {
                 let builds = status["build_callbacks"]
                     .as_u64()
                     .context("missing application build count")?;
+                let expected_builds = if scenario.secondary_first() { 3 } else { 1 }
+                    + u64::from(matches!(scenario, Scenario::RetryIdle { .. }));
                 ensure!(
-                    index != primary || builds == if scenario.secondary_first() { 3 } else { 1 },
+                    index != primary || builds == expected_builds,
                     "missing original builds or repeated copy: {status}"
                 );
                 processes.push(builds.into());
@@ -2183,6 +2187,10 @@ fn scenario_resources(
                         | Scenario::ActivePromotionFmRestart =>
                             "--experimental-pending-promotion-restart",
                         Scenario::AdmissionFmRestart
+                        | Scenario::RetryIdle {
+                            restart: IdleRestart::Admission,
+                            ..
+                        }
                         | Scenario::ActivationFmRestart
                         | Scenario::PromotedActivationFmRestart =>
                             "--experimental-admission-restart",

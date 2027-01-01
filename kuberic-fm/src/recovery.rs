@@ -8,7 +8,7 @@ use tokio::net::TcpListener;
 use crate::{
     operations::{Command, Delivery, Evidence},
     AcceptedIntent, AuthorityProjection, CompletedConfiguration, Config, Lifetime, PairReplacement,
-    PairTermination, State,
+    PairTermination, Placement, State,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -45,17 +45,38 @@ impl IdleRetirement {
         })
     }
 
-    fn validate(&self, expected: &CompletedConfiguration) -> Result<()> {
+    pub fn retry_assignment(&self, replacement: Placement) -> PairReplacement {
+        PairReplacement {
+            predecessor: self.exit.clone(),
+            removal_epoch: self.assignment.removal_epoch,
+            survivors: self.assignment.survivors.clone(),
+            replacement,
+        }
+    }
+
+    fn validate(&self, config: &Config, recovery: &Recovery) -> Result<()> {
         let old = &self.assignment.predecessor;
         let idle = &self.assignment.replacement;
+        let index = config
+            .nodes
+            .iter()
+            .position(|n| n.identity.id == idle.identity.id)
+            .context("missing failed Idle slot")?;
+        let bound = &config.nodes[index];
         let repair = self
             .before
             .repair
             .as_ref()
             .context("missing Idle retirement")?;
+        let baseline_matches = match &recovery.pending_admission {
+            Some(admission) => admission.as_ref() == &self.before,
+            None => {
+                self.before.completed.as_ref() == Some(&recovery.expected)
+                    && self.before.accepted.is_none()
+            }
+        };
         ensure!(
-            self.before.completed.as_ref() == Some(expected)
-                && self.before.accepted.is_none()
+            baseline_matches
                 && repair.idle_removed.is_some()
                 && repair
                     .idle_ready_endpoint
@@ -69,8 +90,8 @@ impl IdleRetirement {
                 && repair
                     .successor
                     .as_ref()
-                    .is_some_and(|s| s.replica_id == idle.replica_id
-                        && s.replica_instance == idle.replica_instance)
+                    .is_some_and(|s| s.replica_id == bound.replica_id
+                        && s.replica_instance == bound.replica_instance)
                 && self.exit.deployment == old.deployment
                 && self.exit.partition == old.partition
                 && self.exit.configuration_epoch == self.assignment.removal_epoch
@@ -80,6 +101,20 @@ impl IdleRetirement {
                 && self.exit.host_pid != self.exit.application_pid,
             "changed failed Idle assignment, termination or voters"
         );
+        if recovery.retiring_idle().is_some() {
+            ensure!(bound == idle, "retirement changed the failed Idle binding");
+        } else {
+            let retry = self.retry_assignment(bound.clone());
+            retry.validate_for(&config.deployment, &config.partition, true)?;
+            ensure!(
+                repair.idle_removed == Some(true)
+                    && recovery
+                        .pending_build
+                        .as_deref()
+                        .is_none_or(|pair| pair == &retry),
+                "retry changed the removed voter or skipped Idle retirement"
+            );
+        }
         Ok(())
     }
 }
@@ -92,7 +127,7 @@ pub struct Recovery {
     pub removed: Option<RemovedPair>,
     pub pending_removal: Option<Box<AuthorityProjection>>,
     pub pending_build: Option<Box<PairReplacement>>,
-    pub retiring_idle: Option<Box<IdleRetirement>>,
+    pub idle_retirement: Option<Box<IdleRetirement>>,
     pub pending_admission: Option<Box<AuthorityProjection>>,
 }
 
@@ -110,6 +145,13 @@ pub(crate) struct BuildReplay {
 }
 
 impl Recovery {
+    /// Once A.3 is bound, A.2 is history, not an absent participant.
+    pub fn retiring_idle(&self) -> Option<&IdleRetirement> {
+        self.idle_retirement
+            .as_deref()
+            .filter(|_| self.pending_build.is_none() && self.pending_admission.is_none())
+    }
+
     pub fn repairing(&self) -> bool {
         self.removed.is_some()
             || self.repair_assignment().is_some()
@@ -119,14 +161,32 @@ impl Recovery {
     pub fn repair_assignment(&self) -> Option<&PairReplacement> {
         self.pending_build
             .as_deref()
-            .or_else(|| self.retiring_idle.as_ref().map(|r| &r.assignment))
+            .or_else(|| self.retiring_idle().map(|r| &r.assignment))
+    }
+
+    fn first_assignment(&self) -> Option<&PairReplacement> {
+        self.idle_retirement
+            .as_ref()
+            .map(|idle| &idle.assignment)
+            .or(self.pending_build.as_deref())
+    }
+
+    /// A.2 was never a voter. During an A.3 build the retained loss is still A.1.
+    pub fn removed_voter(&self) -> Option<&PairTermination> {
+        if self.pending_admission.is_some() {
+            return None;
+        }
+        self.removed
+            .as_ref()
+            .map(|r| &r.termination)
+            .or_else(|| self.first_assignment().map(|p| &p.predecessor))
     }
 
     pub fn exited(&self) -> Option<&PairTermination> {
         self.removed
             .as_ref()
             .map(|r| &r.termination)
-            .or_else(|| self.retiring_idle.as_ref().map(|r| &r.exit))
+            .or_else(|| self.retiring_idle().map(|r| &r.exit))
     }
 
     pub fn primary_removed(&self) -> bool {
@@ -189,16 +249,15 @@ impl Recovery {
 
     fn layout(&self, config: &Config) -> Result<(usize, Option<usize>)> {
         config.validate()?;
-        if let Some(idle) = &self.retiring_idle {
+        if let Some(idle) = &self.idle_retirement {
             ensure!(
                 config.retry_failed_idle
-                    && self.pending_build.is_none()
                     && self.removed.is_none()
-                    && self.pending_admission.is_none()
+                    && !(self.pending_build.is_some() && self.pending_admission.is_some())
                     && self.pending_removal.is_none(),
                 "Idle retirement overlaps another recovery"
             );
-            idle.validate(&self.expected)?;
+            idle.validate(config, self)?;
         }
         ensure!(
             self.pending_removal.is_none()
@@ -320,9 +379,12 @@ impl Recovery {
                 let primary = self.admitted_primary(config, original, latest, allocations)?;
                 return Ok((primary, replacement));
             }
+            let retry = self.idle_retirement.is_some() && self.retiring_idle().is_none();
             ensure!(
-                self.removed.is_none() && allocations == 1,
-                "interrupted repair replay requires the first replacement"
+                self.removed.is_none()
+                    && allocations == 1 + i64::from(retry)
+                    && config.nodes[latest].identity.instance == 2 + u64::from(retry),
+                "interrupted repair replay requires the first repair or its verified retry"
             );
         }
         let (primary, mut epoch) = if self.primary_removed() || replacement == Some(original) {
@@ -336,18 +398,21 @@ impl Recovery {
         } else {
             (original, initial_epoch)
         };
-        if let Some(pair) = self.repair_assignment() {
+        if let Some(first) = self.first_assignment() {
             let index = replacement.context("repair has no bound replacement")?;
-            pair.validate(&config.deployment, &config.partition)?;
-            let old = &pair.predecessor;
+            first.validate(&config.deployment, &config.partition)?;
+            let old = &first.predecessor;
             ensure!(
-                self.pending_admission.is_none()
-                    && pair.replacement == config.nodes[index]
-                    && pair.survivors
+                !(self.pending_build.is_some() && self.pending_admission.is_some())
+                    && first.replacement.identity.id == config.nodes[index].identity.id
+                    && self
+                        .repair_assignment()
+                        .is_none_or(|pair| pair.replacement == config.nodes[index])
+                    && first.survivors
                         == std::array::from_fn(
                             |i| config.nodes[if i < index { i } else { i + 1 }].clone()
                         )
-                    && pair.removal_epoch == epoch
+                    && first.removal_epoch == epoch
                     && old.configuration_epoch == initial_epoch
                     && old.placement.replica_instance == 1
                     && old.host_pid > 1
@@ -355,7 +420,8 @@ impl Recovery {
                     && old.host_pid != old.application_pid,
                 "replay changed the first repair assignment"
             );
-        } else if replacement.is_some() {
+        }
+        if self.pending_admission.is_some() {
             epoch += 1;
         }
         ensure!(
@@ -379,6 +445,7 @@ impl Recovery {
                             configuration_epoch: epoch
                         })
                     && repair.node_id == config.nodes[index].identity.id
+                    && repair.idle_removed == self.idle_retirement.as_ref().map(|_| true)
                     && repair.successor.as_ref() == Some(&fresh)
                     && repair.predecessor.configuration_epoch == initial_epoch
                     && repair.predecessor.identity.replica_instance == 1
@@ -784,7 +851,7 @@ impl Recovery {
             .map(|_| self.build_replay(config, &inventories))
             .transpose()?;
         let mut retiring = None;
-        let delivery = if self.retiring_idle.is_some() {
+        let delivery = if self.retiring_idle().is_some() {
             let (_, node, voters) = self.repair_voters(config, &inventories)?;
             let (restored, request) =
                 state.restore_retiring_idle(self, descriptions.clone(), node, voters)?;

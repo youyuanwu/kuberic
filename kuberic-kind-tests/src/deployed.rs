@@ -341,7 +341,7 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                         .is_some_and(|cut| cut.admission());
                 let interrupt_admission = interrupt_build
                     || lost_admission
-                    || (scenario == Scenario::AdmissionFmRestart && cycle == 0)
+                    || (scenario.replays_admission() && cycle == 0)
                     || activation;
                 let admission_epoch = if secondary {
                     0x1_0000_0004
@@ -447,7 +447,7 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                                     }
                                                 )
                                             && kuberic_api::restart_recovery(&current)?
-                                                .retiring_idle
+                                                .retiring_idle()
                                                 .is_some(),
                                         "missed retained failed Idle"
                                     );
@@ -571,6 +571,7 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                         && (native.accepted == original.accepted
                                             || resumed_admission)
                                         && native.repair == original.repair
+                                        && status.failed_replacement == before.failed_replacement
                                         && status.pair_retirement == before.pair_retirement,
                                     "lost committed intent before replay"
                                 );
@@ -588,9 +589,10 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                             }
                         } else if (interrupt_build
                             && native.accepted.is_none()
-                            && status
-                                .cohort()
-                                .is_some_and(|c| c.bindings[victim] != cohort.bindings[victim]))
+                            && status.cohort().is_some_and(|c| {
+                                c.bindings[victim].pair.node_instance
+                                    == if retry_idle { 3 } else { 2 }
+                            }))
                             || matches!(
                                 native.accepted,
                                 Some(kuberic_api::AcceptedNativeIntent::AdmitRepair { .. })
@@ -600,6 +602,14 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                             ensure!(
                                 native.owner == *owner
                                     && native.members.len() == 2
+                                    && (!retry_idle
+                                        || (removed_idle
+                                            && replay.idle_retirement.is_some()
+                                            && replay.exited().is_none()
+                                            && status
+                                                .failed_replacement
+                                                .as_ref()
+                                                .is_some_and(|f| f.vacated)))
                                     && replay.expected.primary_node_id
                                         == cohort.allocation.nodes[primary].node_id
                                     && if interrupt_build {

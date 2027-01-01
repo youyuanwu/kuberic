@@ -138,6 +138,11 @@ deletion after native removal commits. Both cases restart the operator with
 the failed Pod retained, require the same two survivor processes, admit A.3
 and then promote it after another Primary failure.
 
+`retried_idle_fm_restart` interrupts the next stage with A.3 bound. With the
+original Primary, withhold the admission intent after copy. With a promoted
+Primary, withhold the three-voter status write after native admission.
+Both cases keep A.3 and both survivors across the restart and then promote A.3.
+
 ## Restart with two survivors
 
 `removed_secondary_fm_restart` and `removed_primary_fm_restart` enable

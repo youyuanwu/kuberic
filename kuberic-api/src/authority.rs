@@ -33,15 +33,6 @@ pub fn restart_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
     };
     ensure!(
         set.metadata.deletion_timestamp.is_none()
-            && status.failed_replacement.as_ref().is_none_or(|failed| {
-                !failed.vacated
-                    && cohort.bindings.contains(&failed.binding)
-                    && projection.accepted.is_none()
-                    && projection
-                        .repair
-                        .as_ref()
-                        .is_some_and(|r| r.idle_removed.is_some())
-            })
             && set.spec == cohort.allocation.spec
             && set.metadata.generation == Some(cohort.allocation.generation)
             && (status.phase == original_phase
@@ -57,7 +48,7 @@ pub fn restart_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
     );
     let config = cohort.fm_config()?;
     let mut pending_build = None;
-    let mut retiring_idle = None;
+    let mut idle_retirement = None;
     let removed = match (
         &projection.accepted,
         &projection.repair,
@@ -91,25 +82,27 @@ pub fn restart_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
                     && repair.predecessor.identity.replica_id
                         == cohort.allocation.nodes[index].replica_id
                     && !expected.members.contains_key(&repair.node_id),
-                "repair replay requires an exact bound first replacement"
+                "repair replay requires an exact bound replacement"
             );
-            if let Some(AcceptedIntent::AdmitRepair {
-                configuration_epoch,
-            }) = intent
-            {
-                // T describes the only acceptable native result. Keep the original
-                // projection intact until the Primary actually replays that result.
-                expected.configuration_epoch = *configuration_epoch;
-                expected
-                    .members
-                    .insert(repair.node_id.clone(), successor.clone());
-            } else {
+            if intent.is_none() || status.failed_replacement.is_some() {
                 let replay = retired
                     .removal_replay
                     .as_ref()
                     .context("missing predecessor receipt")?;
                 let mut previous = cohort.clone();
                 previous.bindings[index] = retired.predecessor.clone();
+                let first = if let Some(failed) = &status.failed_replacement {
+                    ensure!(
+                        failed.vacated == (failed.binding != cohort.bindings[index])
+                            && repair.idle_removed.is_some(),
+                        "failed Idle must be retained or replaced by a bound retry"
+                    );
+                    let mut issued = cohort.clone();
+                    issued.bindings[index] = failed.binding.clone();
+                    issued.fm_config()?.nodes[index].clone()
+                } else {
+                    config.nodes[index].clone()
+                };
                 let assignment = kuberic_fm::PairReplacement {
                     predecessor: kuberic_fm::PairTermination {
                         deployment: config.deployment.clone(),
@@ -120,13 +113,13 @@ pub fn restart_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
                         application_pid: replay.application_pid,
                     },
                     removal_epoch: expected.configuration_epoch,
-                    replacement: config.nodes[index].clone(),
+                    replacement: first,
                     survivors: std::array::from_fn(|i| {
                         config.nodes[if i < index { i } else { i + 1 }].clone()
                     }),
                 };
                 if let Some(failed) = &status.failed_replacement {
-                    retiring_idle = Some(Box::new(kuberic_fm::IdleRetirement {
+                    let idle = kuberic_fm::IdleRetirement {
                         exit: kuberic_fm::PairTermination {
                             deployment: config.deployment.clone(),
                             partition: config.partition.clone(),
@@ -137,10 +130,26 @@ pub fn restart_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
                         },
                         assignment,
                         before: projection.clone(),
-                    }));
+                    };
+                    if failed.vacated && intent.is_none() {
+                        pending_build =
+                            Some(Box::new(idle.retry_assignment(config.nodes[index].clone())));
+                    }
+                    idle_retirement = Some(Box::new(idle));
                 } else {
                     pending_build = Some(Box::new(assignment));
                 }
+            }
+            if let Some(AcceptedIntent::AdmitRepair {
+                configuration_epoch,
+            }) = intent
+            {
+                // T describes the only acceptable native result. Keep the original
+                // projection intact until the Primary actually replays that result.
+                expected.configuration_epoch = *configuration_epoch;
+                expected
+                    .members
+                    .insert(repair.node_id.clone(), successor.clone());
             }
             None
         }
@@ -201,7 +210,7 @@ pub fn restart_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
         _ => (None, None),
     };
     let recovery = kuberic_fm::Recovery {
-        retiring_idle,
+        idle_retirement,
         pending_build,
         pending_removal,
         pending_admission,
@@ -685,7 +694,7 @@ fn validate_pairs(
         let idle = &failed.binding.pair;
         let successor = successor_of(&authority.owner, &cohort.allocation.fm);
         let retained = successor && !failed.vacated && !rebound;
-        let recovering = retained
+        let recovering = (retained || (successor && failed.vacated && rebound))
             && matches!(
                 status.phase,
                 crate::ControllerPhase::Configuring | crate::ControllerPhase::Recovering

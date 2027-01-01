@@ -319,7 +319,7 @@ pub(crate) fn plan(observation: &Observation, settings: &Settings) -> Result<Opt
                 status,
                 terminated,
             )?;
-            if let Some(idle) = &replay.retiring_idle {
+            if let Some(idle) = replay.retiring_idle() {
                 let mut expected = idle.before.clone();
                 expected
                     .repair

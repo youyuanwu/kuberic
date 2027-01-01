@@ -106,6 +106,8 @@ pub enum IdleRestart {
     None,
     PendingRemoval,
     Removed,
+    Build,
+    Admission,
     Admitted,
 }
 
@@ -164,7 +166,26 @@ impl Scenario {
     }
 
     fn replays_build(self) -> bool {
-        matches!(self, Self::BuildFmRestart | Self::LostBuildReplyFmRestart)
+        matches!(
+            self,
+            Self::BuildFmRestart
+                | Self::LostBuildReplyFmRestart
+                | Self::RetryIdle {
+                    restart: IdleRestart::Build,
+                    ..
+                }
+        )
+    }
+
+    fn replays_admission(self) -> bool {
+        matches!(
+            self,
+            Self::AdmissionFmRestart
+                | Self::RetryIdle {
+                    restart: IdleRestart::Admission,
+                    ..
+                }
+        )
     }
 
     fn lost_configuration(self) -> Option<ConfigurationCut> {
@@ -175,17 +196,17 @@ impl Scenario {
     }
 
     fn holds_repair_commit(self) -> bool {
-        matches!(
-            self,
-            Self::PendingRemovalFmRestart
-                | Self::RetryIdle {
-                    restart: IdleRestart::PendingRemoval,
-                    ..
-                }
-                | Self::PendingPromotionFmRestart
-                | Self::BuildFmRestart
-                | Self::AdmissionFmRestart
-        )
+        self.replays_admission()
+            || matches!(
+                self,
+                Self::PendingRemovalFmRestart
+                    | Self::RetryIdle {
+                        restart: IdleRestart::PendingRemoval | IdleRestart::Build,
+                        ..
+                    }
+                    | Self::PendingPromotionFmRestart
+                    | Self::BuildFmRestart
+            )
     }
 
     fn held_copy_slots(self) -> Option<(usize, usize)> {
@@ -290,6 +311,14 @@ impl Scenario {
                 restart: IdleRestart::Removed,
                 ..
             } => "removed-idle-fm-restart",
+            Self::RetryIdle {
+                restart: IdleRestart::Build,
+                ..
+            } => "retry-build-fm-restart",
+            Self::RetryIdle {
+                restart: IdleRestart::Admission,
+                ..
+            } => "retry-admission-fm-restart",
             Self::RetryIdle { .. } => "retry-idle",
             Self::HealthyFmRestart => "healthy-fm-restart",
             Self::RepairedFmRestart => "repaired-fm-restart",
