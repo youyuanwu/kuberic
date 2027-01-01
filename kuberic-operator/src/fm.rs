@@ -149,7 +149,6 @@ impl ReservedListener {
 /// join this owner; dropping an observer is not a physical cleanup receipt.
 #[must_use]
 pub struct ProcessFm {
-    resume_activation: kuberic_fm::ActivationRecovery,
     admission: BackendAdmission,
     session: Mutex<Option<Session>>,
     listener: Mutex<Option<ReservedListener>>,
@@ -166,21 +165,12 @@ impl Default for ProcessFm {
 impl ProcessFm {
     pub fn new() -> Self {
         Self {
-            resume_activation: Default::default(),
             admission: BackendAdmission::default(),
             session: Mutex::new(None),
             listener: Mutex::new(None),
             holder_id: uuid::Uuid::new_v4(),
             notify: std::sync::Arc::new(|| Ok(())),
         }
-    }
-
-    pub(crate) fn with_activation_restart(
-        mut self,
-        policy: kuberic_fm::ActivationRecovery,
-    ) -> Self {
-        self.resume_activation = policy;
-        self
     }
 
     pub fn with_listener(listener: impl Into<ListenerBinding>) -> Self {
@@ -275,9 +265,7 @@ impl FmApi for ProcessFm {
         let mut guard = self.session.lock().await;
         let session = guard.as_mut().context("missing pair session")?;
         ensure!(
-            cohort.allocation.spec.disposable_pairs
-                && &session.cohort == cohort
-                && session.failure.is_none(),
+            &session.cohort == cohort && session.failure.is_none(),
             "foreign pair session"
         );
         // Work can reach the permit barrier after the event was queued but
@@ -695,13 +683,8 @@ impl ProcessFm {
             },
             requests,
             kuberic_fm::NativeControl {
-                resume_activation: self.resume_activation,
                 recovery,
-                pair_events: cohort
-                    .allocation
-                    .spec
-                    .disposable_pairs
-                    .then_some(pair_events),
+                pair_events: Some(pair_events),
                 work,
                 notify: notify.clone(),
             },

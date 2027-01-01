@@ -128,68 +128,6 @@ fn healthy_replay_reproduces_first_pair_readmission_after_either_role_is_lost() 
         let mut interrupted = recovery.clone();
         interrupted.pending_admission = Some(Box::new(pending));
         assert_eq!(interrupted.replay(&config, &members).unwrap(), original);
-        let activation = FailoverUnitInfo {
-            unit: original.configuration.unit.clone(),
-            intermediate: original.configuration.unit.current,
-            service: original.configuration.service.clone(),
-            report_from_primary: true,
-            replicas: ObjectArray(
-                original
-                    .configuration
-                    .replicas
-                    .0
-                    .iter()
-                    .map(|r| ReplicaInfo {
-                        description: r.clone(),
-                        intermediate_role: r.current_role,
-                    })
-                    .collect(),
-            ),
-            local_deleted: false,
-        };
-        let primary = admission.node;
-        let promoted = victim == config.primary_index().unwrap();
-        let policy = kuberic_fm::ActivationRecovery {
-            original: !promoted,
-            promoted,
-        };
-        let wrong_role = kuberic_fm::ActivationRecovery {
-            original: promoted,
-            promoted: !promoted,
-        };
-        assert!(recovery
-            .validate_activation(&config, primary, &activation, &original, policy)
-            .is_err());
-        assert!(interrupted
-            .validate_activation(&config, primary, &activation, &original, Default::default())
-            .is_err());
-        assert!(interrupted
-            .validate_activation(&config, primary, &activation, &original, wrong_role)
-            .is_err());
-        interrupted
-            .validate_activation(&config, primary, &activation, &original, policy)
-            .unwrap();
-        assert!(interrupted
-            .validate_activation(&config, victim, &activation, &original, policy)
-            .is_err());
-        for fault in 0..10 {
-            let mut bad = activation.clone();
-            match fault {
-                0 => bad.unit.previous.configuration -= 1,
-                1 => bad.intermediate.configuration -= 1,
-                2 => bad.replicas.0[2].intermediate_role = NativeReplicaRole::Idle,
-                3 => bad.replicas.0[2].description.previous_role = NativeReplicaRole::Secondary,
-                4 => bad.replicas.0[2].description.node.instance -= 1,
-                5 => bad.report_from_primary = false,
-                6 => bad.local_deleted = true,
-                7 => bad.replicas.0[1].description.state = NativeReplicaState::InBuild,
-                8 => bad.replicas.0[2].description.replication_endpoint.push('x'),
-                _ => bad.replicas.0[0].description.service_endpoint.push('x'),
-            }
-            assert!(interrupted
-                .validate_activation(&config, primary, &bad, &original, policy)
-                .is_err());
-        }
         assert!(interrupted.replay(&config, &survivors.replicas.0).is_err());
         let mut idle = members.clone();
         idle.iter_mut()

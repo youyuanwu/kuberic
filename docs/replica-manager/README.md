@@ -1,8 +1,7 @@
 # Replica management without a persistent RA store
 
-**Experimental profile with local and KinD qualification.** This is an alternative to the
-[original-Node restart design](../operator-restart-design.md), not a change
-to [current support](../../README.md#current-scope). The first target is one
+**KubericSet runtime with local and KinD qualification.** See
+[current support](../../README.md#current-scope). The target is one
 volatile Service Fabric (SF) partition, three replicas, a write quorum of two,
 and one confirmed replica failure from stable membership.
 
@@ -13,7 +12,7 @@ The [local controller journey](implementation-plan.md#local-controller-prototype
 uses the production reconciler with a mock API and real child processes.
 The [deployed journey](../../kuberic-kind-tests/README.md#disposable-pair-qualification)
 uses real Pod termination, Node API access, address changes and Service
-routing. The deployed operator defaults to fixed Nodes.
+routing. Deployed Nodes use logical FM routing and start empty on replacement.
 
 **Reconstruct the assignment, not the lost agent.** Kubernetes remembers
 which configuration the Failover Manager (FM) accepted. A surviving
@@ -61,7 +60,7 @@ adds real-cluster qualification for behavior the local fixtures cannot prove.
 | How will the Kuberic Node drive native dispatch? | [API and migration guide](fube-node-api.md) |
 | Which fube APIs are available and what remains to qualify? | [Compatibility audit and migration gates](fube-node-compatibility.md) |
 | What does logical FM recovery still need after a Pod exits? | [R10 recovery contract and Kuberic integration](fm-handover.md) |
-| Can a failed replacement be replaced before admission? | [Opt-in failed Idle retirement and reallocation](failed-idle-retirement.md) |
+| Can a failed replacement be replaced before admission? | [Failed Idle retirement and reallocation](failed-idle-retirement.md) |
 | Can a new RA reconstruct its state from the CRD? | [RA field inventory, cold start and replacement](reconstruction.md) |
 | What if the FM or coordinating RA dies during a transition? | [Reconfiguration and recovery](reconfiguration.md) |
 | What would demonstrate that this works? | [Failure scenarios and adoption gates](validation.md) |
@@ -72,8 +71,8 @@ adds real-cluster qualification for behavior the local fixtures cannot prove.
   operator commits its decisions. A candidate recommendation from an RA
   is evidence for another FM decision, not permission to change membership.
 - **Kuberic Node** observes the parent, authorizes routes and supervises
-  the pair. Both Node lifetimes use fube's [ControlledNode](fube-replica-host.md)
-  for native dispatch.
+  the pair. Kubernetes uses fube's [LogicalNode](fm-handover.md) for
+  native dispatch. Standalone processes use configured links.
 - **Fube RA** continues to run the [swap](../../fube/crates/libs/fube-ra/src/swap.rs)
   and [membership](../../fube/crates/libs/fube-ra/src/reconfiguration.rs)
   state machines. Keep peer progress queries, history comparison,

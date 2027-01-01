@@ -50,7 +50,7 @@ async fn run(config: Config, pair_events: bool) -> Result<kuberic_node::Outcome>
         let client = kube::Client::try_from(api).map_err(|error| error.to_string())?;
         kuberic_node::observer::run_host(config, client, stop()).await
     } else {
-        kuberic_node::run(config, stop(), None).await
+        kuberic_node::run(config, stop()).await
     }
 }
 

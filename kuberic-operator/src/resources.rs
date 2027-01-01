@@ -107,9 +107,7 @@ pub(crate) fn config_map_name(set: &KubericSet, node: usize, base: &str) -> Resu
     let Some(binding) = status.bindings.as_ref().and_then(|b| b.get(node)) else {
         return Ok(base.into());
     };
-    let Some(pair) = &binding.pair else {
-        return Ok(base.into());
-    };
+    let pair = &binding.pair;
     let instance = if status.vacated_binding() == Some(binding) {
         pair.node_instance
             .checked_add(1)
@@ -243,13 +241,9 @@ pub(crate) fn matches_config(map: &ConfigMap, cohort: &FrozenCohort, index: usiz
     else {
         return Ok(false);
     };
-    let expected = runner_config(cohort, index)?;
-    if cohort.allocation.spec.disposable_pairs {
-        // A survivor's immutable launch map predates any live peer updates.
-        let launched: kuberic_node::Config = serde_json::from_str(json)?;
-        return Ok(map.immutable == Some(true) && launch_matches(&launched, cohort, index)?);
-    }
-    Ok(map.immutable == Some(true) && *json == serde_json::to_string(&expected)?)
+    // A survivor's immutable launch map predates any live peer updates.
+    let launched: kuberic_node::Config = serde_json::from_str(json)?;
+    Ok(map.immutable == Some(true) && launch_matches(&launched, cohort, index)?)
 }
 
 pub fn launch_matches(
@@ -275,16 +269,10 @@ pub fn launch_matches(
         .zip(&original.bindings)
         .all(|(now, old)| {
             now == old
-                || now
-                    .pair
-                    .as_ref()
-                    .zip(old.pair.as_ref())
-                    .is_some_and(|(next, prev)| {
-                        next.node_instance > prev.node_instance
-                            && next.replica.replica_id > prev.replica.replica_id
-                            && next.replica.replica_instance > prev.replica.replica_instance
-                            && now.pod_uid != old.pod_uid
-                            && now.config_map_uid != old.config_map_uid
-                    })
+                || (now.pair.node_instance > old.pair.node_instance
+                    && now.pair.replica.replica_id > old.pair.replica.replica_id
+                    && now.pair.replica.replica_instance > old.pair.replica.replica_instance
+                    && now.pod_uid != old.pod_uid
+                    && now.config_map_uid != old.config_map_uid)
         }))
 }

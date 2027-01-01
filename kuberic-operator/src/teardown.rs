@@ -448,8 +448,7 @@ pub(crate) fn evaluate(observation: &Observation, settings: &Settings) -> Result
             Phase::AwaitingNodeShutdown | Phase::Stopped => {
                 ensure!(
                     report.status.deleted_nodes == original_nodes.len()
-                        && (!cohort.allocation.spec.disposable_pairs
-                            || teardown.native_deleted == original_nodes),
+                        && teardown.native_deleted == original_nodes,
                     "native deletion completion omitted original replicas"
                 );
                 Ok(Plan::AdvanceTeardown(TeardownStage::Pods))

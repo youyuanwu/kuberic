@@ -100,7 +100,6 @@ async fn recovery_round(last_holder: &str) {
         tokio::sync::mpsc::channel(1).1,
         kuberic_fm::NativeControl {
             recovery: Some((recovery.clone(), scope("holder"))),
-            resume_activation: Default::default(),
             pair_events: Some(tokio::sync::mpsc::channel(1).1),
             work: tokio::sync::mpsc::channel(1).0,
             notify: std::sync::Arc::new(|| Ok(())),

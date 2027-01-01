@@ -67,15 +67,14 @@ cargo test --locked -p kuberic-tests --test reconciliation --test wire --test pr
 ## Local controller prototype
 
 The [Phase 4a journeys](../../kuberic-tests/tests/processes/controller.rs)
-opt fresh sets into `spec.disposablePairs: true`. The production reconciler
+use ordinary KubericSets. The production reconciler
 requires a process backend capable of verifying pair exit and delivering
 replacement assignments. In this harness the [local supervisor](../../kuberic-tests/src/process/controller.rs)
-provides this evidence. `PodProcesses` requires a separate operator opt-in;
-the spec field alone cannot authorize replacement on a cluster.
+provides this evidence. On a cluster `PodProcesses` checks kubelet observations.
 
 The FM submits loss and allocation decisions through the same retained
 native-work channel as configuration completions. The reconciler commits
-the [version 2 bindings and retirement](authority.md#local-version-2-records)
+the [pair bindings and retirement](authority.md#pair-authority-records)
 before dependent effects. The replacement gets a fresh Pod UID, ConfigMap UID
 and runtime directory at the **same name and loopback IP**. No restart
 adoption is implied.
@@ -87,7 +86,7 @@ cargo test --locked -p kuberic-tests --test processes controller::disposable_pai
 ## Deployed prototype
 
 The [Phase 4b journey](../../kuberic-kind-tests/README.md#disposable-pair-qualification)
-adds `--experimental-disposable-pairs` to the isolated operator Deployment.
+uses the unmodified operator arguments and sample spec.
 The supervisor writes a distinct failure message on unexpected host exit.
 The process backend cross-checks it against the kubelet's termination record
 and the previously observed running container. Survivors use scoped watches
@@ -115,11 +114,9 @@ not node isolation or loss of the supervisor itself.
 - Keep Hosting, RAP IPC, RA orchestration and the replicator. The operator
   remains the sole durable authority writer. No per-replica CRD, PVC or
   persisted RA journal. Disposable runtime directories are allowed.
-- Gate the new lifetime model explicitly for fresh deployments. Preserve
-  the existing fixed-Node profile and its tests during development. Do not
-  silently reinterpret version 1 bindings or mix the two repair policies
-  in one deployment. Retire the old policy only after a separate parity
-  decision.
+- Use disposable pairs and logical FM routing on Kubernetes. Only the
+  standalone protocol harness exercises fixed Nodes and configured links.
+  Reject incompatible parent authority rather than adopting it.
 
 **Accept reduced availability, not weaker correctness.** Block on unverified
 termination, insufficient history, ambiguous completion or another failure
@@ -232,30 +229,21 @@ replays the exact successful `AddReplica` after the old FM lost its result
 and before `admitRepair` was committed. [Completed admission with pending
 status](reconfiguration.md#completed-admission-with-pending-status) supports
 the first bound successor when all three native participants have completed
-T but its final status write was interrupted. Separate
-[activation opt-ins](reconfiguration.md#interrupted-secondary-activation)
-support the first replacement while the original or promoted Primary lacks
-only its activation reply. Other intermediate stages, candidate redirection,
+T but its final status write was interrupted. [Activation](reconfiguration.md#interrupted-secondary-activation)
+must complete on the original peers before inventory. Candidate redirection,
 multiple repairs, switchover and teardown remain unsupported.
 
 ### Remaining recovery blockers
 
-The following cases **block safely** on configured links. They do not all
-need the same fix. Keep the refusal cases as negative controls.
+The remaining gaps include takeover across multiple repairs and
+interruption of failed Idle retirement.
 
 [The R10 recovery contract](fm-handover.md#r10-recovery-contract) provides typed bindings,
 membership-aware replay, fenced replacement and attach-first startup.
 Both configured lifetimes now use [typed FM operations](../../kuberic-fm/src/operations.rs).
-The opt-in [logical host](../../kuberic-node/src/logical.rs) uses the same
-[readiness and LFUM barrier](fm-handover.md#configured-recovery-barrier).
+The deployed [logical host](../../kuberic-node/src/logical.rs) uses the same
+[readiness and LFUM barrier](fm-handover.md#recovery-barrier).
 Keep the [acceptance order](fm-handover.md#acceptance-order) for extending coverage.
-
-| Interruption | What prevents recovery | Required before enabling continuation |
-|---|---|---|
-| [Copy finishes after FM loss](validation.md#unsent-build-reply-at-handover) | The Primary cannot dial until the unsent reply drains. | Exercise logical replay with a freshly rebound peer, three consistent inventory views, one copy and one admission. |
-| Final `End` callback during [removal](reconfiguration.md#late-secondary-removal-with-an-unsent-reply), [promotion](reconfiguration.md#late-promotion-with-an-unsent-reply) or [admission](reconfiguration.md#late-admission-with-an-unsent-reply) | Handover was already refused when the final reply became available. Direct writes can commit despite disabled routing. | Bound the wait and revalidate the same owner, intent and bindings. Require [native completion and exact replay](validation.md#unsent-configuration-reply-at-handover) and preserve all acknowledged writes. |
-| Promotion during [role change](reconfiguration.md#unfinished-primary-role-change), [catch-up](reconfiguration.md#interrupted-promotion-catch-up) or [peer exchange](reconfiguration.md#missing-promotion-peer-replies) | The configured profile stops peer traffic. | [Logical KinD journeys](../../kuberic-kind-tests/README.md#logical-promotion-recovery) require both survivors to complete the original swap before changing generation. |
-| [Replacement fails before admission](reconfiguration.md#replacement-loss-during-copy) | Physical exit alone cannot retire the Primary's Idle. | [`retryFailedIdle`](failed-idle-retirement.md#kuberic-follow-up-after-upstream-qualification) requires the original logical FM to accept native removal and separately commit one more fresh allocation. |
 
 The [unequal-progress experiment](validation.md#required-variant-responsive-survivors-with-unequal-progress)
 is a separate fixture gap: withholding a `GetLSNReply` does not produce
@@ -263,36 +251,17 @@ two responsive voters with different progress. Do not treat it as an RA defect.
 
 **Host-side reply retirement remains unsupported.** The
 [review](validation.md#reply-retirement-review) separates a matching
-native result from proof of delivery ownership. `offline_reply` records
-local observations only. `ControlledNode` tracks attempts and buffered
-receipts but does not establish the originating session of delayed RA
-results. Do not discard or retarget the queue.
+native result from proof of delivery ownership. Never discard or retarget
+a result in the host. Only the logical owner can supersede an eligible
+unsubmitted reply after a matching applied retry.
 
 ### Qualified dispatch and replay
 
-**Configured-link dispatch.** Both Node lifetimes use `ControlledNode`.
-The [compatibility audit](fube-node-compatibility.md) maps the current
-host to the merged APIs and identifies the downstream acceptance gate.
-The [dispatch decisions](fube-replica-host.md#dispatch-decisions) are
-settled for configured links. Follow the [migration sequence](fube-replica-host.md#migration-and-acceptance)
-and [API guide](fube-node-api.md). Qualify the existing three-Node
-recovery and refusal cases before extending them.
-
-**Lost build replies.** As in [native FM retry](fube-replica-host.md#native-sf-semantics-come-first),
-the successor can regenerate `AddReplica` when the first reply was written
-but never processed. [KinD](../../kuberic-kind-tests/README.md#restart-after-build-completion)
-checks that this replay does not repeat copy. It separately covers a
-reply processed before the admission intent commits. Neither case needs
-a `fube-ra` change.
-An [unsent reply](validation.md#unsent-build-reply-at-handover) still
-blocks the configured transport. Exact replay does not authorize retirement.
-
-**Lost configuration replies.** After a [completed write](reconfiguration.md#configuration-reply-written-but-not-processed),
-the successor can replay the retained removal, promotion or admission
-even if the original FM never read the reply. This requires a completed
-native configuration and a drained owner. It does not extend to an
-[unsent result](validation.md#unsent-configuration-reply-at-handover)
-or permit takeover while `End` is still in progress.
+Kubernetes Nodes attach `LogicalNode` and standalone processes attach
+`ControlledNode`. Both use a single dispatcher. See the
+[integration guide](fube-node-api.md) and [KinD coverage](../../kuberic-kind-tests/README.md#logical-fm-recovery).
+An applied retry must match the exact accepted request. Inventory alone,
+a local write or an observed reply count cannot authorize completion.
 
 ## Later phases
 
@@ -339,7 +308,7 @@ cargo test --locked -p kuberic-tests --test reconciliation --test wire
 cargo test --locked -p kuberic-tests --test processes
 
 # Local: authority, access, controller and teardown
-cargo test --locked -p kuberic-tests --test schema --test node_authority --test node_access
+cargo test --locked -p kuberic-tests --test schema --test node_access
 cargo test --locked -p kuberic-tests --test controller --test operator --test teardown
 
 # Phase 4b only: after the owned-cluster setup in kuberic-kind-tests/README.md

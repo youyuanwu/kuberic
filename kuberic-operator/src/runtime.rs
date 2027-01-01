@@ -49,7 +49,6 @@ struct Owner {
 pub struct Operator {
     healthy_restart: bool,
     repair_restart: RepairRecoveryPolicy,
-    disposable_pairs: bool,
     client: Client,
     config: Config,
     owners: Mutex<BTreeMap<String, Arc<Owner>>>,
@@ -66,7 +65,6 @@ pub(crate) struct RepairRecoveryPolicy {
     pending_promotion: bool,
     build: bool,
     admission: bool,
-    activation: kuberic_fm::ActivationRecovery,
 }
 
 impl RepairRecoveryPolicy {
@@ -110,7 +108,6 @@ impl Operator {
         );
         let (native_events, native_receiver) = mpsc::unbounded_channel();
         Ok(Self {
-            disposable_pairs: false,
             healthy_restart: false,
             repair_restart: RepairRecoveryPolicy::default(),
             client,
@@ -120,11 +117,6 @@ impl Operator {
             native_events,
             native_receiver: Mutex::new(Some(native_receiver)),
         })
-    }
-
-    pub fn with_disposable_pairs(mut self) -> Self {
-        self.disposable_pairs = true;
-        self
     }
 
     pub fn with_healthy_restart(mut self) -> Self {
@@ -157,16 +149,6 @@ impl Operator {
         self
     }
 
-    pub fn with_activation_restart(mut self) -> Self {
-        self.repair_restart.activation.original = true;
-        self.with_admission_restart()
-    }
-
-    pub fn with_promoted_activation_restart(mut self) -> Self {
-        self.repair_restart.activation.promoted = true;
-        self.with_admission_restart()
-    }
-
     pub fn with_build_restart(mut self) -> Self {
         self.repair_restart.build = true;
         self
@@ -191,24 +173,18 @@ impl Operator {
         let listener = TcpListener::bind(SocketAddrV4::new(self.config.advertise_ip, 0)).await?;
         let events = self.native_events.clone();
         let object = ObjectRef::<KubericSet>::new(&set.name_any()).within(&self.config.namespace);
-        let fm = Arc::new(
-            ProcessFm::with_discovery_listener_owner(listener, self.holder_id, move || {
+        let fm = Arc::new(ProcessFm::with_discovery_listener_owner(
+            listener,
+            self.holder_id,
+            move || {
                 events
                     .send(object.clone())
                     .context("operator native event queue closed")
-            })
-            .with_activation_restart(self.repair_restart.activation),
-        );
-        let processes = PodProcesses::new(self.client.clone(), &self.config.namespace);
-        let mut processes = if self.disposable_pairs && set.spec.disposable_pairs {
-            processes.with_disposable_pairs()
-        } else {
-            processes
-        };
+            },
+        ));
+        let mut processes = PodProcesses::new(self.client.clone(), &self.config.namespace);
         let recovery = set.status.as_ref().filter(|s| {
             self.healthy_restart
-                && self.disposable_pairs
-                && set.spec.disposable_pairs
                 && s.native_authority
                     .as_ref()
                     .zip(s.allocation.as_ref())

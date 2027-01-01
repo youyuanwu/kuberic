@@ -364,7 +364,7 @@ pub(super) mod tests {
             config.minimum = minimum;
             config.peers.resize(peers, baseline.peers[0].clone());
             config.run_directory = root.path().join("not-acquired");
-            let error = crate::run(config.clone(), std::future::pending(), None)
+            let error = crate::run(config.clone(), std::future::pending())
                 .await
                 .unwrap_err();
             assert!(error.contains("original three-Node"), "{error}");

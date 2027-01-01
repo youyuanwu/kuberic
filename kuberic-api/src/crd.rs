@@ -46,12 +46,6 @@ impl ServiceTemplate {
 )]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct KubericSetSpec {
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub disposable_pairs: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub logical_fm: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub retry_failed_idle: bool,
     #[schemars(range(min = 3, max = 3))]
     pub replicas: u32,
     pub image: String,
@@ -60,18 +54,6 @@ pub struct KubericSetSpec {
     pub service: ServiceTemplate,
     #[serde(default)]
     pub parameters: BTreeMap<String, String>,
-}
-
-impl KubericSetSpec {
-    pub(crate) fn authority_version(&self) -> u32 {
-        if self.retry_failed_idle {
-            3
-        } else if self.disposable_pairs {
-            2
-        } else {
-            1
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -170,8 +152,7 @@ pub struct Binding {
     pub config_map_uid: String,
     pub ip: String,
     pub control_port: u16,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pair: Option<PairIdentity>,
+    pub pair: PairIdentity,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -267,25 +248,13 @@ impl FrozenCohort {
 
     pub fn fm_config(&self) -> Result<kuberic_fm::Config> {
         ensure!(
-            !self.allocation.spec.retry_failed_idle || self.allocation.spec.logical_fm,
-            "retryFailedIdle requires logical FM"
-        );
-        ensure!(
-            !self.allocation.spec.logical_fm || self.allocation.spec.disposable_pairs,
-            "logical FM requires disposable pairs"
-        );
-        ensure!(
             self.bindings.len() == 3 && self.allocation.nodes.len() == 3,
             "incomplete frozen cohort"
         );
         let allocation = &self.allocation;
         let config = kuberic_fm::Config {
-            retry_failed_idle: allocation.spec.retry_failed_idle,
-            schema_version: if allocation.spec.disposable_pairs {
-                2
-            } else {
-                1
-            },
+            retry_failed_idle: true,
+            schema_version: kuberic_fm::Lifetime::DisposablePair as u32,
             deployment: allocation.deployment.clone(),
             fm: allocation.fm.native()?,
             nodes: allocation
@@ -293,19 +262,15 @@ impl FrozenCohort {
                 .iter()
                 .zip(&self.bindings)
                 .map(|(node, binding)| {
-                    let pair = binding.pair.as_ref();
-                    ensure!(
-                        pair.is_some() == allocation.spec.disposable_pairs,
-                        "binding lifetime changed"
-                    );
+                    let pair = &binding.pair;
                     Ok(kuberic_fm::Placement {
                         identity: kuberic_fm::Identity {
                             id: node.node_id.clone(),
-                            instance: pair.map_or(1, |pair| pair.node_instance),
+                            instance: pair.node_instance,
                         },
                         address: SocketAddrV4::new(binding.ip.parse()?, binding.control_port),
-                        replica_id: pair.map_or(node.replica_id, |pair| pair.replica.replica_id),
-                        replica_instance: pair.map_or(1, |pair| pair.replica.replica_instance),
+                        replica_id: pair.replica.replica_id,
+                        replica_instance: pair.replica.replica_instance,
                     })
                 })
                 .collect::<Result<Vec<_>>>()?,
@@ -477,12 +442,11 @@ pub struct NativeRepairIntent {
     pub node_id: String,
     pub predecessor: NativePredecessor,
     pub successor: Option<NativeReplicaIdentity>,
-    pub predecessor_deleted: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct NativeAuthorityV1 {
+pub struct NativeAuthority {
     pub schema_version: u32,
     pub owner: NativeOwner,
     pub members: BTreeMap<String, NativeReplicaIdentity>,
@@ -490,10 +454,12 @@ pub struct NativeAuthorityV1 {
     pub repair: Option<NativeRepairIntent>,
 }
 
-impl NativeAuthorityV1 {
+impl NativeAuthority {
+    pub const VERSION: u32 = 3;
+
     pub fn initial(holder_id: String, allocation: &Allocation) -> Self {
         Self {
-            schema_version: allocation.spec.authority_version(),
+            schema_version: Self::VERSION,
             owner: NativeOwner {
                 holder_id,
                 instance: allocation.fm.instance,
@@ -542,7 +508,6 @@ impl NativeAuthorityV1 {
                 configuration_epoch: repair.predecessor.configuration_epoch,
             },
             successor: repair.successor.as_ref().map(Into::into),
-            predecessor_deleted: repair.predecessor_deleted,
         });
     }
 }
@@ -584,7 +549,7 @@ pub struct KubericSetStatus {
     #[serde(default)]
     pub teardown: Option<Teardown>,
     #[serde(default)]
-    pub native_authority: Option<NativeAuthorityV1>,
+    pub native_authority: Option<NativeAuthority>,
 }
 
 impl KubericSetStatus {

@@ -16,7 +16,6 @@ use crate::{
 #[derive(Clone, Debug)]
 pub struct Observation {
     pub pair_exit: Option<crate::PairExit>,
-    pub supports_pairs: bool,
     pub set: KubericSet,
     pub pods: Vec<Option<Pod>>,
     pub config_maps: Vec<Option<ConfigMap>>,
@@ -175,10 +174,6 @@ pub(crate) fn validate_allocation(
             "resource spec/generation or native FM authority changed; replacement and rolling upgrade are unsupported"
         );
     }
-    ensure!(
-        !allocation.spec.logical_fm || allocation.spec.disposable_pairs,
-        "logical FM requires disposable pairs"
-    );
     ensure!(
         allocation.spec.replicas == 3
             && !allocation.spec.image.is_empty()
@@ -385,10 +380,6 @@ pub fn evaluate(observation: &Observation, settings: &Settings) -> Plan {
 fn evaluate_inner(observation: &Observation, settings: &Settings) -> Result<Plan> {
     let set = &observation.set;
     ensure!(
-        !set.spec.disposable_pairs || observation.supports_pairs,
-        "disposable pairs require a qualified process owner"
-    );
-    ensure!(
         observation.pods.len() == 3 && observation.config_maps.len() == 3,
         "incomplete resource observation"
     );
@@ -489,10 +480,7 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
     );
     let status = set.status.as_ref().context("missing accepted status")?;
     let cohort = status.cohort();
-    let recovery = if observation.fm.is_none()
-        && authority.projection().completed.is_some()
-        && allocation.spec.disposable_pairs
-    {
+    let recovery = if observation.fm.is_none() && authority.projection().completed.is_some() {
         Some(kuberic_api::restart_recovery(set)?)
     } else {
         None
@@ -972,8 +960,7 @@ pub(crate) fn native_work_plan(observation: &Observation) -> Result<Option<Plan>
     );
     let authority = AuthorityView::new(&observation.set)?;
     #[cfg(feature = "kind-faults")]
-    if observation.set.spec.retry_failed_idle
-        && observation.pair_exit.is_none()
+    if observation.pair_exit.is_none()
         && proposal.supersedable_idle_work()
         && proposal.before().repair.as_ref().is_some_and(|r| {
             r.idle_removed.is_none() && r.predecessor.configuration_epoch == 0x1_0000_0002

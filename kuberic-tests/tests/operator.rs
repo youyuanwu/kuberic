@@ -229,61 +229,17 @@ async fn missing_cleanup_retention_after_publication_blocks_without_reinstalling
 }
 
 #[tokio::test]
-async fn logical_fm_requires_a_fresh_disposable_pair_allocation() {
+async fn ordinary_set_allocates_logical_pairs_with_idle_recovery() {
     let fixture = Fixture::new().await;
-    let mut set = fixture.set().await;
-    set.spec.logical_fm = true;
-    Api::<KubericSet>::namespaced(fixture.client.clone(), NAMESPACE)
-        .replace(NAME, &PostParams::default(), &set)
-        .await
-        .unwrap();
-    let outcome = fixture.controller.reconcile(NAME).await.unwrap();
-    assert!(outcome
-        .blocked
-        .unwrap()
-        .contains("logical FM requires disposable pairs"));
-    assert!(fixture.fm.allocation().await.unwrap().is_none());
-    assert!(fixture.pods().await.is_empty());
-}
-
-#[tokio::test]
-async fn deployed_process_backend_cannot_enable_local_pair_recovery() {
-    let fixture = Fixture::new().await;
-    let mut set = fixture.set().await;
-    set.spec.disposable_pairs = true;
-    Api::<KubericSet>::namespaced(fixture.client.clone(), NAMESPACE)
-        .replace(NAME, &PostParams::default(), &set)
-        .await
-        .unwrap();
-    let controller = Reconciler::new(
-        fixture.client.clone(),
-        support::settings(),
-        fixture.fm.clone(),
-        Arc::new(PodProcesses::new(fixture.client.clone(), NAMESPACE)),
-    )
-    .unwrap();
-    let outcome = controller.reconcile(NAME).await.unwrap();
-    assert!(outcome.blocked.unwrap().contains("qualified process owner"));
-    assert!(fixture.fm.allocation().await.unwrap().is_none());
-    assert!(fixture.pods().await.is_empty());
-}
-
-#[tokio::test]
-async fn failed_idle_retry_requires_logical_fm_before_allocation() {
-    let fixture = Fixture::new().await;
-    let mut set = fixture.set().await;
-    set.spec.disposable_pairs = true;
-    set.spec.retry_failed_idle = true;
-    Api::<KubericSet>::namespaced(fixture.client.clone(), NAMESPACE)
-        .replace(NAME, &PostParams::default(), &set)
-        .await
-        .unwrap();
-    let outcome = fixture.controller.reconcile(NAME).await.unwrap();
-    assert!(outcome
-        .blocked
-        .unwrap()
-        .contains("retryFailedIdle requires logical FM"));
-    assert!(fixture.fm.allocation().await.unwrap().is_none());
+    fixture.serving().await;
+    let status = fixture.set().await.status.unwrap();
+    let cohort = status.cohort().unwrap();
+    assert!(cohort
+        .bindings
+        .iter()
+        .all(|binding| binding.pair.node_instance == 1));
+    assert!(cohort.fm_config().unwrap().retry_failed_idle);
+    assert_eq!(status.native_authority.unwrap().schema_version, 3);
 }
 
 #[tokio::test]
@@ -296,15 +252,7 @@ async fn idle_retirement_with_status_retries() {
     use kuberic_operator::{evaluate, PairExit, Plan};
 
     let fixture = Fixture::new().await;
-    let sets = Api::<KubericSet>::namespaced(fixture.client.clone(), NAMESPACE);
     let pods = Api::<Pod>::namespaced(fixture.client.clone(), NAMESPACE);
-    let mut set = fixture.set().await;
-    set.spec.disposable_pairs = true;
-    set.spec.logical_fm = true;
-    set.spec.retry_failed_idle = true;
-    sets.replace(NAME, &PostParams::default(), &set)
-        .await
-        .unwrap();
     fixture.serving().await;
     let exit = |cohort: &kuberic_operator::FrozenCohort, id: &str| PairExit {
         pod_uid: cohort.bindings[0].pod_uid.clone(),
@@ -451,17 +399,7 @@ async fn idle_retirement_with_status_retries() {
 async fn disposable_pair_requires_matching_running_container_and_abnormal_report() {
     let fixture = Fixture::new().await;
     fixture.serving().await;
-    let mut cohort = fixture.set().await.status.unwrap().cohort().unwrap();
-    cohort.allocation.spec.disposable_pairs = true;
-    for (binding, node) in cohort.bindings.iter_mut().zip(&cohort.allocation.nodes) {
-        binding.pair = Some(kuberic_operator::PairIdentity {
-            node_instance: 1,
-            replica: kuberic_operator::NativeReplicaIdentity {
-                replica_id: node.replica_id,
-                replica_instance: 1,
-            },
-        });
-    }
+    let cohort = fixture.set().await.status.unwrap().cohort().unwrap();
     let pods: Api<Pod> = Api::namespaced(fixture.client.clone(), NAMESPACE);
     let name = &cohort.allocation.nodes[0].pod_name;
     let id = "containerd://original";
@@ -478,7 +416,7 @@ async fn disposable_pair_requires_matching_running_container_and_abnormal_report
         "missing",
         "exact",
     ] {
-        let owner = PodProcesses::new(fixture.client.clone(), NAMESPACE).with_disposable_pairs();
+        let owner = PodProcesses::new(fixture.client.clone(), NAMESPACE);
         owner.reserve(&cohort.allocation).await.unwrap();
         let mut pod = pods.get(name).await.unwrap();
         let mut container = ContainerStatus {
@@ -569,18 +507,7 @@ async fn deployed_receipts_are_original_cached_evidence_and_failures_withdraw_ro
         "node_reaped": true, "node_exit_success": true, "application_reaped": true,
         "resources_joined": true, "forced": false
     });
-    pod.status.as_mut().unwrap().container_statuses = Some(vec![ContainerStatus {
-        name: "node".into(),
-        state: Some(ContainerState {
-            terminated: Some(ContainerStateTerminated {
-                exit_code: 0,
-                message: Some(report.to_string()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        }),
-        ..Default::default()
-    }]);
+    support::finish_container(&mut pod, report);
     pods.replace_status(&first.pod_name, &PostParams::default(), &pod)
         .await
         .unwrap();

@@ -4,7 +4,7 @@ use kuberic_operator::{access, ControllerPhase, Plan};
 use kuberic_tests::controller::{api::Kind, Fixture, NAME, NAMESPACE};
 
 #[tokio::test]
-async fn every_lifetime_gets_exact_read_access_before_pods_and_pins_native_configuration() {
+async fn pairs_get_exact_read_access_before_pods_and_pin_native_configuration() {
     let fixture = Fixture::new().await;
     let mut ready = false;
     for _ in 0..64 {
@@ -62,9 +62,9 @@ async fn every_lifetime_gets_exact_read_access_before_pods_and_pins_native_confi
         config.authority.as_ref().unwrap().pod_uid,
         cohort.bindings[0].pod_uid
     );
-    let mut pair = config.clone();
-    pair.schema_version = kuberic_node::Lifetime::DisposablePair as u32;
-    assert!(pair
+    let mut wrong_lifetime = config.clone();
+    wrong_lifetime.schema_version = kuberic_node::Lifetime::FixedNode as u32;
+    assert!(wrong_lifetime
         .validate()
         .unwrap_err()
         .contains("authority configuration changed"));

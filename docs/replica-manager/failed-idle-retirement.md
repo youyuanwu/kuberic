@@ -1,12 +1,10 @@
 # Replace a failed repair Idle without losing the two voters
 
-**Opt-in for fresh logical disposable pairs.** Set `spec.retryFailedIdle: true`
-alongside `disposablePairs` and `logicalFm` with the
-[experimental operator profile](../../kuberic-operator/README.md#logical-fm-routing).
+**Automatic for KubericSets under the original live operator.** See
+[logical FM routing](../../kuberic-operator/README.md#logical-fm-routing).
 The original Kuberic proposal called this work R11. Upstream used R11 for
 persisted Node restart and delivered the volatile RA change in
 [youyuanwu/fube#143](https://github.com/youyuanwu/fube/pull/143) (`6e258b7`).
-Without the opt-in Kuberic still [blocks on replacement loss](reconfiguration.md#replacement-loss-during-copy).
 
 After voter A.1 exits, B and C complete removal or failover at epoch E.
 B is the Primary. A.2 starts empty on the same Node ID and dies during
@@ -153,7 +151,7 @@ outside this recovery path.
 
 ## Kuberic follow-up after upstream qualification
 
-The opt-in freezes version 3 of the parent authority at allocation. It does
+The operator freezes version 3 of the parent authority at allocation. It does
 not adopt an existing `Blocked` set. [Blocking invalidates the FM][block].
 For the eligible case [Kuberic FM][stop] suspends the original build
 without invalidating the survivor sessions. Disabled routing is not a writer fence.
@@ -176,8 +174,8 @@ without invalidating the survivor sessions. Disabled routing is not a writer fen
   and ConfigMap. Retain A.1's voter-loss history and A.2's failed binding.
   `failedReplacement.vacated` records cleanup, not native success. The
   [authority check][authority] allows one more allocation by resource-version
-  compare-and-swap. Advance past all
-  issued identities, bind fresh Pod and ConfigMap UIDs before launch, and
+  compare-and-swap. Advance past all issued identities, bind fresh Pod
+  and ConfigMap UIDs before launch, and
   revalidate on both survivors. Reuse [fenced peer replacement][binding]
   on B and C. Only `Busy` is retryable within the original deadline. C
   needs no local RAP receipt for B's removal. Do not model A.2 as a removed voter.
@@ -192,7 +190,7 @@ without invalidating the survivor sessions. Disabled routing is not a writer fen
 |---|---|
 | fube RA and dispatch | Reject premature Add, failed removal, wrong binding, same/lower identity and a second live Idle. Verify removal replay before rebind and no mutation on rejected Add. After rebind, late A.2 Open, build, removal and FM replies cannot affect A.3 or satisfy its admission. |
 | fube processes | For both Primary histories, interrupt copy, hold a successful build reply, and lose an accepted Ready Idle before admission. Exercise cancellation then retry, and a lost Remove reply. Require unchanged B/C processes and E, one successful A.3 copy and one E+1 admission. Keep the existing [link-loss refusal][refusal]. |
-| Kuberic local and KinD | Race EOF, verified exit, admission and conflicting/lost status writes. No exit proof or no native removal means no A.3. Verify fresh UIDs, retained survivor identities, acknowledged data and continuing writes after promoting A.3, then finalizer-driven teardown. Keep [today's refusal tests][kind] with the opt-in off. |
+| Kuberic local and KinD | Race EOF, verified exit, admission and conflicting/lost status writes. No exit proof or no native removal means no A.3. Verify fresh UIDs, retained survivor identities, acknowledged data and continuing writes after promoting A.3, then finalizer-driven teardown. Keep [refusal cases][kind] as test-only controls. |
 
 [lifecycle]: https://learn.microsoft.com/en-us/azure/service-fabric/service-fabric-concepts-replica-lifecycle#replicas-of-stateful-services
 [snapshot]: https://github.com/microsoft/service-fabric/commit/3cccfcae4eac60f990e5fb31152d8aa93930619d
@@ -232,7 +230,7 @@ without invalidating the survivor sessions. Disabled routing is not a writer fen
 [refusal]: ../../fube/crates/tools/fube-cluster/src/tests.rs#L7113-L7116
 [stop]: ../../kuberic-fm/src/state.rs
 [block]: ../../kuberic-operator/src/reconciler.rs
-[proof]: authority.md#local-version-2-records
+[proof]: authority.md#pair-authority-records
 [dispatch]: ../../kuberic-fm/src/operations.rs
 [authority]: ../../kuberic-api/src/authority.rs
-[kind]: ../../kuberic-kind-tests/README.md#replacement-loss-during-copy
+[kind]: ../../kuberic-kind-tests/README.md#retry-a-failed-idle

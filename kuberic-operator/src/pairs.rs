@@ -8,14 +8,14 @@ use crate::{
     Plan, Settings,
 };
 
-pub(crate) fn initial(allocation: &Allocation, index: usize) -> Option<PairIdentity> {
-    allocation.spec.disposable_pairs.then(|| PairIdentity {
+pub(crate) fn initial(allocation: &Allocation, index: usize) -> PairIdentity {
+    PairIdentity {
         node_instance: 1,
         replica: NativeReplicaIdentity {
             replica_id: allocation.nodes[index].replica_id,
             replica_instance: 1,
         },
-    })
+    }
 }
 
 pub(crate) fn validate_rebind(
@@ -23,11 +23,7 @@ pub(crate) fn validate_rebind(
     new: &FrozenCohort,
     assignment: &PairReplacement,
 ) -> Result<()> {
-    assignment.validate_for(
-        &new.allocation.deployment,
-        &new.allocation.partition,
-        new.allocation.spec.retry_failed_idle,
-    )?;
+    assignment.validate_for(&new.allocation.deployment, &new.allocation.partition, true)?;
     let nodes = new.fm_config()?.nodes;
     let index = nodes
         .iter()
@@ -106,8 +102,7 @@ pub(crate) fn plan(observation: &Observation, settings: &Settings) -> Result<Opt
     let Some(status) = &set.status else {
         return Ok(None);
     };
-    if !set.spec.disposable_pairs
-        || status.teardown.is_some()
+    if status.teardown.is_some()
         || (observation.pair_exit.is_none() && status.pair_retirement.is_none())
         || (observation.fm.is_none()
             && matches!(
@@ -160,6 +155,16 @@ pub(crate) fn plan(observation: &Observation, settings: &Settings) -> Result<Opt
     )?;
     let retired = status.pair_retirement.as_ref();
     let exit = observation.pair_exit.as_ref();
+    ensure!(
+        !matches!(
+            status
+                .native_authority
+                .as_ref()
+                .and_then(|a| a.accepted.as_ref()),
+            Some(crate::AcceptedNativeIntent::Switchover)
+        ),
+        "pair exit during an accepted handoff"
+    );
     let index = allocation
         .nodes
         .iter()
@@ -206,10 +211,9 @@ pub(crate) fn plan(observation: &Observation, settings: &Settings) -> Result<Opt
             .native_authority
             .as_ref()
             .context("missing Idle authority")?;
-        let pair = binding.pair.as_ref().context("missing Idle identity")?;
+        let pair = &binding.pair;
         ensure!(
-            set.spec.retry_failed_idle
-                && !deleting
+            !deleting
                 && status.phase == crate::ControllerPhase::Restoring
                 && native.accepted.is_none()
                 && native.owner.instance == allocation.fm.instance
@@ -592,13 +596,13 @@ pub(crate) fn plan(observation: &Observation, settings: &Settings) -> Result<Opt
         config_map_uid: map.uid().context("unidentified replacement map")?,
         ip: ip.clone(),
         control_port: binding.control_port,
-        pair: Some(PairIdentity {
+        pair: PairIdentity {
             node_instance: pair.replacement.identity.instance,
             replica: NativeReplicaIdentity {
                 replica_id: pair.replacement.replica_id,
                 replica_instance: pair.replacement.replica_instance,
             },
-        }),
+        },
     };
     validate_rebind(&cohort, &next.cohort().unwrap(), pair)?;
     Ok(Some(Plan::Status(Box::new(next))))

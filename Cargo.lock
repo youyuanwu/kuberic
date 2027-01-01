@@ -1216,6 +1216,7 @@ dependencies = [
  "kuberic-fm",
  "kuberic-operator",
  "rustls",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

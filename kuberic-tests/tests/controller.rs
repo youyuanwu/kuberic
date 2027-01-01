@@ -22,12 +22,6 @@ use support::{api::Kind, Fixture, NAME, NAMESPACE};
 #[tokio::test]
 async fn healthy_restart_claim_preserves_membership_and_loser_cannot_borrow_the_new_term() {
     let fixture = Fixture::new().await;
-    let sets = Api::<KubericSet>::namespaced(fixture.client.clone(), NAMESPACE);
-    let mut set = fixture.set().await;
-    set.spec.disposable_pairs = true;
-    sets.replace(NAME, &PostParams::default(), &set)
-        .await
-        .unwrap();
     fixture.serving().await;
     let original = fixture.set().await;
     let baseline = original.status.as_ref().unwrap();
@@ -79,11 +73,6 @@ async fn healthy_restart_claim_preserves_membership_and_loser_cannot_borrow_the_
 async fn repaired_restart_claim_rejects_skipped_replica_allocation_before_owner_cas() {
     let fixture = Fixture::new().await;
     let sets = Api::<KubericSet>::namespaced(fixture.client.clone(), NAMESPACE);
-    let mut set = fixture.set().await;
-    set.spec.disposable_pairs = true;
-    sets.replace(NAME, &PostParams::default(), &set)
-        .await
-        .unwrap();
     fixture.serving().await;
     let mut set = fixture.set().await;
     let next = Reconciler::new(
@@ -101,7 +90,7 @@ async fn repaired_restart_claim_rejects_skipped_replica_allocation_before_owner_
     let binding = &mut status.bindings.as_mut().unwrap()[0];
     binding.pod_uid = "replacement-pod".into();
     binding.config_map_uid = "replacement-map".into();
-    binding.pair.as_mut().unwrap().node_instance = 2;
+    binding.pair.node_instance = 2;
     let expected = kuberic_fm::next_replica_identity(
         cohort
             .allocation
@@ -116,11 +105,7 @@ async fn repaired_restart_claim_rejects_skipped_replica_allocation_before_owner_
             replica_id: id,
             replica_instance: id,
         };
-        status.bindings.as_mut().unwrap()[0]
-            .pair
-            .as_mut()
-            .unwrap()
-            .replica = replica.clone();
+        status.bindings.as_mut().unwrap()[0].pair.replica = replica.clone();
         status
             .native_authority
             .as_mut()
@@ -402,7 +387,7 @@ async fn changed_discovery_cannot_rebind_or_ack_native_loss() {
         }
         let before_service = services.get_opt(&name).await.unwrap();
         let before_slice = slices.get_opt(&name).await.unwrap();
-        fixture.fm.lose_application(0).await;
+        fixture.exit_pair(0).await;
         let observation = fixture.controller.observe(NAME).await.unwrap();
         let plan = evaluate(&observation, &support::settings());
         assert!(matches!(plan, Plan::Blocked(_)), "{corruption}: {plan:?}");
@@ -511,10 +496,10 @@ async fn malformed_canonical_authority_cannot_authorize_native_or_publication_wo
 async fn reduced_membership_cannot_discard_or_reallocate_accepted_repair() {
     let fixture = Fixture::new().await;
     fixture.serving().await;
-    fixture.fm.lose_application(0).await;
+    fixture.exit_pair(0).await;
     let reconfiguration = fixture.command().await;
     fixture.fm.complete(&reconfiguration).await;
-    fixture.drive().await;
+    fixture.bind_successor(0).await;
     let observation = fixture.controller.observe(NAME).await.unwrap();
     let before = fixture.fm.accepted_authority().await;
     assert_eq!(before.completed.as_ref().unwrap().members.len(), 2);
@@ -562,12 +547,11 @@ async fn reduced_membership_cannot_discard_or_reallocate_accepted_repair() {
 }
 
 #[tokio::test]
-async fn native_loss_ack_and_command_wait_for_exact_parent_authority_acceptance() {
+async fn pair_loss_command_waits_for_exact_parent_authority_acceptance() {
     let fixture = Fixture::new().await;
     fixture.serving().await;
     let before = fixture.fm.accepted_authority().await;
-    let message = fixture.fm.loss_message(1).await;
-    fixture.fm.deliver(1, &message).await;
+    fixture.propose_exit(1).await;
     let observed = fixture.controller.observe(NAME).await.unwrap();
     let proposal = observed
         .fm
@@ -612,7 +596,6 @@ async fn native_loss_ack_and_command_wait_for_exact_parent_authority_acceptance(
     assert!(fixture.fm.response().await.is_none());
     assert_eq!(fixture.fm.queued_commands().await, 0);
     fixture.drive().await;
-    assert!(fixture.fm.response().await.is_some());
     assert_eq!(fixture.fm.accepted_authority().await, *proposal.after());
     assert_eq!(fixture.fm.queued_commands().await, 1);
     assert_disabled(&fixture).await;
@@ -623,7 +606,7 @@ async fn native_loss_ack_and_command_wait_for_exact_parent_authority_acceptance(
 async fn changed_owner_fences_native_and_failure_effects_without_erasing_canonical_state() {
     let fixture = Fixture::new().await;
     fixture.serving().await;
-    fixture.fm.lose_application(0).await;
+    fixture.propose_exit(0).await;
     let observation = fixture.controller.observe(NAME).await.unwrap();
     let plan = evaluate(&observation, &support::settings());
     assert!(matches!(plan, Plan::Status(_)));
@@ -674,7 +657,7 @@ async fn scripted_candidate_redirection_routes_only_final_native_primary_and_com
     let fixture = Fixture::new().await;
     fixture.serving().await;
     let cohort = fixture.set().await.status.unwrap().cohort().unwrap();
-    fixture.fm.lose_primary().await;
+    fixture.exit_pair(1).await;
     fixture.drive().await;
     assert_disabled(&fixture).await;
     let original = fixture.command().await;
@@ -716,10 +699,10 @@ async fn scripted_candidate_redirection_routes_only_final_native_primary_and_com
         Some(&cohort.allocation.nodes[1].node_id)
     );
     fixture.fm.complete(&redirected).await;
-    fixture.restore().await;
+    fixture.restore(1).await;
     fixture.drive().await;
     let repaired = fixture.set().await.status.unwrap();
-    assert_eq!(repaired.cohort().as_ref(), Some(&cohort));
+    assert_ne!(repaired.cohort().unwrap().bindings[1], cohort.bindings[1]);
     assert_eq!(
         repaired.primary_node_id.as_ref(),
         Some(&cohort.allocation.nodes[2].node_id)
@@ -924,7 +907,7 @@ async fn loss_after_handoff_cas_blocks_without_erasing_or_replanning_accepted_au
     prepare_handoff(&fixture, &cohort.allocation.nodes[2].node_id).await;
     fixture.controller.reconcile(NAME).await.unwrap();
     let accepted = fixture.set().await.status.unwrap();
-    fixture.fm.lose_application(0).await;
+    fixture.exit_pair(0).await;
     let outcome = fixture.controller.reconcile(NAME).await.unwrap();
     assert!(outcome.blocked.is_some());
     let blocked = fixture.set().await.status.unwrap();
@@ -1090,7 +1073,7 @@ async fn edited_handoff_receipts_never_grant_native_completion_or_another_transf
 }
 
 #[tokio::test]
-async fn completed_handoffs_compose_with_each_app_loss_repair_and_new_status_requests() {
+async fn completed_handoffs_compose_with_pair_replacement_and_new_status_requests() {
     for victim in 0..3 {
         let fixture = Fixture::new().await;
         fixture.serving().await;
@@ -1101,14 +1084,14 @@ async fn completed_handoffs_compose_with_each_app_loss_repair_and_new_status_req
         fixture.fm.complete(&first).await;
         fixture.drive().await;
         let receipt = fixture.set().await.status.unwrap().switchover.unwrap();
-        fixture.fm.lose_application(victim).await;
+        fixture.exit_pair(victim).await;
         fixture.drive().await;
         let removal = fixture.command().await;
         fixture.fm.complete(&removal).await;
-        fixture.restore().await;
-        fixture.drive().await;
+        fixture.restore(victim).await;
         fixture.drive().await;
         let repaired = fixture.set().await.status.unwrap();
+        let cohort = repaired.cohort().unwrap();
         assert_eq!(repaired.target_primary_node_id, repaired.primary_node_id);
         assert_eq!(repaired.switchover.as_ref(), Some(&receipt));
         assert!(repaired.configuration_epoch.unwrap() > receipt.configuration_epoch);
@@ -1171,10 +1154,11 @@ async fn completed_repair_fences_a_previously_planned_handoff_effect_and_backend
     else {
         panic!("{plan:?}")
     };
-    fixture.fm.lose_application(0).await;
+    fixture.exit_pair(0).await;
     let removal = fixture.command().await;
     fixture.fm.complete(&removal).await;
-    fixture.restore().await;
+    fixture.restore(0).await;
+    fixture.drive().await;
     assert!(fixture
         .fm
         .propose_switchover(&cohort, target, *previous_configuration_epoch)
@@ -1197,88 +1181,51 @@ async fn completed_repair_fences_a_previously_planned_handoff_effect_and_backend
 }
 
 #[tokio::test]
-async fn primary_application_failover_withdraws_then_routes_only_native_completed_original_primary()
-{
-    let fixture = Fixture::new().await;
-    fixture.serving().await;
-    let original = fixture.set().await.status.unwrap().cohort().unwrap();
-    fixture.fm.lose_primary().await;
-    fixture.drive().await;
-    assert_disabled(&fixture).await;
-    let status = fixture.set().await.status.unwrap();
-    assert_eq!(status.phase, ControllerPhase::Reconfiguring);
-    assert_eq!(
-        status.primary_node_id.as_ref(),
-        Some(&original.allocation.nodes[1].node_id)
-    );
-    assert!(status.service_endpoint.is_none());
-    let command = fixture.command().await;
-    fixture.drive().await;
-    assert_disabled(&fixture).await;
-    fixture.fm.complete(&command).await;
-    fixture.drive().await;
-    let status = fixture.set().await.status.unwrap();
-    assert_eq!(status.phase, ControllerPhase::Restoring);
-    assert_eq!(status.cohort().unwrap(), original);
-    assert_eq!(
-        status.primary_node_id.as_ref(),
-        Some(&original.allocation.nodes[0].node_id)
-    );
-    assert_eq!(
-        selector(&fixture).await.unwrap().get(POD_UID),
-        Some(&original.bindings[0].pod_uid)
-    );
-    assert_eq!(fixture.fm.starts.load(Ordering::SeqCst), 1);
-    fixture.restore().await;
-    fixture.drive().await;
-    assert_eq!(
-        fixture.set().await.status.unwrap().phase,
-        ControllerPhase::Serving
-    );
-    fixture.api.check();
-}
-
-#[tokio::test]
-async fn secondary_application_repair_keeps_exact_primary_routing_until_final_admission() {
-    let fixture = Fixture::new().await;
-    fixture.serving().await;
-    let original = fixture.set().await.status.unwrap();
-    let selected = selector(&fixture).await;
-    fixture.fm.lose_application(0).await;
-    for _ in 0..4 {
+async fn pair_repair_withdraws_routing_until_survivors_commit_and_replaces_one_pod() {
+    for victim in [0, 1] {
+        let fixture = Fixture::new().await;
+        fixture.serving().await;
+        let original = fixture.set().await.status.unwrap();
+        let old = original.cohort().unwrap();
+        fixture.exit_pair(victim).await;
+        let removal = fixture.command().await;
+        assert_disabled(&fixture).await;
+        fixture.fm.complete(&removal).await;
+        fixture.restore(victim).await;
         fixture.drive().await;
         let status = fixture.set().await.status.unwrap();
-        assert_eq!(status.phase, ControllerPhase::Restoring);
-        assert_eq!(status.cohort(), original.cohort());
-        assert_eq!(status.primary_node_id, original.primary_node_id);
-        assert_eq!(status.service_endpoint, original.service_endpoint);
-        assert_eq!(selector(&fixture).await, selected);
-        let command = fixture.command().await;
-        fixture.fm.complete(&command).await;
+        let cohort = status.cohort().unwrap();
+        assert_eq!(status.phase, ControllerPhase::Serving);
+        assert_ne!(
+            cohort.bindings[victim].pod_uid,
+            old.bindings[victim].pod_uid
+        );
+        assert_eq!(
+            status.primary_node_id.as_ref(),
+            Some(&old.allocation.nodes[1 - victim].node_id)
+        );
+        assert_eq!(
+            selector(&fixture).await.unwrap().get(POD_UID),
+            Some(&old.bindings[1 - victim].pod_uid)
+        );
+        let service = Api::<Service>::namespaced(fixture.client.clone(), NAMESPACE)
+            .get(&resources::write_service_name(NAME))
+            .await
+            .unwrap();
+        let completed = fixture
+            .set()
+            .await
+            .status
+            .unwrap()
+            .configuration_epoch
+            .unwrap();
+        assert!(Some(completed) > original.configuration_epoch);
+        assert_eq!(
+            service.annotations().get(resources::PUBLICATION_EPOCH),
+            Some(&completed.to_string())
+        );
+        fixture.api.check();
     }
-    fixture.drive().await;
-    assert_eq!(
-        fixture.set().await.status.unwrap().phase,
-        ControllerPhase::Serving
-    );
-    assert_eq!(selector(&fixture).await, selected);
-    let service = Api::<Service>::namespaced(fixture.client.clone(), NAMESPACE)
-        .get(&resources::write_service_name(NAME))
-        .await
-        .unwrap();
-    let completed = fixture
-        .set()
-        .await
-        .status
-        .unwrap()
-        .configuration_epoch
-        .unwrap();
-    assert!(Some(completed) > original.configuration_epoch);
-    assert_eq!(
-        service.annotations().get(resources::PUBLICATION_EPOCH),
-        Some(&completed.to_string())
-    );
-    fixture.api.check();
 }
 
 async fn delete<K>(api: &Api<K>, object: &K)
@@ -1501,8 +1448,7 @@ async fn loss_and_repair_completion_cas_preserve_valid_routing_and_never_publish
         let fixture = Fixture::new().await;
         fixture.serving().await;
         let original = fixture.set().await.status.unwrap();
-        let original_selector = selector(&fixture).await;
-        fixture.fm.lose_application(victim).await;
+        fixture.exit_pair(victim).await;
         fixture.drive().await;
         let pending = fixture.set().await.status.unwrap();
         let pending_selector = selector(&fixture).await;
@@ -1517,11 +1463,7 @@ async fn loss_and_repair_completion_cas_preserve_valid_routing_and_never_publish
         assert!(fixture.controller.apply(&observation, plan).await.is_err());
         assert_eq!(fixture.set().await.status.as_ref(), Some(&pending));
         assert_eq!(selector(&fixture).await, pending_selector);
-        if victim == 1 {
-            assert_disabled(&fixture).await;
-        } else {
-            assert_eq!(pending_selector, original_selector);
-        }
+        assert_disabled(&fixture).await;
 
         fixture.api.lose_next_response(Kind::Set, true);
         assert!(fixture.controller.reconcile(NAME).await.unwrap().changed);
@@ -1533,13 +1475,13 @@ async fn loss_and_repair_completion_cas_preserve_valid_routing_and_never_publish
         );
         assert_eq!(reduced.target_primary_node_id, reduced.primary_node_id);
         assert_eq!(selector(&fixture).await, pending_selector);
-        fixture.drive().await;
+        fixture.bind_successor(victim).await;
         let reduced = fixture.set().await.status.unwrap();
         let reduced_selector = selector(&fixture).await;
         assert_eq!(reduced.phase, ControllerPhase::Restoring);
         assert!(reduced.service_endpoint.is_some());
 
-        fixture.restore().await;
+        fixture.complete_repair().await;
         let before_final = fixture.set().await.status.unwrap();
         let repaired = fixture.fm.observe().await.unwrap().unwrap().status;
         assert!(repaired.configuration_epoch > reduced.configuration_epoch);
@@ -1564,80 +1506,6 @@ async fn loss_and_repair_completion_cas_preserve_valid_routing_and_never_publish
         );
         fixture.api.check();
     }
-}
-
-#[tokio::test]
-async fn retained_completion_precedes_queued_loss_and_stale_routing_cannot_skip_it() {
-    let fixture = Fixture::new().await;
-    fixture.provision().await;
-    fixture.create_native().await;
-    let observation = fixture.controller.observe(NAME).await.unwrap();
-    let plan = evaluate(&observation, &support::settings());
-    assert!(matches!(plan, Plan::Status(_)));
-    fixture.fm.lose_application(0).await;
-    let retained = fixture.controller.observe(NAME).await.unwrap();
-    assert_eq!(evaluate(&retained, &support::settings()), plan);
-    let expected = retained
-        .fm
-        .as_ref()
-        .unwrap()
-        .status
-        .completed_configuration
-        .clone();
-    fixture
-        .controller
-        .apply(&observation, plan.clone())
-        .await
-        .unwrap();
-    assert_disabled(&fixture).await;
-    let committed = fixture.set().await.status.unwrap();
-    assert_eq!(
-        committed.configuration_epoch,
-        expected
-            .as_ref()
-            .map(|completed| completed.configuration_epoch)
-    );
-    let error = fixture
-        .controller
-        .apply(&observation, plan)
-        .await
-        .unwrap_err();
-    assert!(error.is::<StaleObservation>());
-    let removal = fixture.command().await;
-    fixture.fm.complete(&removal).await;
-    fixture.restore().await;
-    fixture.drive().await;
-    let stable = fixture.controller.observe(NAME).await.unwrap();
-    let selected = selector(&fixture).await;
-    let mut service = stable.service.as_ref().unwrap().clone();
-    service.spec.as_mut().unwrap().selector =
-        Some(resources::disabled_selector(&stable.set).unwrap());
-    Api::<Service>::namespaced(fixture.client.clone(), NAMESPACE)
-        .replace(&service.name_any(), &PostParams::default(), &service)
-        .await
-        .unwrap();
-    let observation = fixture.controller.observe(NAME).await.unwrap();
-    let routing = evaluate(&observation, &support::settings());
-    assert!(matches!(routing, Plan::Route(_)));
-    fixture.fm.lose_application(0).await;
-    let error = fixture
-        .controller
-        .apply(&observation, routing)
-        .await
-        .unwrap_err();
-    assert_eq!(
-        error.downcast_ref::<StaleObservation>(),
-        Some(&StaleObservation::Premise)
-    );
-    assert_disabled(&fixture).await;
-    let removal = fixture.command().await;
-    fixture.fm.complete(&removal).await;
-    fixture.restore().await;
-    fixture.drive().await;
-    assert_eq!(selector(&fixture).await, selected);
-    let current = fixture.set().await.status.unwrap();
-    assert!(current.configuration_epoch > committed.configuration_epoch);
-    fixture.api.check();
 }
 
 #[tokio::test]

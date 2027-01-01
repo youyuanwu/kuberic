@@ -2,18 +2,18 @@
 
 [Configured links](#dispatch-decisions) | [Logical FM recovery after pair loss](fm-handover.md) | [Node integration guide](fube-node-api.md) | [Migration](#migration-and-acceptance)
 
-**Default: both Node lifetimes use `ControlledNode`.**
+**Standalone hosts use `ControlledNode`.**
 [youyuanwu/fube#135](https://github.com/youyuanwu/fube/pull/135) introduced
 `fube_node::control::ControlledNode`. [youyuanwu/fube#138](https://github.com/youyuanwu/fube/pull/138) added the
 [lifecycle, reply and failure-fencing APIs](fube-node-compatibility.md#what-the-new-pin-covers).
 The [Kuberic dispatch loop](../../kuberic-node/src/dispatch.rs) uses one
 owner after fresh NodeUp. This does not enable additional recovery cases.
 
-**Logical routing is opt-in for fresh disposable pairs.** [R10](fm-handover.md#r10-recovery-contract)
+**KubericSets use logical routing for disposable pairs.** [R10](fm-handover.md#r10-recovery-contract)
 includes typed operation tables and `LogicalNode` with replay after
 verified peer exit, fenced replacement and attach-before-start. Kuberic
 selects one [owner](../../kuberic-node/src/owner.rs) from the immutable
-allocation and coordinates [readiness across Pods](fm-handover.md#configured-recovery-barrier).
+allocation and coordinates [readiness across Pods](fm-handover.md#recovery-barrier).
 
 **Decision:** keep the drive loop in `kuberic-node-host`. Kuberic discovers
 the Failover Manager (FM) and peers, validates Kubernetes authority and
@@ -139,7 +139,7 @@ for `get`, `list` and `watch` on the named parent `KubericSet` only.
 The Pod reads that resource, not the CRD definition. Only the operator
 writes status.
 
-For a [disposable pair](../../kuberic-node/src/observer/pairs.rs):
+For a [disposable pair](../../kuberic-node/src/observer.rs):
 
 1. At startup, Kuberic checks the namespace, parent UID, Pod UID and
    committed assignment against the launch configuration before starting
@@ -208,8 +208,7 @@ refusal before mutation can be retried; a partial rebind is terminal.
 Neither a socket close nor disabled Service routing proves writer termination.
 
 After FM loss, distinguish a completed build from delivery of its result.
-The configured profile requires a drained owner before reconnecting. In
-[the logical profile](fm-handover.md#connection-lifecycle), an unsubmitted
+On [logical routes](fm-handover.md#connection-lifecycle), an unsubmitted
 result waits in memory across reconnection. An ambiguous attempt still
 blocks affected recovery. Kuberic requires generation negotiation, local
 failover unit map (LFUM) reconciliation and exact retry of eligible work.
@@ -228,8 +227,7 @@ The [upstream two-Node fixture](../../fube/docs/cluster/ExternalRaDispatch.md#im
 exercises real applications, not Kuberic's three-Node topology, Kubernetes
 authority, promotion or Pod replacement. These are downstream requirements:
 
-1. **Drive loop.** Attach `ControlledNode` at fresh bootstrap. Replace
-   manual receipt handling, `Adapter` and `LfumUploadState` with the
+1. **Drive loop.** Attach `LogicalNode` at Kubernetes bootstrap and use the
    [owner-driven loop](fube-node-api.md#drive-loop). Never run both owners.
 2. **Routing and replacement.** Register exact bindings, preserve retained
    input and test stale identities, capacity refusal and partial rebinds.
@@ -242,13 +240,9 @@ authority, promotion or Pod replacement. These are downstream requirements:
 5. **Qualification.** Run the [downstream acceptance gate](fube-node-compatibility.md#downstream-acceptance-gate) for
    bootstrap, Primary and Secondary loss, replacement, restart and teardown.
    Preserve completed build, promotion and admission replay, and activation
-   continuation on both original and promoted Primaries. Active copy,
-   incomplete promotion and late unsent replies must still block takeover.
-
-For R10, follow the [downstream acceptance order](fm-handover.md#acceptance-order).
-Keep the configured-link controls alongside [logical KinD journeys](../../kuberic-kind-tests/README.md#logical-fm-recovery).
-Do not add [reply retirement](validation.md#reply-retirement-review)
-to the configured profile or switch profiles on a running Node.
+   continuation on both original and promoted Primaries. The
+   [KinD journeys](../../kuberic-kind-tests/README.md#logical-fm-recovery)
+   verify that interrupted work completes before inventory.
 
 The boundary works when Kuberic can change FM discovery without modifying
 the RA, and fube can change local execution without Kuberic reimplementing

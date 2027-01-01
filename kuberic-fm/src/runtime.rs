@@ -16,7 +16,6 @@ use crate::{
 use std::sync::Arc;
 
 pub struct NativeControl {
-    pub resume_activation: crate::ActivationRecovery,
     pub work: mpsc::Sender<NativeWork>,
     pub notify: Arc<dyn Fn() -> Result<()> + Send + Sync>,
     pub pair_events: Option<mpsc::Receiver<Result<PairEvent>>>,
@@ -323,17 +322,14 @@ async fn drive(
     };
     let mut stopping = false;
     let mut admitted = [false; 3];
-    if let Some(((recovery, scope), resume_activation)) =
-        acceptance.control.as_mut().and_then(|control| {
-            control
-                .recovery
-                .take()
-                .map(|r| (r, control.resume_activation))
-        })
+    if let Some((recovery, scope)) = acceptance
+        .control
+        .as_mut()
+        .and_then(|control| control.recovery.take())
     {
         let recovered = tokio::time::timeout(
             Duration::from_secs(45),
-            recovery.negotiate(config, &listener, links, state, resume_activation, scope),
+            recovery.negotiate(config, &listener, links, state, scope),
         )
         .await
         .with_context(|| {
