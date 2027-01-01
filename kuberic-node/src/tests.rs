@@ -50,6 +50,10 @@ pub(super) async fn starting_host(
         ("TargetReplicaSetSize".into(), "3".into()),
         ("MinReplicaSetSize".into(), "2".into()),
     ];
+    starting_host_with(config, executable).await
+}
+
+pub(crate) async fn starting_host_with(config: Config, executable: &[u8]) -> (Host, Vec<Link>) {
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../fube/crates/samples/hosting-local-app/pkg-stateful");
     fs::create_dir_all(config.package.join("LocalService/Code")).unwrap();

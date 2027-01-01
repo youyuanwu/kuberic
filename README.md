@@ -61,6 +61,8 @@ own FM-core and durable-reconciler work, with explicit fube recovery gates.
 The [experimental disposable pair profile](kuberic-operator/README.md#experimental-disposable-pairs)
 replaces the RA host and application together after verified container
 termination. It does not need a persistent local RA store.
+Fresh disposable pairs can opt into [logical FM routing](kuberic-operator/README.md#logical-fm-routing)
+to finish eligible peer work and replay a completed, unsent result after FM loss.
 An additional [healthy FM restart](kuberic-operator/README.md#healthy-fm-restart)
 opt-in supports a single takeover after initial admission or the first completed pair repair.
 With [role-specific restart flags](kuberic-operator/README.md#restart-after-pair-removal),
@@ -71,7 +73,7 @@ Separate opt-ins cover a lost status write after the first native
 or [Primary promotion](kuberic-operator/README.md#restart-before-the-promotion-status-commit).
 A [build restart](kuberic-operator/README.md#restart-after-copy-before-admission)
 can replay a completed copy before the first replacement's admission intent
-is committed. It cannot restart an active copy.
+is committed. Logical routing lets the original copy finish; it does not start another copy.
 An [admission restart](kuberic-operator/README.md#restart-before-the-admission-status-commit)
 can recover the first replacement's completed native result if the parent
 status write was interrupted.

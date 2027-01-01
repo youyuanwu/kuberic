@@ -30,6 +30,7 @@ pub async fn run(scenario: Scenario) -> Result<()> {
     desired.spec.image = image;
     let pairs = scenario.disposable_pairs();
     desired.spec.disposable_pairs = pairs;
+    desired.spec.logical_fm = std::env::var("KUBERIC_TEST_LOGICAL_FM").as_deref() == Ok("true");
     if scenario == Scenario::CopyHeldSecondaryRepair {
         desired.spec.package_path = "/opt/fube/gated-package".into();
         let arguments = desired
@@ -396,7 +397,9 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                         "cycle": cycle, "victim": victim, "primary_endpoint": previous_endpoint
                     })
                 );
-                if scenario.expects_refusal() || scenario == Scenario::ReplacementLoss {
+                if scenario.expects_refusal(started.spec.logical_fm)
+                    || scenario == Scenario::ReplacementLoss
+                {
                     return interrupted_repair(&sets, &services, &started, &cohort, scenario).await;
                 }
                 if fixed_secondary {
@@ -415,7 +418,8 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                 let mut removal_committed = false;
                 let mut admission: Option<kuberic_operator::KubericSetStatus> = None;
                 let mut arm_role = activation || lost_admission;
-                let mut release_role = activation;
+                let mut release_role =
+                    activation || (missing && scenario.promotion_barrier().is_some());
                 let promoted = loop {
                     let current = sets.get(&name).await?;
                     let status = current.status.as_ref().context("failover status")?;
@@ -592,6 +596,34 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                         && !removal_committed,
                                     "uncommitted removal changed the retained loss or bindings"
                                 );
+                                if release_role
+                                    && native.owner != *owner
+                                    && status.phase == ControllerPhase::Recovering
+                                {
+                                    let service =
+                                        services.get(&resources::write_service_name(&name)).await?;
+                                    ensure!(
+                                        service.spec.context("client Service")?.selector
+                                            == Some(resources::disabled_selector(&current)?),
+                                        "promotion recovery exposed client routing"
+                                    );
+                                    let access = match scenario {
+                                        Scenario::ActivePromotionFmRestart
+                                        | Scenario::PeerPromotionFmRestart(PeerCut::Election) => {
+                                            CandidateAccess::NoListener
+                                        }
+                                        Scenario::CatchupFmRestart(_) => {
+                                            CandidateAccess::CatchingUp
+                                        }
+                                        _ => CandidateAccess::ReadOnly,
+                                    };
+                                    candidate_access(&cohort, access).await?;
+                                    println!(
+                                        "{}",
+                                        serde_json::json!({"event":"promotion_release_ready","set_uid":uid,"cohort":cohort})
+                                    );
+                                    release_role = false;
+                                }
                             } else if status.configuration_epoch == Some(*epoch) {
                                 if pending_removal && !removal_committed {
                                     let before =
@@ -602,7 +634,8 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                         .context("missing predecessor")?;
                                     expected.removal_epoch = Some(*epoch);
                                     ensure!(
-                                        native.owner != *owner
+                                        !release_role
+                                            && native.owner != *owner
                                             && native.accepted.is_none()
                                             && status.phase == ControllerPhase::Restoring
                                             && status.target_primary_node_id
@@ -1165,10 +1198,26 @@ async fn interrupted_repair(
                                 == Some(resources::disabled_selector(&current)?),
                         "missing failed replacement or client routing fence: {status:?}"
                     );
+                    let Some(failed) = &status.failed_replacement else {
+                        ensure!(
+                            Instant::now() < deadline,
+                            "missing verified Idle exit: {status:?}"
+                        );
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    };
+                    kuberic_api::validate_authority(&current)?;
+                    ensure!(
+                        failed.binding == cohort.bindings[0]
+                            && Some(failed.removal_epoch) == baseline.configuration_epoch
+                            && kuberic_api::restart_recovery(&current).is_err(),
+                        "wrong failed Idle or replayable repair: {status:?}"
+                    );
                     println!(
                         "{}",
                         serde_json::json!({
-                            "event":"replacement_loss_blocked", "set_uid":uid, "cohort":cohort, "reason":status.reason
+                            "event":"replacement_loss_blocked", "set_uid":uid, "cohort":cohort,
+                            "failed_replacement":failed, "reason":status.reason
                         })
                     );
                     return Ok(());

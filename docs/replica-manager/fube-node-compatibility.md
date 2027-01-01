@@ -2,7 +2,9 @@
 
 [Integration guide](fube-node-api.md) | [Ownership](fube-replica-host.md) | [Qualification](validation.md)
 
-**Runtime: `ControlledNode` is the sole dispatcher after attachment.**
+**Configured runtime: `ControlledNode` is the sole dispatcher after attachment.**
+The [logical profile](fm-handover.md#connection-lifecycle) instead attaches
+`LogicalNode` at startup and uses its read-only control view.
 The current pin is `7098c33e1ab79c9a24f1bc47e78aed062518346f`
 ([youyuanwu/fube#141](https://github.com/youyuanwu/fube/pull/141)). The
 [downstream acceptance gate](#downstream-acceptance-gate) applies to both
@@ -11,7 +13,7 @@ fixed Nodes and disposable pairs.
 ## What the new pin covers
 
 R10 includes [typed operations and logical FM routing](fm-handover.md#already-implemented-upstream).
-These do not switch the existing host to `LogicalNode`. The configured
+Existing sets cannot switch to `LogicalNode`. The configured
 profile retains the four methods introduced by
 [youyuanwu/fube#138](https://github.com/youyuanwu/fube/pull/138):
 
@@ -30,7 +32,7 @@ remain separate from this live dispatch API:
 | [`Targets::bootstrap_ra`](../../fube/crates/libs/fube-node/src/control/wire/targets/startup.rs) and [`VolatileStartup::bootstrap_volatile`](../../fube/crates/libs/fube-node/src/local/restart.rs) | The first drives exclusive NodeUp and batched inventory on an executor. The second claims a store at a path and reconciles restart inventory; `into_node` uses the original FM source. Neither is live FM takeover. Keep `bootstrap_fresh`, the in-memory store and Kuberic's authority extension; never run both bootstraps. |
 | [Manager-specific generation and LFUM](../../fube/docs/cluster/ExternalRaDispatch.md#configured-transport-profile) | `Ingress::generation_ra` and `LfumUploadState::{advance_ra, complete_ra}` are for the original executor. They do not add an FMM binding to `ControlledNode`. Keep one ordinary FM and one upload owner. |
 | [Replica queries and fault reporting](../../fube/crates/libs/fube-node/src/control/client.rs) | `client::admit` requires `&Executor`; the [local accessor](../../fube/crates/libs/fube-node/src/local.rs#L1420-L1422) is crate-private. Use the controlled owner's lifecycle and reply views instead. |
-| [Missing/closed GetLSN](../../fube/docs/cluster/RustRaPort.md#r3a-missing-and-closed-getlsn) and [data-loss reports](../../fube/docs/cluster/RustRaPort.md#r4b-phase-1-data-loss-reporting) | Missing or dropped replicas do not supply progress. `ActionKind::DataLossReport` is a one-way FM report (`DatalossReport`), not a successful configuration, an ACK or permission to declare loss. [Kuberic FM](../../kuberic-fm/src/state.rs#L1607-L1685) does not implement that recovery policy. Continue to fail closed. |
+| [Missing/closed GetLSN](../../fube/docs/cluster/RustRaPort.md#r3a-missing-and-closed-getlsn) and [data-loss reports](../../fube/docs/cluster/RustRaPort.md#r4b-phase-1-data-loss-reporting) | Missing or dropped replicas do not supply progress. `ActionKind::DataLossReport` is a one-way FM report (`DatalossReport`), not a successful configuration, an ACK or permission to declare loss. [Kuberic FM](../../kuberic-fm/src/operations.rs#L35-L60) does not implement that recovery policy. Continue to fail closed. |
 
 ### Successor generation negotiation
 
@@ -65,12 +67,12 @@ Copy the fields needed across a mutable drive turn.
   pairs must demonstrate **zero** in-place replacements.
 - `pending_commands` counts outstanding local commands, not buffered
   `command_receipts` or dispatched `tracked` work. It gates the
-  [graceful close loop](../../kuberic-node/src/lib.rs#L586-L608).
+  [graceful close loop](../../kuberic-node/src/lib.rs#L658-L681).
 
-Consumers: [Node status](../../kuberic-node/src/lib.rs#L259-L339),
+Consumers: [Node status](../../kuberic-node/src/lib.rs#L282-L357),
 [registration and root checks](../../kuberic-tests/src/process/fm.rs#L289-L320),
 [fixed-host retirement](../../kuberic-tests/tests/processes/fm.rs#L373-L453)
-and [KinD restoration](../../kuberic-kind-tests/src/host.rs#L1890-L1931).
+and [KinD restoration](../../kuberic-kind-tests/src/host.rs).
 Keep `process_status()` and `cleanup_status()` for current physical facts.
 Do not reconstruct receipts from logs, `/proc` alone, directory scans or
 changes between samples.
@@ -94,7 +96,7 @@ depends on transport work. Neither authorizes executor close.
 
 ## 2. Exact FM reply observation
 
-Use `pending_fm_replies()` for [queued result counts](../../kuberic-node/src/lib.rs#L339-L385)
+Use `pending_fm_replies()` for [queued result counts](../../kuberic-node/src/lib.rs#L391-L449)
 and the [offline observation](../../kuberic-node/src/handover.rs#L339-L500).
 It borrows the collected FM response FIFO, including retained deferred,
 in-flight and uncertain entries. It excludes peer work, external escrow,
@@ -197,8 +199,8 @@ following maps the responsibilities in `kuberic-node`. The FM and wire tests use
   before it is applied; an update can be accepted for rejection. Poll
   `ProposalApplied`, `GenerationReply` and `Upload`, check actual source,
   receive/send generations and outstanding exchanges. Preserve the
-  [post-upload probe](../../kuberic-fm/src/recovery.rs#L619-L659). Do not
-  submit replay while its response write is outstanding. On the Primary
+  [host readiness barrier](fm-handover.md#configured-recovery-barrier). Do not
+  submit replay until every participant confirms consumption. On the Primary
   activate only after exact replay submission; on other participants wait
   for completed negotiation. No inventory-only success.
 - **Held traffic is not a drain.** Keep reading bounded wire input while

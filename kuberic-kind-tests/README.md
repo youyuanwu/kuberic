@@ -97,7 +97,8 @@ has no workload mutation privileges.
 
 ## Replacement loss during copy
 
-`replacement_loss_during_copy` crashes a Secondary application, then
+Run `replacement_loss_during_copy` to select both configured and logical
+FM profiles. Each journey crashes a Secondary application, then
 holds the original Primary's copy stream for the newly bound Idle. With
 the build still pending, the host kills that Idle's RA host. Release the
 copy stream after FM disconnect unless it was already cancelled, then
@@ -106,9 +107,10 @@ operator stays up. The parent must enter `Blocked`, disable the
 client Service and retain the same two voters, removal epoch, retirement
 record and replacement binding without accepting `admitRepair`.
 
-The host checks the supervisor crash report against the targeted application
-and placement, and verifies the failed Pod, its finalizer and its mounted
-ConfigMap are retained. This is a refusal, not a second repair or a normal
+The host compares `status.failedReplacement` with the terminated container,
+supervisor PIDs, removal epoch and original Idle binding after the callback
+deadline. The failed Pod, its finalizer and its mounted ConfigMap must be
+retained. This is a refusal, not a second repair or a normal
 teardown. The owned cluster's deletion removes the blocked namespace.
 
 ## Healthy FM restart
@@ -197,7 +199,8 @@ update at `End` after the surviving Secondary has acknowledged activation.
 Unlike the status-commit case, neither status writes nor Pod deletion are
 restricted. Kill the operator before the native reply. Verify direct writes
 at the two-voter epoch while the callback is held and after recovery blocks.
-Only the surviving Secondary must apply both writes and join generation two.
+The surviving Secondary must apply both writes. Neither survivor may advance
+generation without a ready Primary.
 
 The Primary completes with one matching successful reply still queued on
 generation one. Require disabled routing, the original three-voter parent
@@ -216,6 +219,10 @@ progress samples and `GetLSN` counts across restart and repair. A second
 Primary crash must promote the rebuilt member and preserve writes.
 
 ## Restart during promotion peer exchanges
+
+The following three sections describe the configured-link refusal controls.
+For the same interruption points with `spec.logicalFm: true`, see
+[logical promotion recovery](#logical-promotion-recovery).
 
 `peer_election_fm_restart` holds the surviving Secondary's `GetLSNReply`.
 The candidate has only its own progress sample, so its Primary role in
@@ -292,10 +299,66 @@ callback is held.
 
 After release, require both native swaps to be `Complete`, one matching
 successful `DoReconfigurationReply` queued at the generation-one candidate,
-and generation two only on the Secondary. Check that `Blocked` retains the
+and generation one on the Secondary. Check that `Blocked` retains the
 original loss and failed Pod with routing disabled. A direct write to the
 new Primary must now commit, read back and reach the surviving Secondary.
 This qualifies a **control-plane refusal with a live writer**, not recovery.
+
+## Logical FM recovery
+
+Use the isolated cluster above and run:
+
+```sh
+cargo test --locked -p kuberic-kind-tests --test kind logical_fm_ -- --ignored --test-threads=2
+```
+
+These journeys set `spec.logicalFm` on fresh disposable pairs. The same
+operator restart flags, Pod termination proof, parent decisions and routing
+checks apply. For held results the host kills the operator **before**
+releasing the original callback, rather than stopping it with its socket
+open. Require the logical owner to supersede exactly one matching result
+at the Primary and none on the other Nodes. Copy is released separately
+while disconnected and while negotiating the successor, with both
+generations still at one. Compare the application's `build_replica` count
+before and after takeover. A separate drained-build journey expects no
+supersession. Hold the final callback during removal, promotion and
+admission, and the replacement's role callback during activation. For
+admission and activation repeat under both the original and promoted Primary.
+
+The `logical_fm_finishes_activation` tests delay one real generation-one
+`Activate` retry without pausing its peer link. Require another `Activate`
+to reach the RA while the retry is held. Deliver the held frame just after the
+replacement's inventory vote with the original Primary, or after LFUM
+upload but before consumption confirmation with the promoted Primary.
+Both cases require the retry to drain without a new activation, election
+or copy, then exercise another failover and teardown.
+
+The configured-link refusal journeys below remain separate negative controls.
+
+### Logical promotion recovery
+
+```sh
+cargo test --locked -p kuberic-kind-tests --test kind logical_promotion_ -- --ignored --test-threads=2
+```
+
+Crash the original Primary, then restart the operator with the surviving
+Secondary's `GetLSNReply`, `DeactivateReply` or `ActivateReply` held before
+send, or the candidate's role callback, catch-up installation or quorum
+wait held inside the application. The original loss and failed Pod stay
+committed, and the client Service stays disabled. Probe the candidate
+directly: no listener at election or role change, neither reads nor writes
+during catch-up, and read-only access during deactivation and activation.
+
+Release only when both survivors are negotiating with generation one still
+in effect. A held peer reply must retain its action ID, operation and
+destination. During the election cut, wait for another `GetLSN` delivery.
+Only a generation-one request matching the RA's retained query, source and
+successful reply counts as a retry. Require unchanged counts of distinct
+queries, the same survivor processes, replica identities and replication
+endpoints, the original election progress, one superseded promotion result
+and a separately admitted replacement.
+The driver checks acknowledged data and subsequent writes through another
+Primary loss and verifies normal teardown.
 
 ## Restart during active copy
 
@@ -305,8 +368,8 @@ Secondary and waits for the new Idle's actual build. It kills the operator
 and releases the stream only after the original FM disconnects and the
 successor withdraws routing. The original copy must finish with exactly one
 unsent reply. The host compares process identities, roles, epochs and
-`AddReplica` submission counts, and checks that only the Idle and surviving
-Secondary completed the new generation handshake.
+`AddReplica` submission counts, and checks that the missing Primary prevents
+both the Idle and surviving Secondary from advancing generation.
 
 This journey waits for the recovery deadline. The driver requires `Blocked`
 with the missing Primary identified and the original two-member authority
@@ -342,8 +405,8 @@ write on the Primary, with no build traffic on either other Node.
 enough to arm the new Idle's `local-secondary-role` barrier. After copy
 finishes, the host requires `admitRepair`, a held application callback,
 one acknowledgement at the Primary and a completed surviving Secondary.
-It kills the operator, waits for generation two on the Primary and disabled
-client routing, then releases the callback.
+It kills the operator, waits for the Primary's successor connection and
+disabled client routing, verifies generation one, then releases the callback.
 
 `early_activation_fm_restart` releases the callback after the disconnected
 Primary drains, while it still has generation one. It requires the Primary
@@ -372,8 +435,8 @@ activation acknowledgements and two completed Secondaries.
 
 Require direct writes to commit both while the callback is held and
 after recovery blocks. Check the applied LSN for **both** the original
-Secondary and bound replacement. Only those two Nodes join generation
-two. One matching `DoReconfigurationReply` remains queued on the original
+Secondary and bound replacement. All three Nodes stay on generation
+one. One matching `DoReconfigurationReply` remains queued on the original
 Primary session. The disabled Service, two-voter parent, `admitRepair`
 and bindings must survive without another build, activation or election.
 

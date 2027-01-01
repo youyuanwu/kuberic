@@ -9,6 +9,7 @@ use tokio::{
 };
 
 use crate::{
+    operations::{Delivery, Evidence},
     Config, Lifetime, ListenerBinding, NativeProposal, NativeWork, PairEvent, Phase, State, Status,
     SwitchoverProposal,
 };
@@ -19,7 +20,7 @@ pub struct NativeControl {
     pub work: mpsc::Sender<NativeWork>,
     pub notify: Arc<dyn Fn() -> Result<()> + Send + Sync>,
     pub pair_events: Option<mpsc::Receiver<Result<PairEvent>>>,
-    pub recovery: Option<crate::Recovery>,
+    pub recovery: Option<(crate::Recovery, crate::RecoveryScope)>,
 }
 
 struct Acceptance {
@@ -80,13 +81,11 @@ fn finish_native(completed: oneshot::Sender<Result<()>>, result: Result<()>) -> 
     }
 }
 
-async fn send_outbound(links: &[Option<Link>], outbound: crate::Outbound) -> Result<()> {
-    links[outbound.node]
+async fn send_outbound(links: &[Option<Link>], outbound: Delivery) -> Result<()> {
+    let link = links[outbound.node]
         .as_ref()
-        .context("native command has no original node channel")?
-        .send(outbound.message)
-        .await
-        .map_err(anyhow::Error::msg)
+        .context("native command has no original node channel")?;
+    outbound.send(link, None).await
 }
 
 fn transport_loss(error: &wire::Failure) -> bool {
@@ -306,15 +305,17 @@ async fn drive(
     };
     let mut stopping = false;
     let mut admitted = [false; 3];
-    if let Some((recovery, resume_activation)) = acceptance.control.as_mut().and_then(|control| {
-        control
-            .recovery
-            .take()
-            .map(|r| (r, control.resume_activation))
-    }) {
+    if let Some(((recovery, scope), resume_activation)) =
+        acceptance.control.as_mut().and_then(|control| {
+            control
+                .recovery
+                .take()
+                .map(|r| (r, control.resume_activation))
+        })
+    {
         let recovered = tokio::time::timeout(
             Duration::from_secs(45),
-            recovery.negotiate(config, &listener, links, state, resume_activation),
+            recovery.negotiate(config, &listener, links, state, resume_activation, scope),
         )
         .await
         .with_context(|| {
@@ -389,13 +390,12 @@ async fn drive(
             if let Some(proposal) = state.propose_native_operation(serial, now)? {
                 let completed = acceptance.permit(proposal.clone()).await?;
                 let result = async {
-                    let (outbound, response) =
-                        state.accept_native_proposal(proposal, started.elapsed())?;
+                    let outcome = state.accept_native_work(proposal, started.elapsed())?;
                     ensure!(
-                        response.is_none(),
+                        outcome.response.is_none(),
                         "native operation unexpectedly produced a reply"
                     );
-                    for outbound in outbound {
+                    for outbound in outcome.outbound {
                         send_outbound(links, outbound).await?;
                     }
                     publish(state, previous, observe)?;
@@ -407,19 +407,18 @@ async fn drive(
         } else if let Some(proposal) = state.propose_operation()? {
             state.accept_operation(proposal, now)?;
         }
-        for outbound in state.poll_operation(started.elapsed())? {
+        for outbound in state.poll_delivery(started.elapsed())? {
             if acceptance.control.is_some() {
                 let serial = acceptance.next()?;
                 let proposal = state.propose_native_retry(serial, outbound, started.elapsed())?;
                 let completed = acceptance.permit(proposal.clone()).await?;
                 let result = async {
-                    let (outbound, response) =
-                        state.accept_native_proposal(proposal, started.elapsed())?;
+                    let outcome = state.accept_native_work(proposal, started.elapsed())?;
                     ensure!(
-                        response.is_none(),
+                        outcome.response.is_none(),
                         "native retry unexpectedly produced a reply"
                     );
-                    for outbound in outbound {
+                    for outbound in outcome.outbound {
                         send_outbound(links, outbound).await?;
                     }
                     Ok(())
@@ -451,7 +450,7 @@ async fn drive(
                     Some(acceptance.permit(proposal.clone()).await?)
                 } else { None };
                 let result = async {
-                    state.accept_native_proposal(proposal, started.elapsed())?;
+                    state.accept_native_work(proposal, started.elapsed())?;
                     if replacing {
                         ensure!(links[node].is_none(), "predecessor link still retained");
                         admitted[node] = false;
@@ -539,7 +538,7 @@ async fn drive(
             let Some(link) = slot.clone() else {
                 continue;
             };
-            let mut incoming = match link
+            let incoming = match link
                 .receive_checked(Instant::now() + Duration::from_millis(1))
                 .await
             {
@@ -561,49 +560,29 @@ async fn drive(
                     continue;
                 }
             };
-            let controlled = if acceptance.control.is_some() {
+            let (evidence, reply) = Evidence::receive(node, &link, incoming).await?;
+            let observation = state.propose_report(&evidence)?;
+            let (response, completed) = if acceptance.control.is_some() {
                 let serial = acceptance.next()?;
-                let proposal = state.propose_native_observation(
-                    serial,
-                    node,
-                    &incoming.message,
-                    started.elapsed(),
-                )?;
+                let proposal =
+                    state.propose_native_report(serial, observation, started.elapsed())?;
                 let completed = acceptance.permit(proposal.clone()).await?;
-                Some((proposal, completed))
+                let response = state
+                    .accept_native_work(proposal, started.elapsed())
+                    .and_then(|outcome| {
+                        ensure!(
+                            outcome.outbound.is_empty(),
+                            "native observation unexpectedly dispatched a command"
+                        );
+                        Ok(outcome.response)
+                    });
+                (response, Some(completed))
             } else {
-                None
+                (state.accept_report(observation), None)
             };
             let result = async {
-                let response = if let Some((proposal, _)) = &controlled {
-                    let (outbound, response) =
-                        state.accept_native_proposal(proposal.clone(), started.elapsed())?;
-                    ensure!(
-                        outbound.is_empty(),
-                        "native observation unexpectedly dispatched a command"
-                    );
-                    response
-                } else {
-                    let proposal = state.propose_observation(node, &incoming.message)?;
-                    state.accept_observation(proposal)?
-                };
-                if let Some(response) = response {
-                    let result = if let Some(reply) = incoming.reply.take() {
-                        reply
-                            .reply(
-                                link.seal(response).map_err(anyhow::Error::msg)?,
-                                wire::deadline(),
-                            )
-                            .await
-                            .map_err(anyhow::Error::from)
-                    } else {
-                        ensure!(
-                            wire::action(&response).map_err(anyhow::Error::msg)? != "NodeUpAck",
-                            "NodeUp is missing its original correlated reply context"
-                        );
-                        link.send(response).await.map_err(anyhow::Error::msg)
-                    };
-                    if let Err(error) = result {
+                if let Some(response) = response? {
+                    if let Err(error) = response.send(&link, reply).await {
                         if !pairs
                             || !link.terminal_error().as_ref().is_some_and(transport_loss)
                                 && !state.is_lost_pair(node)
@@ -617,16 +596,13 @@ async fn drive(
                         *slot = None;
                     }
                 } else {
-                    ensure!(
-                        incoming.reply.is_none(),
-                        "unexpected correlated native request"
-                    );
+                    ensure!(reply.is_none(), "unexpected correlated native request");
                 }
                 publish(state, previous, observe)?;
                 Ok(())
             }
             .await;
-            if let Some((_, completed)) = controlled {
+            if let Some(completed) = completed {
                 finish_native(completed, result)?;
             } else {
                 result?;

@@ -7,7 +7,9 @@ pub mod authority;
 pub mod config;
 mod dispatch;
 mod handover;
+mod logical;
 pub mod observer;
+mod owner;
 mod replacement;
 #[cfg(test)]
 mod tests;
@@ -20,11 +22,13 @@ use fube_node::{
         controlled::{BindingId, ControlledNode},
         dispatch::{ActionId, ActionKind},
         wire::{self, Link, Target, Targets},
+        LogicalNode,
     },
     local::Node,
 };
 use fube_ra::{entity as ra, protocol::*};
 use fube_ra_store::{MemoryBackend, Settings, Store};
+use owner::Owner;
 use serde::Serialize;
 use std::{
     fs::{self, OpenOptions},
@@ -117,6 +121,8 @@ struct Host {
     reply_attempt: Option<(ActionId, ActionKind)>,
     #[cfg(feature = "kind-faults")]
     held_peer_reply: Option<ActionId>,
+    #[cfg(feature = "kind-faults")]
+    delayed_activate: Option<(BindingId, Box<Incoming>)>,
     build_reply_writes: u64,
     configuration_reply_writes: u64,
     configuration_replays: u64,
@@ -124,10 +130,13 @@ struct Host {
     last_activate_generation: Option<i64>,
     activation_replays: u64,
     early_activation_held: bool,
+    logical_replays: u64,
     get_lsn_submissions: u64,
+    #[cfg(feature = "kind-faults")]
+    get_lsn_retries: u64,
     fm_loss: Option<String>,
     unattached: Option<Box<Node>>,
-    node: Option<ControlledNode>,
+    node: Option<Owner>,
     store: Option<Arc<Store>>,
     next_offer: usize,
     bootstrapped: bool,
@@ -136,6 +145,7 @@ struct Host {
     authority: Option<Arc<authority::Authority>>,
     replacement: replacement::Updates,
     handover: handover::Handover,
+    coordination: Option<handover::Coordination>,
 }
 
 impl Host {
@@ -214,6 +224,8 @@ impl Host {
             reply_attempt: None,
             #[cfg(feature = "kind-faults")]
             held_peer_reply: None,
+            #[cfg(feature = "kind-faults")]
+            delayed_activate: None,
             build_reply_writes: 0,
             configuration_reply_writes: 0,
             configuration_replays: 0,
@@ -221,7 +233,10 @@ impl Host {
             last_activate_generation: None,
             activation_replays: 0,
             early_activation_held: false,
+            logical_replays: 0,
             get_lsn_submissions: 0,
+            #[cfg(feature = "kind-faults")]
+            get_lsn_retries: 0,
             fm_loss: None,
             node: None,
             unattached: None,
@@ -233,6 +248,7 @@ impl Host {
             authority,
             replacement: replacement::Updates::new(events),
             handover: handover::Handover::default(),
+            coordination: None,
         };
         owner.status("starting", None)?;
         Ok(owner)
@@ -272,14 +288,20 @@ impl Host {
     }
 
     fn status(&self, stage: &str, outcome: Option<&Outcome>) -> Result<()> {
-        let snapshot = self.node.as_ref().map(ControlledNode::snapshot);
-        let local = self.node.as_ref().map(ControlledNode::local_status);
-        let pending = self.node.as_ref().map(ControlledNode::pending);
+        let snapshot = self.node.as_deref().map(ControlledNode::snapshot);
+        let local = self.node.as_deref().map(ControlledNode::local_status);
+        let pending = self.node.as_ref().map(Owner::pending);
+        let route = self
+            .node
+            .as_ref()
+            .and_then(Owner::logical)
+            .map(|n| n.route().1);
         let state = snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.committed.as_ref());
         let mut status = serde_json::json!({
             "schema_version": 1, "protocol_profile": match self.lifetime {
+                Lifetime::DisposablePair if route.is_some() => "external-fm-volatile-logical-pair-v2",
                 Lifetime::FixedNode => "external-fm-volatile-configured-v1",
                 Lifetime::DisposablePair => "external-fm-volatile-pair-v2",
             },
@@ -288,10 +310,10 @@ impl Host {
             "name": self.config.name, "address": self.config.node.address, "stage": stage,
             "control_bootstrapped": self.bootstrapped,
             "control_unknown": self.error.is_some() || self.control_error().is_some(),
-            "fm_connected": self.fm.as_ref().is_some_and(Self::live),
+            "fm_connected": route.map_or_else(|| self.fm.as_ref().is_some_and(Self::live), logical::connected),
             "fm_instance": self.node.as_ref().map(|node| node.fm_session().source.instance),
             "peers_connected": self.peers.iter().filter(|peer| peer.link.as_ref().is_some_and(Self::live)).count(),
-            "application_pid": self.node.as_ref().and_then(ControlledNode::process_status).map(|process| process.pid),
+            "application_pid": self.node.as_deref().and_then(ControlledNode::process_status).map(|process| process.pid),
             "runtime_root": local.as_ref().and_then(|s| s.runtime_root),
             "host_replacement": local.as_ref().and_then(|s| s.host_replacements.last()),
             "host_replacement_count": local.as_ref().map_or(0, |s| s.host_replacement_count),
@@ -336,10 +358,29 @@ impl Host {
             "adapter_pending": pending.as_ref().map_or(0, |p| p.tracked),
             "semantic_pending": pending.as_ref().map_or(0, |p| p.semantic),
             "adapter_error": self.fm_loss, "peer_error": self.peers.iter().find_map(|p| p.loss.as_ref()),
-            "peer_command_error": self.node.as_ref().and_then(ControlledNode::peer_command_error),
+            "peer_command_error": self.node.as_deref().and_then(ControlledNode::peer_command_error),
             "control_error": self.control_error(),
             "error": self.error.as_deref().or(self.control_error()), "cleanup": outcome,
         });
+        if let Some(phase) = route {
+            status["logical_route"] = format!("{phase:?}").into();
+            status["logical_replays"] = self.logical_replays.into();
+            #[cfg(feature = "kind-faults")]
+            {
+                status["delayed_activate"] = self.delayed_activate.is_some().into();
+                status["get_lsn_retries"] = self.get_lsn_retries.into();
+                let logs = self
+                    .node
+                    .as_ref()
+                    .expect("logical owner")
+                    .application_logs();
+                status["build_callbacks"] = logs
+                    .iter()
+                    .filter(|line| line.contains("LOCAL_CALLBACK build_replica"))
+                    .count()
+                    .into();
+            }
+        }
         if let (Some(p), Some(node)) = (&pending, &self.node) {
             #[cfg(feature = "kind-faults")]
             if let Some(reply) = p
@@ -390,7 +431,9 @@ impl Host {
                 status["failover_activation_acks"] = swap.activated.len().into();
                 status["queued_failover_replies"] = queued_replies(&swap.body).into();
             }
-            status["add_replica_submissions"] = self.add_replica_submissions.into();
+            if route.is_none() {
+                status["add_replica_submissions"] = self.add_replica_submissions.into();
+            }
             status["build_reply_writes"] = self.build_reply_writes.into();
             status["configuration_reply_writes"] = self.configuration_reply_writes.into();
             status["configuration_replays"] = self.configuration_replays.into();
@@ -578,12 +621,21 @@ impl Host {
 
     fn attach(&mut self, description: NodeDescription) -> Result<()> {
         let ingress = self.config.ingress()?;
-        let (node, binding) = ControlledNode::new(
-            *self.unattached.take().expect("fresh Node"),
-            ingress,
-            description,
-            self.fm.as_ref().expect("bootstrapped FM"),
-        )
+        let fresh = *self.unattached.take().expect("fresh Node");
+        let fm = self.fm.as_ref().expect("bootstrapped FM");
+        let logical = self.lifetime == Lifetime::DisposablePair
+            && self
+                .config
+                .authority
+                .as_ref()
+                .is_some_and(|a| a.cohort.allocation.spec.logical_fm);
+        let (node, binding) = if logical {
+            LogicalNode::new(fresh, ingress, description, fm.clone())
+                .map(|(node, id)| (Owner::Logical(Box::new(node)), id))
+        } else {
+            ControlledNode::new(fresh, ingress, description, fm)
+                .map(|(node, id)| (Owner::Configured(Box::new(node)), id))
+        }
         .map_err(|error| {
             self.unattached = Some(error.node);
             error.reason
@@ -596,11 +648,7 @@ impl Host {
                 node.register_peer(&peer.placement.identity.native()?, link.clone())?,
             );
         }
-        node.start(
-            &self.config.package,
-            &self.config.application,
-            &self.config.parameters,
-        )
+        node.start(&self.config)
     }
 
     fn drive_node(&mut self, stopping: bool) -> Result<()> {
@@ -614,7 +662,7 @@ impl Host {
                 }
             }
         }
-        result
+        result.or_else(|error| self.route_failure(error))
     }
 
     async fn close_replica(&mut self, deadline: Instant) -> Result<()> {
@@ -661,7 +709,11 @@ impl Host {
         let Some(node) = &mut self.node else {
             return Ok(());
         };
-        node.begin_shutdown(deadline);
+        if node.logical().is_some() {
+            self.revoke_fm(deadline)?;
+        }
+        let node = self.node.as_mut().expect("retained Node");
+        node.begin_shutdown(deadline)?;
         let app_pid = node.process_status().map(|process| process.pid);
         let root = node.local_status().runtime_root.map(Path::to_path_buf);
         let failed_pair = self.lifetime == Lifetime::DisposablePair && self.error.is_some();
@@ -685,8 +737,10 @@ impl Host {
             }
             node.drive()?;
             // A failed control exchange must not strand a Hosting release.
-            if let Err(error) = node.collect(Instant::now()) {
-                self.fail(error);
+            if let Owner::Configured(node) = node {
+                if let Err(error) = node.collect(Instant::now()) {
+                    self.fail(error);
+                }
             }
             if let Err(error) = self.poll_events() {
                 self.fail(error);

@@ -99,9 +99,9 @@ accepts writes. Test direct clients, not just the Kubernetes Service.
 ## FM restart with surviving RAs
 
 The cases below describe the pinned configured-link implementation.
-[R10's logical profile](fm-handover.md#r10-recovery-contract) also supports
-replay without the terminated Node's links. Its [process coverage](fm-handover.md#upstream-process-coverage)
-does not replace qualification with real Pod loss and operator restart.
+[R10's opt-in logical profile](fm-handover.md#r10-recovery-contract) instead
+allows eligible peer work to finish before inventory and can replay a single
+held result without the terminated Node's links. See [logical KinD journeys](../../kuberic-kind-tests/README.md#logical-fm-recovery).
 
 ### Healthy admitted membership
 
@@ -119,11 +119,12 @@ after the Service is disabled and discovery points to the successor does
    requires a drained owner and a completed local configuration, authorizes
    the exact successor under RA's generation lock and dials the same FM
    Service. The application and RA stay alive.
-2. The [new FM](../../kuberic-fm/src/recovery.rs) negotiates a native generation
-   proposal and update. It checks each correlated LFUM upload against the
+2. The [new FM](../../kuberic-fm/src/recovery.rs) proposes a generation to
+   all participants and waits for [host readiness](fm-handover.md#configured-recovery-barrier)
+   before any update. It checks each correlated LFUM upload against the
    expected Node, service, partition, roles, endpoints and identities.
-   A second proposal is held until that Node's send and receive generations
-   both advance and no LFUM upload remains.
+   Each host confirms that the RA consumed the ACK, its send and receive
+   generations both advanced and no LFUM upload remains.
 3. All three inventories must agree. The FM reconstructs the admission
    request for the committed Primary, not necessarily the bootstrap
    Primary. The host compares the entire request with the completed
@@ -267,6 +268,18 @@ intent remain unchanged until that single status write.
 
 ### Missing promotion peer replies
 
+**Logical links.** The [logical promotion tests](../../kuberic-kind-tests/README.md#logical-promotion-recovery)
+release each held reply while both survivors are negotiating. Eligible
+peer traffic continues on the original generation. `GetLSN` can install
+the new epoch on the Secondary before `Deactivate` creates its local
+swap. During that gap the Secondary can be idle with only the previous
+completed configuration. The [host](../../kuberic-node/src/handover.rs)
+waits within the original recovery deadline rather than reporting that
+view or rejecting the pending promotion. It still requires the exact
+completed failover, both progress samples at the candidate, agreement of
+the two inventories and replay of the candidate's final result.
+
+**Configured links.**
 The [peer interruption cases](../../kuberic-kind-tests/README.md#restart-during-promotion-peer-exchanges)
 delay a real reply on the surviving Secondary before FM loss. Both Nodes
 remain on generation one after the successor claims the parent. Releasing
@@ -299,10 +312,11 @@ the candidate's application callback held, its RA reports Primary at
 `Catchup` with both progress samples but no service endpoint. The other
 survivor has installed the requested epoch for `GetLSN` and still retains
 the previous completed configuration. Neither can prove a completed swap.
-The [Node handover checks](../../kuberic-node/src/handover.rs) reject both
-views before generation negotiation.
+The configured [Node handover checks](../../kuberic-node/src/handover.rs)
+reject both views. The logical profile can negotiate while waiting for
+the role callback and the remaining peer exchanges to complete.
 
-Releasing the callback after refusal opens a listener and advances the
+On configured links, releasing the callback after refusal opens a listener and advances the
 candidate to `Deactivate`, not `Complete`. The old FM is disconnected;
 the new one cannot replay the result. Keep the loss, three voters and
 failed Pod. Do not retry the election, advertise the endpoint or allocate
@@ -322,7 +336,7 @@ must install the catch-up replica set and wait for write quorum before
 returning the result to the RA. An endpoint and two election samples
 are not evidence that either step finished.
 
-The [two catch-up cases](../../kuberic-kind-tests/README.md#restart-during-promotion-catch-up)
+The [two configured catch-up cases](../../kuberic-kind-tests/README.md#restart-during-promotion-catch-up)
 stop the FM separately during installation and during the quorum wait.
 The listener rejects both direct reads and writes while the callback is
 held. After release, the candidate reaches `Deactivate` and serves the
@@ -331,12 +345,16 @@ completed swap to replay. Keep both on the old generation, with routing
 disabled and the original pending loss intact. An FM exit that starts
 during `Deactivate` is a [separate case](#missing-promotion-peer-replies).
 
+With logical routing, release the original callback after the successor
+connects. The candidate must finish catch-up, deactivation and activation
+on generation one before the successor can reconcile the completed swap.
+
 ### Late promotion with an unsent reply
 
 At `End` the surviving Secondary has finished activation. The candidate
 has its acknowledgement but is still waiting for the replicator's
-current-configuration update. On takeover the Secondary can upload its
-stable inventory to FM 2. The candidate rejects handover because its
+current-configuration update. On takeover the Secondary can connect to
+FM 2, but cannot advance generation. The candidate rejects handover because its
 swap is not complete. While the callback is held, a direct read succeeds
 and a write is refused.
 
@@ -348,7 +366,7 @@ The candidate is no longer quiescent. This differs from a
 [lost status write](#pending-primary-promotion), where the original FM
 received the reply before exiting.
 
-FM 2 cannot prove the result from one inventory. It times out and leaves
+FM 2 cannot start the inventory round. It times out and leaves
 the original three voters, accepted loss and failed Pod intact. **A direct
 client can still commit writes** on the native two-voter configuration.
 Neither the disabled Service nor the missing reply proves that the writer
@@ -363,11 +381,38 @@ cannot treat that as another loss from a stable three-member configuration.
 It retains the two-member result and the assignment and reports control
 uncertainty. A disconnect is not proof of physical exit.
 
-Even a verified supervisor exit does not authorize reusing the slot. The
-operator blocks, withdraws routing and retains the repair, failed Pod and
-ConfigMap. A new allocation would require a separate retirement decision
-for this successor. The [KinD case](../../kuberic-kind-tests/README.md#replacement-loss-during-copy)
-keeps the original FM owner and interrupts copy before `admitRepair`.
+The operator blocks and withdraws routing without waiting for the kubelet.
+When the retained Failed Pod confirms the observed running container and
+exact supervisor report, [record the physical exit](../../kuberic-operator/src/pairs.rs)
+in `status.failedReplacement` by parent resource-version CAS. The record
+binds the failed successor's Pod, immutable ConfigMap, placement, container
+and two PIDs to the removal epoch. It can arrive after `Blocked`. Keep the
+original `pairRetirement`, two voters, assignment, failed Pod and finalizer.
+An accepted `admitRepair` is a different cut and cannot acquire this record.
+The [KinD cases](../../kuberic-kind-tests/README.md#replacement-loss-during-copy)
+keep the original FM owner and interrupt copy before `admitRepair`.
+
+**No further allocation.** Physical exit is not proof that the Primary
+retired the remote Idle. In R10 even successful [native removal](../../fube/crates/libs/fube-ra/src/peer.rs#L1535-L1566)
+retains the old `RemoteIdle` result. A [different Node instance](../../fube/crates/libs/fube-ra/src/peer.rs#L542-L552)
+does not overwrite that entry. [Repair admission](../../fube/crates/libs/fube-ra/src/reconfiguration.rs#L1244-L1257)
+requires exactly one remote Idle for the current unit. Changing just the
+peer link or allocating another Pod cannot satisfy that contract.
+
+Continuation requires a successful native retirement that fences late
+build results and excludes the retired Idle from the next admission.
+Then a separate parent CAS would have to preserve both failed identities,
+advance the Node instance and replica identifiers past both, and bind a
+fresh Pod and ConfigMap without changing the two voters or their epoch.
+Only a new build and separate admission could give that replica a vote.
+
+The narrow upstream regression case is A.1 removed, A.2 lost during copy,
+then A.3 built on the same Node ID. After the Primary completes the exact
+`RemoveReplica` for A.2 and the host fences and replaces its peer, fube
+must distinguish that retired entry from a live build. Require A.3 admission
+with a single fresh copy, ignore late A.2 completions, and still refuse
+admission with an unresolved A.2 removal. Do not relax the one-live-Idle
+check or change same-instance retry semantics.
 
 ### Completed build before admission
 
@@ -416,7 +461,7 @@ If copy finishes after disconnect, the Primary's RA records success but
 the [controlled owner](../../fube/crates/libs/fube-node/src/control/controlled.rs) queues
 `AddReplicaReply`. Without an active FM route it cannot send the reply.
 `fm_quiescent` rejects the nonempty queue. The other two Nodes
-can negotiate the successor generation, but they cannot authorize the
+cannot advance to the successor generation or authorize the
 missing Primary's replay. The FM times out and the operator keeps routing
 disabled, the Idle nonvoting and C and repair unchanged. Do not clear the
 queue, recreate the owner, forward the reply to a new FM or retry
@@ -433,11 +478,11 @@ voters, the bound successor and `admitRepair`. The Primary has **two**
 activation acknowledgements, so it cannot use the single-missing-reply
 activation path. A restart at this point is not a lost status write.
 
-Both Secondaries can upload their completed views to FM 2. The Primary
+Both Secondaries can connect to FM 2 but stay on generation one. The Primary
 rejects handover before the final callback returns. When it returns, the
 Primary reaches `Complete` with a successful `DoReconfigurationReply`
 queued on generation one. That delivery is still outstanding. Two stable
-uploads cannot authorize the three-voter status commit, another build or
+Secondary views cannot authorize the three-voter status commit, another build or
 another allocation. FM 2 times out with the original intent intact.
 
 Unlike a [change of Primary](#late-promotion-with-an-unsent-reply), this
@@ -488,7 +533,8 @@ Kubernetes record is allocated.
 2. Keep client routing disabled. The [Node](../../kuberic-node/src/handover.rs)
    waits for the replacement's original callback and peer obligations to
    [drain before handover](fube-node-api.md#fm-handover). The Primary can
-   negotiate generation two while still at `Activate`. After preparing the
+   connect while still at `Activate`, but no generation update is sent
+   before all three participants are ready. After preparing the
    successor it holds incoming activation replies and outgoing retries
    until submission of the exact successor replay. Delayed traffic remains
    subject to native generation checks; old replies are not relabelled

@@ -46,6 +46,174 @@ async fn receive(link: &Link) -> Message {
     incoming.message
 }
 
+async fn no_command(link: &Link) {
+    assert!(link
+        .receive(Instant::now() + Duration::from_millis(40))
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn recovery_waits_for_every_grant_then_every_lfum_confirmation() {
+    recovery_round("holder").await;
+}
+
+#[tokio::test]
+async fn a_stale_holder_on_the_last_source_cannot_release_inventory() {
+    recovery_round("former").await;
+}
+
+async fn recovery_round(last_holder: &str) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = support::config();
+    let std::net::SocketAddr::V4(address) = listener.local_addr().unwrap() else {
+        unreachable!()
+    };
+    config.fm.address = address;
+    config.schema_version = kuberic_fm::Lifetime::DisposablePair as u32;
+    let mut original = State::new(config.clone()).unwrap();
+    support::bootstrap(&mut original, &config);
+    let replies = support::serving(&mut original);
+    let committed = decode_do_reconfiguration_reply(&replies[3].1).unwrap().0;
+    let recovery = kuberic_fm::Recovery {
+        expected: original.status().completed_configuration.unwrap(),
+        names: (1..=3).map(|i| format!("node{i}")).collect(),
+        removed: None,
+        pending_removal: None,
+        pending_build: None,
+        pending_admission: None,
+    };
+    config.fm.generation += 1;
+    config.fm.identity.instance += 1;
+    let scope = |holder: &str| {
+        kuberic_fm::RecoveryScope::new(&config, &recovery, "parent", holder, &["a", "b", "c"])
+            .unwrap()
+    };
+    let (invalidate, invalidated) = oneshot::channel();
+    let (status, mut observed) = watch::channel(State::new(config.clone()).unwrap().status());
+    let fm = tokio::spawn(kuberic_fm::run_controlled(
+        config.clone(),
+        listener,
+        std::future::pending(),
+        async { invalidated.await.unwrap() },
+        tokio::sync::mpsc::channel(1).1,
+        kuberic_fm::NativeControl {
+            recovery: Some((recovery.clone(), scope("holder"))),
+            resume_activation: Default::default(),
+            pair_events: Some(tokio::sync::mpsc::channel(1).1),
+            work: tokio::sync::mpsc::channel(1).0,
+            notify: std::sync::Arc::new(|| Ok(())),
+        },
+        move |value| {
+            status.send_replace(value.clone());
+            Ok(())
+        },
+    ));
+    let first = connect(&config, 0, 1).await;
+    let primary = connect(&config, 1, 1).await;
+    no_command(&first).await;
+    let peers = [first, primary, connect(&config, 2, 1).await];
+    let generation = config.generation().unwrap();
+    for peer in &peers {
+        let incoming = peer.receive(wire::deadline()).await.unwrap().unwrap();
+        incoming
+            .reply
+            .unwrap()
+            .generation_proposal(peer, |header| {
+                assert_eq!(header, generation);
+                Ok(GenerationProposalReply {
+                    proposed: header.number.clone(),
+                    current: header.number,
+                    error: 0,
+                })
+            })
+            .await
+            .unwrap();
+    }
+    let mut last = scope(last_holder).connect(&config.nodes[2]).await.unwrap();
+    let mut first = scope("holder").connect(&config.nodes[0]).await.unwrap();
+    let mut primary = scope("holder").connect(&config.nodes[1]).await.unwrap();
+    first.inventory(async { Ok(()) }).await.unwrap();
+    primary.inventory(async { Ok(()) }).await.unwrap();
+    no_command(&peers[0]).await;
+    last.inventory(async { Ok(()) }).await.unwrap();
+    if last_holder != "holder" {
+        let error = tokio::time::timeout(Duration::from_secs(3), fm)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("foreign recovery grant"),
+            "{error:#}"
+        );
+        assert_eq!(observed.borrow().phase, Phase::ControlUnknown);
+        for peer in peers {
+            assert!(!matches!(peer.receive(wire::deadline()).await, Ok(Some(_))));
+            peer.close().await.unwrap();
+        }
+        return;
+    }
+    for (index, peer) in peers.iter().enumerate() {
+        assert_eq!(
+            decode_generation_update(&receive(peer).await).unwrap().1,
+            generation
+        );
+        let upload = LfumUpload {
+            generation: generation.number.clone(),
+            node: decode_node_up(&support::node_up(&config, index))
+                .unwrap()
+                .node,
+            any_replica_found: true,
+            units: fubst::serde::ObjectArray(vec![FailoverUnitInfo {
+                unit: committed.unit.clone(),
+                service: config.service.native(),
+                report_from_primary: index == 1,
+                replicas: fubst::serde::ObjectArray(
+                    committed
+                        .replicas
+                        .0
+                        .iter()
+                        .map(|replica| ReplicaInfo {
+                            description: replica.clone(),
+                            intermediate_role: NativeReplicaRole::None,
+                        })
+                        .collect(),
+                ),
+                ..Default::default()
+            }]),
+        };
+        assert_eq!(
+            peer.lfum_upload(wire::LfumUploadRequest::new(&upload).unwrap())
+                .await
+                .unwrap(),
+            Some(generation.clone())
+        );
+    }
+    first.consumed(async { Ok(()) }).await.unwrap();
+    primary.consumed(async { Ok(()) }).await.unwrap();
+    no_command(&peers[1]).await;
+    last.consumed(async { Ok(()) }).await.unwrap();
+    let replay = receive(&peers[1]).await;
+    assert_eq!(
+        decode_do_reconfiguration(&replay).unwrap().0,
+        recovery.replay(&config, &committed.replicas.0).unwrap()
+    );
+    peers[1].send(replies[3].1.clone()).await.unwrap();
+    wait_status(&mut observed, |s| s.phase == Phase::Serving).await;
+    invalidate.send("test complete".into()).unwrap();
+    assert!(fm
+        .await
+        .unwrap()
+        .unwrap_err()
+        .to_string()
+        .contains("test complete"));
+    for peer in peers {
+        peer.close().await.unwrap();
+    }
+}
+
 async fn wait_status(receiver: &mut watch::Receiver<Status>, predicate: impl Fn(&Status) -> bool) {
     let observed = tokio::time::timeout(Duration::from_secs(3), receiver.wait_for(predicate))
         .await
@@ -110,6 +278,99 @@ enum Scenario {
     PairLoss,
 }
 
+async fn bootstrap(config: &Config) -> Vec<Link> {
+    let mut peers = Vec::new();
+    for node in 0..3 {
+        let link = connect(config, node, 1).await;
+        let (ack, generation) = link
+            .node_up(&decode_node_up(&support::node_up(config, node)).unwrap())
+            .await
+            .unwrap();
+        ack.validate_fresh_activated(&FabricVersionInstance::native_default())
+            .unwrap();
+        assert_eq!(generation, config.generation().unwrap());
+        let report = ReplicaUp {
+            last: true,
+            ..ReplicaUp::default()
+        };
+        link.send(replica_up_message(&report, Owner::Fm).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            decode_replica_up_reply(&receive(&link).await).unwrap().0,
+            report
+        );
+        peers.push(link);
+    }
+    peers
+}
+
+#[tokio::test]
+async fn shared_payloads_do_not_make_distinct_native_operations_interchangeable() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = support::config();
+    let std::net::SocketAddr::V4(address) = listener.local_addr().unwrap() else {
+        unreachable!()
+    };
+    config.fm.address = address;
+    let (status, observed) = watch::channel(State::new(config.clone()).unwrap().status());
+    let fm = tokio::spawn(kuberic_fm::run(
+        config.clone(),
+        listener,
+        std::future::pending::<Result<()>>(),
+        move |value| {
+            status.send_replace(value.clone());
+            Ok(())
+        },
+    ));
+    let peers = bootstrap(&config).await;
+    let update = ServiceTypeUpdate {
+        types: fubst::serde::ObjectArray(vec![config.service.native().service_type]),
+        sequence: 17,
+    };
+    let expected = (
+        ServiceTypeUpdateReply { sequence: 17 },
+        config.generation().unwrap(),
+    );
+    peers[0]
+        .send(service_type_enabled_message(&update).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        decode_service_type_enabled_reply(&receive(&peers[0]).await).unwrap(),
+        expected
+    );
+    peers[0]
+        .send(service_type_disabled_message(&update).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        decode_service_type_disabled_reply(&receive(&peers[0]).await).unwrap(),
+        expected
+    );
+
+    let primary = &peers[config.primary_index().unwrap()];
+    let (request, _) = decode_add_primary(&receive(primary).await).unwrap();
+    primary
+        .send(add_instance_reply_message(&support::ready_reply(&request), Owner::Fm).unwrap())
+        .await
+        .unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(4), fm)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("unsupported external-FM report"),
+        "{error:#}"
+    );
+    assert_eq!(observed.borrow().phase, Phase::ControlUnknown);
+    assert!(observed.borrow().service_endpoint.is_none());
+    for peer in peers {
+        peer.close().await.unwrap();
+    }
+}
+
 async fn scripted_lifecycle(scenario: Scenario, forwarded: bool) {
     let mut config = support::config();
     let pairs = scenario == Scenario::PairLoss;
@@ -150,29 +411,7 @@ async fn scripted_lifecycle(scenario: Scenario, forwarded: bool) {
     } else {
         tokio::spawn(kuberic_fm::run(config.clone(), listener, shutdown, publish))
     };
-    let mut peers = Vec::new();
-    for node in 0..3 {
-        let link = connect(&config, node, 1).await;
-        let (ack, generation) = link
-            .node_up(&decode_node_up(&support::node_up(&config, node)).unwrap())
-            .await
-            .unwrap();
-        ack.validate_fresh_activated(&FabricVersionInstance::native_default())
-            .unwrap();
-        assert_eq!(generation, config.generation().unwrap());
-        let report = ReplicaUp {
-            last: true,
-            ..ReplicaUp::default()
-        };
-        link.send(replica_up_message(&report, Owner::Fm).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(
-            decode_replica_up_reply(&receive(&link).await).unwrap().0,
-            report
-        );
-        peers.push(link);
-    }
+    let peers = bootstrap(&config).await;
     let mut committed = None;
     let mut initial_configuration = None;
     let mut completed_requests = vec![Vec::<Message>::new(); 3];

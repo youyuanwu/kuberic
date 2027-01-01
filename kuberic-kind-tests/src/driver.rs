@@ -179,8 +179,13 @@ pub fn copy_barrier(
             std::fs::write(&gate, b"hold before peer send")?;
         } else if release {
             ensure!(
-                status["fm_connected"] == false
-                    && reply["kind"] == cut.reply()
+                (if cohort.allocation.spec.logical_fm {
+                    status["logical_route"] == "Negotiating"
+                        && status["generations"]["send"] == 1
+                        && status["generations"]["receive"] == 1
+                } else {
+                    status["fm_connected"] == false
+                }) && reply["kind"] == cut.reply()
                     && reply["target"]
                         == serde_json::to_value(
                             fm.nodes[0].identity.native().map_err(anyhow::Error::msg)?
@@ -296,12 +301,32 @@ pub fn copy_barrier(
                 "not the original role before transition: {status}"
             );
             std::fs::write(&gate, b"hold configuration callback")?;
+            if activation && cohort.allocation.spec.logical_fm {
+                let release_at = if node_index == cohort.fm_config()?.primary_index()? {
+                    "uploaded"
+                } else {
+                    "ready"
+                };
+                std::fs::write(
+                    config.run_directory.join("kind-ActivateRetry.block"),
+                    release_at,
+                )?;
+            }
         } else if release {
             ensure!(
                 held.exists()
                     && !released.exists()
                     && (barrier != Barrier::Catchup(CatchupCut::Install) || !installed.exists())
-                    && status["fm_connected"] == connected_release
+                    && if promotion && !connected_release && cohort.allocation.spec.logical_fm {
+                        status["logical_route"] == "Negotiating"
+                            && status["generations"]["send"] == 1
+                            && status["generations"]["receive"] == 1
+                    } else if (connected_release || activation) && cohort.allocation.spec.logical_fm
+                    {
+                        status["logical_route"] != "Active"
+                    } else {
+                        status["fm_connected"] == connected_release
+                    }
                     && status["fm_instance"] == 1
                     && if promotion {
                         status["primary_swap_stage"] == stage && status["replica_role"] == 4
@@ -366,7 +391,11 @@ pub fn copy_barrier(
             ensure!(
                 held.exists()
                     && !retired.exists()
-                    && status["fm_connected"] == (activation || replay)
+                    && if replay && cohort.allocation.spec.logical_fm {
+                        status["logical_route"] != "Active"
+                    } else {
+                        status["fm_connected"] == (activation || replay)
+                    }
                     && status["fm_instance"] == 1,
                 "unexpected FM session at copy release"
             );

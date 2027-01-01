@@ -32,6 +32,35 @@ the replacement registers empty and joins through native copy and admission.
 See the [authority protocol](../docs/replica-manager/authority.md). This
 does not cover machine loss, partitions or simultaneous crashes.
 
+## Logical FM routing
+
+With the current CRD and `--experimental-disposable-pairs`, select the
+profile on a **fresh** set:
+
+```yaml
+spec:
+  disposablePairs: true
+  logicalFm: true
+```
+
+Omitting `logicalFm` keeps configured links. The choice is frozen with
+the allocation, including for replacement Pods. It cannot be changed on
+a running set. It does not enable takeover by itself: also enable the
+healthy restart flag and the applicable repair restart flag below.
+
+Fube owns the FM connection and keeps eligible peer work running while
+the operator is absent. Before changing generation, the successor waits
+for every required Node's [inventory readiness](../docs/replica-manager/fm-handover.md#configured-recovery-barrier).
+After LFUM confirmation, one completed, unsent build or configuration
+reply can be superseded **only** by an applied exact retry with a matching
+result. A missing peer requires a verified, committed loss and the exact
+closed predecessor binding. A failed write, missing participant or expired
+grant never authorizes replay or a new assignment.
+
+`logical_route` reports the current route phase. `logical_replays` counts
+successful held-result supersessions, not writes or FM acceptance. All
+pending work is volatile. A Pod that exits still needs a fresh replacement.
+
 ## Healthy FM restart
 
 `--experimental-healthy-fm-restart` additionally requires
@@ -107,6 +136,12 @@ candidate. It does not rerun the election or accept a redirected winner.
 The failed Pod stays retained and routing stays disabled until the two-voter
 configuration and new Primary commit together.
 
+With `spec.logicalFm: true`, the original survivors can finish their
+in-progress [promotion exchanges, role change and catch-up](../kuberic-kind-tests/README.md#logical-promotion-recovery)
+while the new FM waits. The first candidate must still finish the original
+swap before either Node can upload inventory. A pending callback or a
+queued peer reply is not a vote. Configured links still block at these cuts.
+
 **`Blocked` does not mean the writer stopped.** An
 [unfinished role change](../docs/replica-manager/reconfiguration.md#unfinished-primary-role-change)
 can expose a direct Pod listener with reads granted and writes pending.
@@ -123,13 +158,18 @@ when the first replacement has completed native copy but the operator
 exited before committing `admitRepair`. The two voters and the bound Idle
 must still be running. Neither removal nor admission restart flags are needed.
 
+If the bound Idle exits before `admitRepair`, both FM profiles block instead.
+`status.failedReplacement` records a [verified physical exit](../docs/replica-manager/reconfiguration.md#replacement-loss-during-copy)
+separately from `status.pairRetirement`. A disconnect alone leaves this field
+absent. Neither a restart nor another allocation is authorized by the record.
+
 The successor disables routing and checks all three inventories. The Primary
 must retain the exact successful build and return the same `AddReplicaReply`.
 Only then can normal repair commit the admission intent and serve through
 the two-member quorum. An opened Idle or active copy is insufficient; see
 the [replay contract](../docs/replica-manager/reconfiguration.md#completed-build-before-admission).
 
-If the operator exits **during** copy, the original build can finish with
+On configured links, if the operator exits **during** copy, the original build can finish with
 its reply still queued on the disconnected Primary. The successor cannot
 adopt that reply. A missing Primary connection at the recovery deadline
 leaves the set `Blocked` and routing disabled. In the Primary's local
@@ -138,7 +178,7 @@ leaves the set `Blocked` and routing disabled. In the Primary's local
 These diagnostics are not a recovery store.
 
 `offline_reply` is a [read-only delivery observation](../docs/replica-manager/validation.md#reply-retirement-review)
-for disposable pairs. It identifies a single matching success first seen
+for configured disposable pairs. It identifies a single matching success first seen
 without an FM link to send on, with its operation, observed FM instance,
 generation and replica epoch. A matching queue count alone is weaker: a
 failed send can leave the reply queued. Neither signal proves which link

@@ -245,16 +245,17 @@ need the same fix. Keep the refusal cases as negative controls.
 
 [The R10 pin](fm-handover.md#r10-recovery-contract) provides typed bindings,
 membership-aware replay, fenced replacement and attach-first startup.
-Migrate Kuberic's typed operations on configured links first.
-Kuberic owns [participant readiness, LFUM confirmation and source identity](fm-handover.md#kuberic-integration).
-Follow the [acceptance order](fm-handover.md#acceptance-order) before opt-in.
+Both configured lifetimes now use [typed FM operations](../../kuberic-fm/src/operations.rs).
+The opt-in [logical host](../../kuberic-node/src/logical.rs) uses the same
+[readiness and LFUM barrier](fm-handover.md#configured-recovery-barrier).
+Keep the [acceptance order](fm-handover.md#acceptance-order) for extending coverage.
 
 | Interruption | What prevents recovery | Required before enabling continuation |
 |---|---|---|
 | [Copy finishes after FM loss](validation.md#unsent-build-reply-at-handover) | The Primary cannot dial until the unsent reply drains. | Exercise logical replay with a freshly rebound peer, three consistent inventory views, one copy and one admission. |
 | Final `End` callback during [removal](reconfiguration.md#late-secondary-removal-with-an-unsent-reply), [promotion](reconfiguration.md#late-promotion-with-an-unsent-reply) or [admission](reconfiguration.md#late-admission-with-an-unsent-reply) | Handover was already refused when the final reply became available. Direct writes can commit despite disabled routing. | Bound the wait and revalidate the same owner, intent and bindings. Require [native completion and exact replay](validation.md#unsent-configuration-reply-at-handover) and preserve all acknowledged writes. |
-| Promotion during [role change](reconfiguration.md#unfinished-primary-role-change), [catch-up](reconfiguration.md#interrupted-promotion-catch-up) or [peer exchange](reconfiguration.md#missing-promotion-peer-replies) | The configured profile stops peer traffic. | Repeat [R10 failover after process exit](fm-handover.md#upstream-process-coverage) with Pod loss. Coordinate both survivors before changing generation and require the original completed swap. |
-| [Replacement fails before admission](reconfiguration.md#replacement-loss-during-copy) | The two voters and failed successor binding are still authoritative. | Define a separate Kuberic retirement and allocation decision. Neither a timeout nor the original predecessor's exit authorizes reuse. |
+| Promotion during [role change](reconfiguration.md#unfinished-primary-role-change), [catch-up](reconfiguration.md#interrupted-promotion-catch-up) or [peer exchange](reconfiguration.md#missing-promotion-peer-replies) | The configured profile stops peer traffic. | [Logical KinD journeys](../../kuberic-kind-tests/README.md#logical-promotion-recovery) require both survivors to complete the original swap before changing generation. |
+| [Replacement fails before admission](reconfiguration.md#replacement-loss-during-copy) | Both profiles record the verified exit without retiring the Primary's remote Idle. | Require native retirement with late-result fencing, then a separate allocation CAS advancing past both failed identities. |
 
 The [unequal-progress experiment](validation.md#required-variant-responsive-survivors-with-unequal-progress)
 is a separate fixture gap: withholding a `GetLSNReply` does not produce

@@ -13,6 +13,23 @@ pub(crate) struct Grant {
 }
 
 impl Grant {
+    pub(crate) fn recovery_scope(
+        &self,
+        recovery: &kuberic_fm::Recovery,
+    ) -> crate::Result<kuberic_fm::RecoveryScope> {
+        let owner = &self
+            .expected
+            .native_authority
+            .as_ref()
+            .ok_or("missing recovery owner")?
+            .owner;
+        self.expected
+            .cohort()
+            .ok_or("missing recovery bindings")?
+            .recovery_scope(owner, recovery)
+            .map_err(crate::err)
+    }
+
     fn new(sets: &Api<KubericSet>, set: &KubericSet) -> Self {
         Self {
             sets: Arc::new(sets.clone()),
@@ -95,6 +112,10 @@ fn checked(
 ) -> Result<(FrozenCohort, NativeOwner)> {
     validate_authority(set)?;
     let status = set.status.as_ref().context("missing pair status")?;
+    ensure!(
+        status.failed_replacement.is_none(),
+        "failed Idle cannot authorize pair launch or peer replacement"
+    );
     let cohort = status.cohort().context("missing pair bindings")?;
     let owner = &status
         .native_authority
@@ -341,6 +362,109 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn logical_redial_requires_a_fresh_matching_parent_and_keeps_the_original_generation() {
+        use crate::{handover::Handover, wire};
+        use kube::client::Body;
+        use tokio::net::TcpSocket;
+
+        for changed in [false, true] {
+            // Reserve the port without listening until the first dial has failed.
+            let socket = TcpSocket::new_v4().unwrap();
+            socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let root = tempfile::tempdir().unwrap();
+            let mut set = recovering();
+            set.spec.logical_fm = true;
+            set.spec.package_path = root.path().join("package").display().to_string();
+            let status = set.status.as_mut().unwrap();
+            let allocation = status.allocation.as_mut().unwrap();
+            allocation.spec = set.spec.clone();
+            allocation.fm.address = Some(socket.local_addr().unwrap().to_string());
+            let cohort = status.cohort().unwrap();
+            let mut config = crate::Config::for_cohort(&cohort, 1).unwrap();
+            config.run_directory = root.path().join("pod-2");
+            let mut successor = config.fm.clone();
+            successor.identity.instance += 1;
+            successor.generation += 1;
+            let recovery = kuberic_api::restart_recovery(&set).unwrap();
+            let mut next = set.clone();
+            if changed {
+                next.status
+                    .as_mut()
+                    .unwrap()
+                    .native_authority
+                    .as_mut()
+                    .unwrap()
+                    .owner
+                    .holder_id = uuid::Uuid::new_v4().to_string();
+            }
+            let mut replies = [set.clone(), next].into_iter();
+            let client = Client::new(
+                tower::service_fn(move |_: http::Request<Body>| {
+                    let body = serde_json::to_vec(&replies.next().unwrap()).unwrap();
+                    async move { Ok::<_, std::io::Error>(http::Response::new(Body::from(body))) }
+                }),
+                "test",
+            );
+            let grant = Grant::new(&Api::namespaced(client, "test"), &set);
+            let (mut host, remotes) =
+                crate::tests::starting_host_with(config, b"#!/bin/sh\nexec sleep 60\n").await;
+            host.attach(Default::default()).unwrap();
+            host.handover.request(successor, Box::new(recovery), grant);
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while !matches!(host.handover, Handover::Redial(..)) {
+                    host.poll_events().unwrap();
+                    host.advance_handover().await.unwrap();
+                    tokio::task::yield_now().await;
+                }
+                let listener = socket.listen(1).unwrap();
+                let drive = async {
+                    while !matches!(host.handover, Handover::Blocked) && host.fm_loss.is_some() {
+                        host.advance_handover().await.unwrap();
+                        host.poll_events().unwrap();
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                };
+                if changed {
+                    drive.await;
+                    assert!(matches!(host.handover, Handover::Blocked));
+                    assert!(host.fm_loss.as_ref().unwrap().contains("authority changed"));
+                } else {
+                    let (_, session) = tokio::join!(drive, async {
+                        wire::accept(
+                            listener.accept().await.unwrap().0,
+                            wire::Role::Fm,
+                            wire::deadline(),
+                        )
+                        .await
+                        .unwrap()
+                    });
+                    assert!(matches!(host.handover, Handover::Negotiating(_)));
+                    assert_eq!(
+                        host.node
+                            .as_ref()
+                            .unwrap()
+                            .generation_state()
+                            .receive
+                            .generation,
+                        1
+                    );
+                    drop(session);
+                }
+            })
+            .await
+            .unwrap();
+            let outcome = host.shutdown().await;
+            assert!(
+                outcome.channels_closed && outcome.executor_closed && outcome.application_cleaned,
+                "{outcome:?}"
+            );
+            for link in remotes {
+                link.close().await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_successful_read_cannot_be_reused_after_a_wait_or_api_failure() {
         use kube::client::Body;
         let original = recovering();
@@ -470,6 +594,23 @@ mod tests {
             .container_id = Some("another-container".into());
         validate_authority(&changed).unwrap();
         assert!(revalidate(&expected, changed).is_err());
+
+        let mut failed = set.clone();
+        let status = failed.status.as_mut().unwrap();
+        status.phase = ControllerPhase::Blocked;
+        status.service_endpoint = None;
+        let cohort = status.cohort().unwrap();
+        status.failed_replacement = Some(Box::new(kuberic_api::FailedReplacement {
+            binding: cohort.bindings[0].clone(),
+            removal_epoch: status.configuration_epoch.unwrap(),
+            container_id: "idle-container".into(),
+            host_pid: 18,
+            application_pid: 23,
+        }));
+        validate_authority(&failed).unwrap();
+        assert!(checked(&failed, &cohort, 0).is_err());
+        assert!(checked(&failed, &cohort, 1).is_err());
+        assert!(revalidate(&expected, failed).is_err());
 
         set.status
             .as_mut()

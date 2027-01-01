@@ -8,7 +8,9 @@ owns configured-link dispatch for both Kuberic Node lifetimes. The FM,
 application runtime, Kubernetes observer and supervisor remain separate.
 This guide describes the configured API. The pin also provides
 [`LogicalNode`](fm-handover.md#r10-recovery-contract) as a separate
-attachment profile, not a mode of `rebind_fm`. Kuberic has not enabled it.
+attachment profile, not a mode of `rebind_fm`. Fresh disposable pairs can
+[opt in](../../kuberic-operator/README.md#logical-fm-routing). In that profile
+only `LogicalNode` reads FM frames; Kuberic still owns peer link input.
 
 ## Bootstrap and ownership
 
@@ -172,12 +174,12 @@ check; never reconstruct the frame or move it to a different executor.
    returns a new binding ID. A failed installation requires fresh preparation.
 4. **Negotiate.** Admit only the approved generation exchanges and recovery
    traffic. Keep polling the owner's correlated local failover unit map
-   (LFUM) upload. Hold [Kuberic's post-upload probe](../../kuberic-fm/src/recovery.rs#L619-L659)
+   (LFUM) upload. Withhold [host confirmation](fm-handover.md#configured-recovery-barrier)
    until the RA consumes the LFUM acknowledgement and the send and receive
    generations match the grant. Validate replay against committed intent. A Primary
    recovering a build must match the original ready Idle; for a promotion
    use the completed swap at that epoch, not an older admission.
-5. **Activate.** Call `activate_fm(new_id)` only after Kuberic's probe,
+5. **Activate.** Call `activate_fm(new_id)` only after local LFUM confirmation,
    inventory checks and any required exact replay submission. `Retained`
    is not submission. Session activation does not commit membership or
    authorize Service routing.

@@ -2,25 +2,26 @@
 
 [Configured links](#dispatch-decisions) | [Logical FM recovery after pair loss](fm-handover.md) | [Node integration guide](fube-node-api.md) | [Migration](#migration-and-acceptance)
 
-**Status: both Node lifetimes use `ControlledNode`.**
+**Default: both Node lifetimes use `ControlledNode`.**
 [youyuanwu/fube#135](https://github.com/youyuanwu/fube/pull/135) introduced
 `fube_node::control::ControlledNode`. [youyuanwu/fube#138](https://github.com/youyuanwu/fube/pull/138) added the
 [lifecycle, reply and failure-fencing APIs](fube-node-compatibility.md#what-the-new-pin-covers).
 The [Kuberic dispatch loop](../../kuberic-node/src/dispatch.rs) uses one
 owner after fresh NodeUp. This does not enable additional recovery cases.
 
-**Logical routing is pinned but not enabled.** [R10](fm-handover.md#r10-recovery-contract)
+**Logical routing is opt-in for fresh disposable pairs.** [R10](fm-handover.md#r10-recovery-contract)
 includes typed operation tables and `LogicalNode` with replay after
 verified peer exit, fenced replacement and attach-before-start. Kuberic
-still needs to coordinate readiness across Pods before switching profiles.
+selects one [owner](../../kuberic-node/src/owner.rs) from the immutable
+allocation and coordinates [readiness across Pods](fm-handover.md#configured-recovery-barrier).
 
 **Decision:** keep the drive loop in `kuberic-node-host`. Kuberic discovers
 the Failover Manager (FM) and peers, validates Kubernetes authority and
 selects an authorized route. `ControlledNode` owns the local Node, native
 Reconfiguration Agent (RA) execution, ingress, send attempts, timers and
 semantic acknowledgements. Kuberic cannot rewrite an action or manufacture
-its completion. No new sidecar, wire protocol or persistent Pod store is
-needed.
+its completion. The host readiness exchange uses the existing FM Service;
+it requires no sidecar or persistent Pod store.
 
 Using `fube-ra` alone would make Kuberic implement Hosting registration,
 leases, application IPC and callback delivery. Embedding a complete Node
@@ -233,7 +234,7 @@ authority, promotion or Pod replacement. These are downstream requirements:
 2. **Routing and replacement.** Register exact bindings, preserve retained
    input and test stale identities, capacity refusal and partial rebinds.
 3. **FM recovery.** Carry the existing parent rechecks across the new drain
-   and rebind boundaries. Preserve Kuberic's recovery probe, exact replay
+   and rebind boundaries. Preserve Kuberic's readiness barrier, exact replay
    checks and retained-input semantics, and test grant revocation.
 4. **Diagnostics and shutdown.** Use the [pinned lifecycle and reply APIs](fube-node-compatibility.md).
    Account for buffered receipts, fence failed pairs against queued host
@@ -245,8 +246,8 @@ authority, promotion or Pod replacement. These are downstream requirements:
    incomplete promotion and late unsent replies must still block takeover.
 
 For R10, follow the [downstream acceptance order](fm-handover.md#acceptance-order).
-Keep the configured-link controls and repeat the [physical-loss cases](fm-handover.md#upstream-process-coverage) in KinD
-before enabling logical recovery after pair loss. Do not add [reply retirement](validation.md#reply-retirement-review)
+Keep the configured-link controls alongside [logical KinD journeys](../../kuberic-kind-tests/README.md#logical-fm-recovery).
+Do not add [reply retirement](validation.md#reply-retirement-review)
 to the configured profile or switch profiles on a running Node.
 
 The boundary works when Kuberic can change FM discovery without modifying

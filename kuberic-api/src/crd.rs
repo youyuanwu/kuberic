@@ -48,6 +48,8 @@ impl ServiceTemplate {
 pub struct KubericSetSpec {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disposable_pairs: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub logical_fm: bool,
     #[schemars(range(min = 3, max = 3))]
     pub replicas: u32,
     pub image: String,
@@ -178,6 +180,17 @@ pub struct PairRetirement {
     pub vacated: bool,
 }
 
+/// Physical exit of a bound, unadmitted Idle, not a native removal receipt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FailedReplacement {
+    pub binding: Binding,
+    pub removal_epoch: i64,
+    pub container_id: String,
+    pub host_pid: u32,
+    pub application_pid: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RemovalReplay {
@@ -196,6 +209,32 @@ pub struct FrozenCohort {
 }
 
 impl FrozenCohort {
+    pub fn recovery_scope(
+        &self,
+        owner: &NativeOwner,
+        recovery: &kuberic_fm::Recovery,
+    ) -> Result<kuberic_fm::RecoveryScope> {
+        ensure!(
+            crate::successor_of(owner, &self.allocation.fm),
+            "invalid recovery owner"
+        );
+        let mut config = self.fm_config()?;
+        config.fm.identity.instance = owner.instance;
+        config.fm.generation = owner.generation;
+        let pods = self
+            .bindings
+            .iter()
+            .map(|b| b.pod_uid.as_str())
+            .collect::<Vec<_>>();
+        kuberic_fm::RecoveryScope::new(
+            &config,
+            recovery,
+            &self.allocation.resource_uid,
+            &owner.holder_id,
+            &pods,
+        )
+    }
+
     pub fn node_parameters(&self, index: usize) -> Result<Vec<(String, String)>> {
         let binding = self
             .bindings
@@ -211,6 +250,10 @@ impl FrozenCohort {
     }
 
     pub fn fm_config(&self) -> Result<kuberic_fm::Config> {
+        ensure!(
+            !self.allocation.spec.logical_fm || self.allocation.spec.disposable_pairs,
+            "logical FM requires disposable pairs"
+        );
         ensure!(
             self.bindings.len() == 3 && self.allocation.nodes.len() == 3,
             "incomplete frozen cohort"
@@ -501,6 +544,8 @@ impl From<&kuberic_fm::Switchover> for SwitchoverStatus {
 pub struct KubericSetStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pair_retirement: Option<Box<PairRetirement>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_replacement: Option<Box<FailedReplacement>>,
     pub phase: ControllerPhase,
     pub allocation: Option<Allocation>,
     pub bindings: Option<Vec<Binding>>,

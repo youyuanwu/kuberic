@@ -624,8 +624,8 @@ impl ProcessFm {
         let recovery = if let Some((owner, recovery)) = takeover {
             config.fm.identity.instance = owner.instance;
             config.fm.generation = owner.generation;
-            recovery.validate(&config)?;
-            Some(recovery)
+            let scope = cohort.recovery_scope(owner, &recovery)?;
+            Some((recovery, scope))
         } else {
             None
         };

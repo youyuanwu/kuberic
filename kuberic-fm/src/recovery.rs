@@ -6,11 +6,12 @@ use fubst::serde::ObjectArray;
 use tokio::net::TcpListener;
 
 use crate::{
+    operations::{Command, Delivery, Evidence},
     AcceptedIntent, AuthorityProjection, CompletedConfiguration, Config, Lifetime, PairReplacement,
     PairTermination, State,
 };
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct RemovedPair {
     pub termination: PairTermination,
     pub replication_endpoint: String,
@@ -33,7 +34,7 @@ impl ActivationRecovery {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Recovery {
     /// Required replay result, not authority to publish it.
     pub expected: CompletedConfiguration,
@@ -562,6 +563,7 @@ impl Recovery {
         links: &mut [Option<Link>],
         state: &State,
         resume_activation: ActivationRecovery,
+        scope: crate::RecoveryScope,
     ) -> Result<State> {
         let (primary_index, _) = self.layout(config)?;
         let generation = config.generation()?;
@@ -588,7 +590,7 @@ impl Recovery {
             let channel = wire::accept(stream, wire::Role::Fm, wire::deadline())
                 .await
                 .map_err(anyhow::Error::msg)?;
-            let link = links[index].insert(
+            links[index] = Some(
                 Link::new(
                     channel,
                     config.fm.identity.native().map_err(anyhow::Error::msg)?,
@@ -600,7 +602,17 @@ impl Recovery {
                 )
                 .map_err(anyhow::Error::msg)?,
             );
+        }
+        for link in links.iter().flatten() {
             confirm_generation(link, &generation).await?;
+        }
+        let barrier = scope.collect(listener, links).await?;
+        ensure!(
+            links.iter().flatten().all(Link::is_live),
+            "lost a participant before inventory"
+        );
+        for (index, link) in links.iter().enumerate() {
+            let Some(link) = link else { continue };
             let update = NodeRequest::generation_update(&GenerationUpdate::default(), &generation)
                 .map_err(anyhow::Error::msg)?;
             NodeClient::new(link)
@@ -647,9 +659,12 @@ impl Recovery {
                     == wire::ReplyOutcome::HandedOff,
                 "LFUM upload retired before acknowledgement"
             );
-            // The host holds this probe until its RA has consumed the LFUM ACK.
-            confirm_generation(link, &generation).await?;
         }
+        barrier.consumed().await?;
+        ensure!(
+            links.iter().flatten().all(Link::is_live),
+            "lost a participant before replay"
+        );
         let primary = links[primary_index].as_ref().context("missing Primary")?;
         let build = self
             .pending_build
@@ -657,7 +672,7 @@ impl Recovery {
             .map(|_| self.build_replay(config, &inventories))
             .transpose()?;
         let request = if let Some(build) = &build {
-            add_replica_message(&build.request, &generation)?
+            Command::AddReplica(build.request.clone())
         } else {
             let request = &replay
                 .as_ref()
@@ -666,9 +681,11 @@ impl Recovery {
             if let Some(info) = activating {
                 self.validate_activation(config, primary_index, &info, request, resume_activation)?;
             }
-            do_reconfiguration_message(request, &generation)?
+            Command::DoReconfiguration(request.clone())
         };
-        primary.send(request).await.map_err(anyhow::Error::msg)?;
+        Delivery::new(primary_index, generation, request)?
+            .send(primary, None)
+            .await?;
         let incoming = primary
             .receive(wire::deadline())
             .await
@@ -678,14 +695,15 @@ impl Recovery {
             incoming.reply.is_none() && links.iter().flatten().all(Link::is_live),
             "lost a survivor before replay"
         );
+        let (evidence, _) = Evidence::receive(primary_index, primary, incoming).await?;
         if let Some(build) = build {
-            state.restored_build(self, descriptions, build, &incoming.message)
+            state.restored_build(self, descriptions, build, evidence)
         } else {
             state.restored_configuration(
                 self,
                 descriptions,
                 replay.context("missing configuration")?,
-                &incoming.message,
+                evidence,
             )
         }
     }

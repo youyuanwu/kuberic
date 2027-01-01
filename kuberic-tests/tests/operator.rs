@@ -229,6 +229,24 @@ async fn missing_cleanup_retention_after_publication_blocks_without_reinstalling
 }
 
 #[tokio::test]
+async fn logical_fm_requires_a_fresh_disposable_pair_allocation() {
+    let fixture = Fixture::new().await;
+    let mut set = fixture.set().await;
+    set.spec.logical_fm = true;
+    Api::<KubericSet>::namespaced(fixture.client.clone(), NAMESPACE)
+        .replace(NAME, &PostParams::default(), &set)
+        .await
+        .unwrap();
+    let outcome = fixture.controller.reconcile(NAME).await.unwrap();
+    assert!(outcome
+        .blocked
+        .unwrap()
+        .contains("logical FM requires disposable pairs"));
+    assert!(fixture.fm.allocation().await.unwrap().is_none());
+    assert!(fixture.pods().await.is_empty());
+}
+
+#[tokio::test]
 async fn deployed_process_backend_cannot_enable_local_pair_recovery() {
     let fixture = Fixture::new().await;
     let mut set = fixture.set().await;

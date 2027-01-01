@@ -44,6 +44,59 @@ pub(crate) fn validate_rebind(
     Ok(())
 }
 
+/// A control failure may block the set before the kubelet reports termination.
+/// Only record the exit once the running-container observation and retained
+/// resources independently agree; never delay blocking to obtain this proof.
+pub(crate) fn failed_replacement(
+    observation: &Observation,
+) -> Option<kuberic_api::FailedReplacement> {
+    let exit = observation.pair_exit.as_ref()?;
+    let container_id = exit.container_id.as_ref()?;
+    let set = &observation.set;
+    let status = set.status.as_ref()?;
+    let retired = status.pair_retirement.as_ref()?;
+    let native = status.native_authority.as_ref()?;
+    if status.failed_replacement.is_some()
+        || !retired.vacated
+        || native.accepted.is_some()
+        || native.owner.holder_id != observation.fm_holder_id
+        || set.metadata.deletion_timestamp.is_some()
+        || !matches!(
+            status.phase,
+            crate::ControllerPhase::Restoring | crate::ControllerPhase::Blocked
+        )
+    {
+        return None;
+    }
+    let cohort = status.cohort()?;
+    let index = cohort
+        .allocation
+        .nodes
+        .iter()
+        .position(|n| n.node_id == retired.node_id)?;
+    let binding = cohort.bindings.get(index)?;
+    let pod = observation.pods.get(index)?.as_ref()?;
+    let map = observation.config_maps.get(index)?.as_ref()?;
+    metadata(&pod.metadata, set, &cohort.allocation, false).ok()?;
+    metadata(&map.metadata, set, &cohort.allocation, false).ok()?;
+    if binding.pod_uid != exit.pod_uid
+        || map.uid().as_ref() != Some(&binding.config_map_uid)
+        || !resources::matches_config(map, &cohort, index).ok()?
+        || &crate::processes::PodProcesses::confirmed_exit(pod, &cohort, index, container_id)
+            .ok()?
+            != exit
+    {
+        return None;
+    }
+    Some(kuberic_api::FailedReplacement {
+        binding: binding.clone(),
+        removal_epoch: retired.removal_epoch?,
+        container_id: container_id.clone(),
+        host_pid: exit.host_pid,
+        application_pid: exit.application_pid,
+    })
+}
+
 pub(crate) fn plan(observation: &Observation, settings: &Settings) -> Result<Option<Plan>> {
     let set = &observation.set;
     let Some(status) = &set.status else {

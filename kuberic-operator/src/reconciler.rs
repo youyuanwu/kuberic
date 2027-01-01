@@ -963,6 +963,7 @@ impl Reconciler {
                 }
             }
         }
+        let failed_replacement = crate::pairs::failed_replacement(&current);
         let mut changed = false;
         if let Some(mut service) = current.service {
             let original_service = current
@@ -1009,6 +1010,14 @@ impl Reconciler {
         next.phase = ControllerPhase::Blocked;
         next.service_endpoint = None;
         next.reason = Some(reason.clone());
+        if let Some(failed) = failed_replacement {
+            let mut candidate = current.set.clone();
+            next.failed_replacement = Some(Box::new(failed));
+            candidate.status = Some(next.clone());
+            if kuberic_api::validate_authority(&candidate).is_err() {
+                next.failed_replacement = None;
+            }
+        }
         if current.set.status.as_ref() != Some(&next) {
             match self.status(&current.set, next).await {
                 Ok(()) => changed = true,
