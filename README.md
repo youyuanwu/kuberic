@@ -53,6 +53,8 @@ to finish eligible peer work and replay a completed, unsent result after FM loss
 An additional [healthy FM restart](kuberic-operator/README.md#healthy-fm-restart)
 opt-in supports a single takeover after initial admission or completed pair
 repairs, including admission after a failed Idle.
+A separate [Idle retirement opt-in](kuberic-operator/README.md#restart-during-idle-retirement)
+can replay a completed native removal while the failed Pod is still retained.
 With [role-specific restart flags](kuberic-operator/README.md#restart-after-pair-removal),
 two survivors can also resume repair after committed Secondary removal or
 Primary failover, before the failed Pod is deleted.

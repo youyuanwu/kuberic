@@ -29,6 +29,8 @@ enum Operation {
         experimental_admission_restart: bool,
         #[arg(long, requires = "experimental_healthy_fm_restart")]
         experimental_build_restart: bool,
+        #[arg(long, requires = "experimental_healthy_fm_restart")]
+        experimental_idle_retirement_restart: bool,
         #[arg(long, env = "POD_NAMESPACE")]
         namespace: String,
         #[arg(long, env = "POD_IP")]
@@ -70,6 +72,7 @@ async fn main() -> Result<()> {
             experimental_pending_promotion_restart,
             experimental_admission_restart,
             experimental_build_restart,
+            experimental_idle_retirement_restart,
             namespace,
             advertise_ip,
             node_port,
@@ -120,6 +123,11 @@ async fn main() -> Result<()> {
             };
             let operator = if experimental_build_restart {
                 operator.with_build_restart()
+            } else {
+                operator
+            };
+            let operator = if experimental_idle_retirement_restart {
+                operator.with_idle_retirement_restart()
             } else {
                 operator
             };

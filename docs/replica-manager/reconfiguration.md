@@ -329,8 +329,10 @@ The [KinD cases](../../kuberic-kind-tests/README.md#retry-a-failed-idle)
 keep the original FM owner and interrupt repair before `admitRepair`.
 
 **Automatic retry.** Physical exit does not prove that the Primary retired
-its remote Idle. The [original logical FM](failed-idle-retirement.md)
-must accept native removal and separately authorize A.3.
+its remote Idle. The [logical FM](failed-idle-retirement.md)
+must accept native removal and separately authorize A.3. A successor can
+[replay completed removal](failed-idle-retirement.md#fm-restart-during-retirement)
+before A.2 cleanup.
 Neither A.2's loss nor A.3's build changes the two voters or their epoch.
 
 ### Completed build before admission

@@ -64,12 +64,15 @@ pub(crate) struct RepairRecoveryPolicy {
     pending_removal: bool,
     pending_promotion: bool,
     build: bool,
+    idle_retirement: bool,
     admission: bool,
 }
 
 impl RepairRecoveryPolicy {
     pub(crate) fn allows(self, recovery: &kuberic_fm::Recovery) -> bool {
-        if recovery.pending_removal.is_some() && recovery.primary_removed() {
+        if recovery.retiring_idle.is_some() {
+            self.idle_retirement
+        } else if recovery.pending_removal.is_some() && recovery.primary_removed() {
             self.pending_promotion
         } else if recovery.pending_removal.is_some() {
             self.pending_removal
@@ -154,6 +157,11 @@ impl Operator {
         self
     }
 
+    pub fn with_idle_retirement_restart(mut self) -> Self {
+        self.repair_restart.idle_retirement = true;
+        self
+    }
+
     async fn owner(&self, set: &KubericSet) -> Result<Arc<Owner>> {
         let uid = set.uid().context("KubericSet has no UID")?;
         ensure!(
@@ -201,11 +209,10 @@ impl Operator {
                         ) && self.repair_restart.allows(&recovery))
                 })
         });
-        if let Some(retired) = recovery
-            .and_then(|s| s.pair_retirement.as_ref())
-            .filter(|r| !r.vacated)
-        {
-            processes.retain_container(retired)?;
+        if let Some(status) = recovery.filter(|s| {
+            s.pair_retirement.as_ref().is_some_and(|r| !r.vacated) || s.failed_replacement.is_some()
+        }) {
+            processes.retain_container(status)?;
         }
         let processes = Arc::new(processes);
         let predecessor = recovery

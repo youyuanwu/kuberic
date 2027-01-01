@@ -1,6 +1,8 @@
 #![cfg(target_os = "linux")]
 
-use kuberic_kind_tests::{host::Cluster, CatchupCut, ConfigurationCut, IdleCut, PeerCut, Scenario};
+use kuberic_kind_tests::{
+    host::Cluster, CatchupCut, ConfigurationCut, IdleCut, IdleRestart, PeerCut, Scenario,
+};
 
 fn retry_idle(cut: IdleCut) {
     let cluster = Cluster::from_env().unwrap();
@@ -9,7 +11,7 @@ fn retry_idle(cut: IdleCut) {
             .scenario(Scenario::RetryIdle {
                 cut,
                 promoted,
-                restart: false,
+                restart: IdleRestart::None,
             })
             .unwrap();
     }
@@ -41,7 +43,33 @@ fn healthy_fm_restart_after_failed_idle_readmission() {
         .scenario(Scenario::RetryIdle {
             cut: IdleCut::Ready,
             promoted: true,
-            restart: true,
+            restart: IdleRestart::Admitted,
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn idle_retirement_fm_restart_before_removal_commit() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RetryIdle {
+            cut: IdleCut::Ready,
+            promoted: true,
+            restart: IdleRestart::PendingRemoval,
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn idle_retirement_fm_restart_after_removal_commit() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RetryIdle {
+            cut: IdleCut::Queued,
+            promoted: false,
+            restart: IdleRestart::Removed,
         })
         .unwrap();
 }

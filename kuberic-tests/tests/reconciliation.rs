@@ -11,6 +11,7 @@ use support::*;
 
 fn stable_recovery(state: &State) -> kuberic_fm::Recovery {
     kuberic_fm::Recovery {
+        retiring_idle: None,
         pending_removal: None,
         pending_build: None,
         pending_admission: None,
@@ -245,6 +246,7 @@ fn build_replay_matches_the_original_request_only_for_consistent_idle_views() {
         let pair = state.status().pair_replacement.unwrap();
         config.nodes[victim] = pair.replacement.clone();
         let recovery = kuberic_fm::Recovery {
+            retiring_idle: None,
             pending_removal: None,
             pending_build: Some(Box::new(pair)),
             pending_admission: None,
@@ -322,6 +324,7 @@ fn removed_pair_replay_requires_the_committed_exit_and_both_survivors() {
             .unwrap();
         let removed = proposal.removed_pair();
         let recovery = kuberic_fm::Recovery {
+            retiring_idle: None,
             pending_removal: None,
             pending_build: None,
             pending_admission: None,
@@ -569,6 +572,31 @@ fn failed_idle_requires_exit_and_exact_primary_removal_before_one_new_assignment
             state.observe(build.node, &add).unwrap();
             let remove = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
             let request = decode_remove_replica(&remove.message).unwrap().0;
+            let mut recovery = stable_recovery(&state);
+            let retirement = kuberic_fm::IdleRetirement {
+                assignment: state.status().pair_replacement.unwrap(),
+                exit: idle.clone(),
+                before: state.authority_projection(),
+            };
+            assert_eq!(
+                retirement
+                    .request(survivors.unit.clone(), config.service.native())
+                    .unwrap(),
+                request
+            );
+            recovery.retiring_idle = Some(Box::new(retirement));
+            recovery.validate(&config).unwrap();
+            assert!(recovery.replay(&config, &survivors.replicas.0).is_err());
+            let mut changed = recovery.clone();
+            changed
+                .retiring_idle
+                .as_mut()
+                .unwrap()
+                .exit
+                .placement
+                .identity
+                .instance += 1;
+            assert!(changed.validate(&config).is_err());
             let mut reply = decode_add_replica_reply(&add).unwrap().0;
             assert_eq!(
                 request.replica,

@@ -121,11 +121,14 @@ fn checked(
     let status = set.status.as_ref().context("missing pair status")?;
     ensure!(
         status.failed_replacement.as_ref().is_none_or(|failed| {
-            failed.vacated
+            (failed.vacated
                 && status
                     .bindings
                     .as_ref()
-                    .is_some_and(|bindings| !bindings.contains(&failed.binding))
+                    .is_some_and(|bindings| !bindings.contains(&failed.binding)))
+                || (status.phase == ControllerPhase::Recovering
+                    && launch.bindings[local] != failed.binding
+                    && kuberic_api::restart_recovery(set).is_ok_and(|r| r.retiring_idle.is_some()))
         }),
         "failed Idle cannot authorize pair launch or peer replacement"
     );
@@ -592,6 +595,7 @@ mod tests {
         authority.members.remove("1");
         authority.repair = Some(kuberic_api::NativeRepairIntent {
             idle_removed: None,
+            idle_ready_endpoint: None,
             node_id: "1".into(),
             predecessor: kuberic_api::NativePredecessor {
                 replica_id: 10,

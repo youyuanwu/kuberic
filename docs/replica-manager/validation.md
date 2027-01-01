@@ -145,6 +145,10 @@ The Kubernetes journeys use disposable pairs and logical routing throughout.
   They preserve all three current replicas, the Primary endpoint and
   acknowledged data across generation negotiation and require a new Service
   write. The A.3 case then promotes the rebuilt member in another repair.
+- [x] **FM restart during Idle retirement:** [KinD](../../kuberic-kind-tests/README.md#restart-during-idle-retirement)
+  interrupts the removal status write or holds cleanup of the failed Pod.
+  Require exact successful native removal replay, unchanged voters and
+  epoch, fresh A.3 admission and continuing writes after promoting A.3.
 - [x] **FM restart with one removed pair:** [KinD](../../kuberic-kind-tests/README.md#restart-with-two-survivors)
   holds the failed Pod after Secondary removal or completed Primary failover.
   It restarts the operator, checks the committed Primary and both surviving

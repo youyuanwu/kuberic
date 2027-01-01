@@ -152,7 +152,7 @@ when the first replacement has completed native copy but the operator
 exited before committing `admitRepair`. The two voters and the bound Idle
 must still be running. Neither removal nor admission restart flags are needed.
 
-If the bound Idle exits before `admitRepair`, only the original live FM can retry.
+If the bound Idle exits before `admitRepair`, the build flag does not apply.
 `status.failedReplacement` records a [verified physical exit](../docs/replica-manager/reconfiguration.md#replacement-loss-during-copy)
 separately from `status.pairRetirement`. A disconnect alone leaves this field
 absent. Neither a restart nor another allocation is authorized by the record.
@@ -169,6 +169,21 @@ leaves the set `Blocked` and routing disabled. In the Primary's local
 `status.json`, check `fm_instance`, `fm_quiescent` and `remote_builds`:
 `result: 0` with `queued_replies: 1` means successful copy, not admission.
 These diagnostics are not a recovery store.
+
+## Restart during Idle retirement
+
+Use `--experimental-idle-retirement-restart` with
+`--experimental-healthy-fm-restart` and the current generated CRD. This
+covers the first failed replacement after the Primary completed its native
+removal and drained the reply, **before the failed Pod is deleted**.
+The operator may have exited before or after committing `idleRemoved: true`.
+
+The successor rechecks the retained container exit, both live voters and
+the Primary's exact successful removal. It replays `RemoveReplica` in the
+new generation. Only the matching successful reply and parent status
+commit allow cleanup and allocation of A.3. Routing stays disabled until
+A.3 admission. A pending or failed native removal, an undelivered reply,
+missing exit evidence, or an already vacated failed Pod is not covered.
 
 ## Restart before the admission status commit
 

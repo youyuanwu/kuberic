@@ -102,6 +102,14 @@ impl ConfigurationCut {
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdleRestart {
+    None,
+    PendingRemoval,
+    Removed,
+    Admitted,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scenario {
     Bootstrap,
     NodeAuthority,
@@ -111,7 +119,7 @@ pub enum Scenario {
     RetryIdle {
         cut: IdleCut,
         promoted: bool,
-        restart: bool,
+        restart: IdleRestart,
     },
     HealthyFmRestart,
     RepairedFmRestart,
@@ -134,6 +142,16 @@ pub enum Scenario {
 }
 
 impl Scenario {
+    fn retirement_restart(self) -> Option<IdleRestart> {
+        match self {
+            Self::RetryIdle {
+                restart: cut @ (IdleRestart::PendingRemoval | IdleRestart::Removed),
+                ..
+            } => Some(cut),
+            _ => None,
+        }
+    }
+
     fn restarts_fm(self) -> bool {
         self == Self::HealthyFmRestart
             || self.activation_slots().is_some()
@@ -142,6 +160,7 @@ impl Scenario {
             || self.lost_configuration().is_some()
             || self.removed_slot().is_some()
             || self.repairs_before_restart() > 0
+            || self.retirement_restart().is_some()
     }
 
     fn replays_build(self) -> bool {
@@ -159,6 +178,10 @@ impl Scenario {
         matches!(
             self,
             Self::PendingRemovalFmRestart
+                | Self::RetryIdle {
+                    restart: IdleRestart::PendingRemoval,
+                    ..
+                }
                 | Self::PendingPromotionFmRestart
                 | Self::BuildFmRestart
                 | Self::AdmissionFmRestart
@@ -235,7 +258,10 @@ impl Scenario {
         match self {
             Self::RepairedFmRestart
             | Self::SecondaryRepairedFmRestart
-            | Self::RetryIdle { restart: true, .. } => 1,
+            | Self::RetryIdle {
+                restart: IdleRestart::Admitted,
+                ..
+            } => 1,
             Self::RepeatedRepairFmRestart => 2,
             _ => 0,
         }
@@ -252,7 +278,18 @@ impl Scenario {
             Self::DeleteDuringBootstrap => "delete-during-bootstrap",
             Self::StaggeredShutdown => "staggered-shutdown",
             Self::DisposablePairs => "disposable-pairs",
-            Self::RetryIdle { restart: true, .. } => "retry-idle-fm-restart",
+            Self::RetryIdle {
+                restart: IdleRestart::Admitted,
+                ..
+            } => "retry-idle-fm-restart",
+            Self::RetryIdle {
+                restart: IdleRestart::PendingRemoval,
+                ..
+            } => "pending-idle-removal-fm-restart",
+            Self::RetryIdle {
+                restart: IdleRestart::Removed,
+                ..
+            } => "removed-idle-fm-restart",
             Self::RetryIdle { .. } => "retry-idle",
             Self::HealthyFmRestart => "healthy-fm-restart",
             Self::RepairedFmRestart => "repaired-fm-restart",

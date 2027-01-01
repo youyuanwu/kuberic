@@ -91,6 +91,18 @@ pub(super) fn completed_build(remote: &ra::RemoteIdle, body: &AddReplica) -> boo
         })
 }
 
+fn completed_idle_removal(remote: &ra::RemoteIdle, request: &RemoveReplica) -> bool {
+    remote.target == request.replica.node
+        && remote
+            .removal
+            .as_ref()
+            .and_then(|r| r.fm_request.as_deref())
+            == Some(request)
+        && remote.remove_reply().is_some_and(|reply| {
+            kuberic_fm::matches_idle_removal(&request.unit, &request.replica, &reply)
+        })
+}
+
 pub(super) fn success(body: &Configuration) -> ConfigurationReply {
     ConfigurationReply {
         unit: body.unit.clone(),
@@ -138,6 +150,42 @@ fn delayed_activation_requires_the_stable_reply_from_the_exact_replacement() {
         }
         assert!(!exact_activation_reply(&request, &peer, &changed));
     }
+}
+
+#[test]
+fn idle_replay_requires_a_completed_removal_of_the_exact_opened_idle() {
+    let request = RemoveReplica::default();
+    let mut dropped = request.replica.clone();
+    dropped.state = NativeReplicaState::Dropped;
+    dropped.replication_endpoint = "opened".into();
+    let mut remote = ra::RemoteIdle {
+        target: request.replica.node.clone(),
+        body: CreateReplica::new(request.clone(), Default::default()).into(),
+        reply: None,
+        build: None,
+        fm_request: Some(request.clone().into()),
+        fm_operation: Some(1),
+        ready: false,
+        removal: Some(ra::RemoteRemoval {
+            body: request.clone().into(),
+            replica: dropped,
+            fm_request: Some(request.clone().into()),
+            result: Some(0),
+            detail: Default::default(),
+        }),
+    };
+    assert!(completed_idle_removal(&remote, &request));
+    let mut changed = request.clone();
+    changed.replica.state = NativeReplicaState::Ready;
+    changed.replica.replication_endpoint = "opened".into();
+    assert!(!completed_idle_removal(&remote, &changed));
+    for result in [None, Some(-1)] {
+        remote.removal.as_mut().unwrap().result = result;
+        assert!(!completed_idle_removal(&remote, &request));
+    }
+    remote.removal.as_mut().unwrap().result = Some(0);
+    remote.removal.as_mut().unwrap().replica.instance += 1;
+    assert!(!completed_idle_removal(&remote, &request));
 }
 
 #[test]
@@ -247,6 +295,19 @@ fn local_work_pending(pending: &PendingWork) -> bool {
 pub(super) enum Replay {
     Configuration,
     Build,
+    IdleRemoval,
+}
+
+impl Replay {
+    fn for_recovery(recovery: &Recovery) -> Self {
+        if recovery.retiring_idle.is_some() {
+            Self::IdleRemoval
+        } else if recovery.pending_build.is_some() {
+            Self::Build
+        } else {
+            Self::Configuration
+        }
+    }
 }
 
 pub(super) struct Coordination {
@@ -357,11 +418,7 @@ impl Host {
             else {
                 unreachable!()
             };
-            let replay = if recovery.pending_build.is_some() {
-                Replay::Build
-            } else {
-                Replay::Configuration
-            };
+            let replay = Replay::for_recovery(&recovery);
             let until = Instant::now() + Duration::from_secs(45);
             let binding = self.grant_logical(previous, successor, until)?;
             self.coordination = Some(Coordination {
@@ -609,7 +666,7 @@ impl Host {
         let snapshot = node.snapshot();
         let state = snapshot.committed.ok_or("missing stable replica")?;
         let epoch = recovery.expected.configuration_epoch;
-        let removed = recovery.removed.as_ref().map(|r| &r.termination.placement);
+        let removed = recovery.exited().map(|r| &r.placement);
         let build = recovery.pending_build.as_deref();
         let idle = build.is_some_and(|p| p.replacement == self.config.node);
         let failover = state
@@ -652,10 +709,10 @@ impl Host {
                 .removed
                 .as_ref()
                 .map(|r| &r.termination)
-                .or_else(|| build.map(|p| &p.predecessor));
+                .or_else(|| recovery.repair_assignment().map(|p| &p.predecessor));
             if let Some(lost) = lost {
                 let old = &lost.placement;
-                let peer = build.map_or(old, |p| &p.replacement);
+                let peer = recovery.repair_assignment().map_or(old, |p| &p.replacement);
                 if !self.config.peers.contains(peer)
                     || request.unit.previous.configuration != lost.configuration_epoch
                     || (!failover
@@ -681,6 +738,19 @@ impl Host {
                     return Err("recovery changed the retained removal".into());
                 }
             }
+            if let Some(retirement) = &recovery.retiring_idle {
+                if self.config.node.identity.id == recovery.expected.primary_node_id {
+                    let request = retirement
+                        .request(state.body.unit.clone(), state.body.service.clone())
+                        .map_err(err)?;
+                    let remote = state
+                        .remote_idle(&request.replica.node)
+                        .ok_or("missing retired Idle")?;
+                    if !state.fm_primary || !completed_idle_removal(remote, &request) {
+                        return Err("missing exact completed Idle removal".into());
+                    }
+                }
+            }
         }
         if snapshot.fenced
             || state.phase != ra::Phase::Ready
@@ -695,10 +765,6 @@ impl Host {
         {
             return Err("FM recovery requires the quiescent committed membership".into());
         }
-        Ok(if build.is_some() {
-            Replay::Build
-        } else {
-            Replay::Configuration
-        })
+        Ok(Replay::for_recovery(recovery))
     }
 }

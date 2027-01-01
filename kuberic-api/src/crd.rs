@@ -439,6 +439,8 @@ pub struct NativePredecessor {
 pub struct NativeRepairIntent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_removed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_ready_endpoint: Option<String>,
     pub node_id: String,
     pub predecessor: NativePredecessor,
     pub successor: Option<NativeReplicaIdentity>,
@@ -501,6 +503,7 @@ impl NativeAuthority {
         });
         self.repair = projection.repair.as_ref().map(|repair| NativeRepairIntent {
             idle_removed: repair.idle_removed,
+            idle_ready_endpoint: repair.idle_ready_endpoint.clone(),
             node_id: repair.node_id.clone(),
             predecessor: NativePredecessor {
                 replica_id: repair.predecessor.identity.replica_id,

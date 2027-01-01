@@ -46,11 +46,14 @@ If the [bound Idle fails before admission](reconfiguration.md#replacement-loss-d
 `failedReplacement` records its verified container exit without overwriting
 `pairRetirement`. Physical exit alone cannot authorize slot reuse.
 The original owner commits it together with `repair.idleRemoved: false`,
-excluding `admitRepair` for A.2. Native removal acceptance changes that
+excluding `admitRepair` for A.2. If it already accepted the Ready Idle,
+`repair.idleReadyEndpoint` freezes the endpoint for exact removal replay.
+Otherwise the request uses the original InBuild descriptor. Native removal acceptance changes that
 field to `true` before cleanup can mark `failedReplacement.vacated`.
 Only then can the FM allocate the next identity and bind new resource
-UIDs. A.1 and A.2 evidence stays until A.3 admission commits. This
-[protocol](failed-idle-retirement.md) does not support owner takeover.
+UIDs. A.1 and A.2 evidence stays until A.3 admission commits. The
+[retirement takeover](failed-idle-retirement.md#fm-restart-during-retirement)
+requires the retained A.2 Pod and the Primary's completed native removal.
 
 ## Proposed durable state
 

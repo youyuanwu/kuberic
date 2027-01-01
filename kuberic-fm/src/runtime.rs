@@ -360,17 +360,32 @@ async fn drive(
                 "FM recovery deadline".to_string()
             }
         })??;
-        if let Some(before) = recovery.pending_admission.or(recovery.pending_removal) {
+        let replayed = if let Some(idle) = recovery.retiring_idle {
+            Some((
+                idle.before,
+                crate::native::NativeDecision::ReplayedIdle(Box::new(idle.exit)),
+            ))
+        } else {
+            recovery
+                .pending_admission
+                .or(recovery.pending_removal)
+                .map(|before| {
+                    let decision = match recovery.removed {
+                        Some(removed) => {
+                            crate::native::NativeDecision::ReplayedRemoval(Box::new(removed))
+                        }
+                        None => crate::native::NativeDecision::ReplayedAdmission,
+                    };
+                    (*before, decision)
+                })
+        };
+        if let Some((before, decision)) = replayed {
             // Replay proved execution. The parent still holds C and T until
             // the reconciler commits the result and releases this barrier.
-            let decision = match recovery.removed {
-                Some(removed) => crate::native::NativeDecision::ReplayedRemoval(Box::new(removed)),
-                None => crate::native::NativeDecision::ReplayedAdmission,
-            };
             let proposal = NativeProposal::new(
                 acceptance.next()?,
                 config,
-                *before,
+                before,
                 recovered.authority_projection(),
                 recovered.status(),
                 None,

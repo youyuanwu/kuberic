@@ -31,6 +31,24 @@ pub(crate) fn repair_target(placement: &crate::Placement, service: &Service) -> 
     })
 }
 
+pub fn matches_idle_removal(
+    unit: &FailoverUnit,
+    target: &Replica,
+    reply: &RemoveReplicaReply,
+) -> bool {
+    let mut expected = target.clone();
+    expected.state = NativeReplicaState::Dropped;
+    if expected.replication_endpoint.is_empty() {
+        expected
+            .replication_endpoint
+            .clone_from(&reply.replica.replication_endpoint);
+    }
+    reply.error == 0
+        && &reply.unit == unit
+        && !expected.replication_endpoint.is_empty()
+        && reply.replica == expected
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
@@ -540,6 +558,66 @@ impl State {
         Ok(recovered)
     }
 
+    pub(crate) fn restore_retiring_idle(
+        &self,
+        recovery: &crate::Recovery,
+        descriptions: Vec<Option<NodeDescription>>,
+        node: usize,
+        voters: ConfigurationReply,
+    ) -> Result<(Self, Delivery)> {
+        let idle = recovery
+            .retiring_idle
+            .as_ref()
+            .context("missing failed Idle")?;
+        let mut restored = self.restore_nodes(recovery, descriptions)?;
+        let service = &self.initial.service;
+        restored.idle_loss = Some(IdleLoss {
+            original: idle.assignment.predecessor.clone(),
+            target: idle.request(voters.unit.clone(), service.clone())?.replica,
+            started: self.now,
+            termination: Some(idle.exit.clone()),
+            removed: false,
+        });
+        restored.configured = Some(voters);
+        restored.disconnected[node] = true;
+        restored.repair = Some(Repair {
+            node,
+            target: repair_target(&idle.assignment.replacement, service)?,
+            predecessor: RepairPredecessor::Terminated {
+                assignment: Box::new(idle.assignment.clone()),
+                started: self.now,
+            },
+            built: None,
+        });
+        let mut pending = idle.before.clone();
+        pending
+            .repair
+            .as_mut()
+            .context("missing Idle intent")?
+            .idle_removed = Some(false);
+        ensure!(
+            restored.authority_projection() == pending,
+            "changed Idle replay baseline"
+        );
+        let proposal = restored
+            .propose_operation()?
+            .context("missing Idle removal")?;
+        ensure!(
+            proposal.operation == Operation::RemoveIdle,
+            "unexpected Idle replay"
+        );
+        let request = proposal.outbound.clone();
+        restored.accept_operation(proposal, self.now)?;
+        Ok((restored, request))
+    }
+
+    pub(crate) fn accept_idle_replay(&mut self, evidence: &Evidence) -> Result<()> {
+        let completion = self
+            .lifecycle_completion(evidence)?
+            .context("missing Idle removal reply")?;
+        self.accept_lifecycle_completion(completion)
+    }
+
     pub(crate) fn restored_build(
         &self,
         recovery: &crate::Recovery,
@@ -808,6 +886,7 @@ impl State {
             let allocated = self.repair.as_ref().filter(|repair| repair.node == node);
             Some(RepairIntent {
                 idle_removed: None,
+                idle_ready_endpoint: None,
                 node_id: self.config.nodes[node].identity.id.clone(),
                 predecessor: PredecessorReplica {
                     identity: ReplicaIdentity {
@@ -837,6 +916,13 @@ impl State {
                     .idle_loss
                     .as_ref()
                     .and_then(|loss| loss.termination.as_ref().map(|_| loss.removed)),
+                idle_ready_endpoint: self
+                    .idle_loss
+                    .as_ref()
+                    .filter(|loss| {
+                        loss.termination.is_some() && loss.target.state == NativeReplicaState::Ready
+                    })
+                    .map(|loss| loss.target.replication_endpoint.clone()),
                 node_id: termination.placement.identity.id.clone(),
                 predecessor: PredecessorReplica {
                     identity: ReplicaIdentity {
@@ -989,7 +1075,9 @@ impl State {
             self.validate_time(now)?;
         }
         match decision {
-            NativeDecision::ReplayedAdmission | NativeDecision::ReplayedRemoval(_) => {
+            NativeDecision::ReplayedAdmission
+            | NativeDecision::ReplayedRemoval(_)
+            | NativeDecision::ReplayedIdle(_) => {
                 bail!("configuration replay belongs to the recovery barrier")
             }
             NativeDecision::Pair(event, _) => {
@@ -2484,20 +2572,9 @@ impl State {
         let outcome = match (pending.operation, report) {
             (Operation::RemoveIdle, Report::RemoveReplicaReply(reply)) => {
                 let loss = self.retiring_idle().context("missing failed Idle")?;
-                let mut expected = loss.target.clone();
-                expected.state = NativeReplicaState::Dropped;
-                if expected.replication_endpoint.is_empty() {
-                    expected
-                        .replication_endpoint
-                        .clone_from(&reply.replica.replication_endpoint);
-                }
+                let voters = self.configured.as_ref().context("missing survivors")?;
                 ensure!(
-                    reply.error == 0
-                        && node == self.primary
-                        && reply.unit
-                            == self.configured.as_ref().context("missing survivors")?.unit
-                        && !expected.replication_endpoint.is_empty()
-                        && reply.replica == expected,
+                    node == self.primary && matches_idle_removal(&voters.unit, &loss.target, reply),
                     "removal did not drop the exact opened repair Idle"
                 );
                 LifecycleCompletion::RemoveIdle

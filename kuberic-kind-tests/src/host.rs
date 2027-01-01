@@ -12,13 +12,30 @@ use anyhow::{bail, ensure, Context, Result};
 use kube::{CustomResourceExt, ResourceExt};
 use serde_json::{json, Value};
 
-use crate::{driver::Barrier, CatchupCut, ConfigurationCut, IdleCut, PeerCut, Scenario};
+use crate::{
+    driver::Barrier, CatchupCut, ConfigurationCut, IdleCut, IdleRestart, PeerCut, Scenario,
+};
 
 #[derive(Clone, Debug)]
 pub struct Cluster {
     name: String,
     context: String,
     kubeconfig: PathBuf,
+}
+
+fn withhold_pod_deletion(rules: &mut Value) -> Result<()> {
+    for rule in rules.as_array_mut().context("operator rules")? {
+        if rule["resources"]
+            .as_array()
+            .is_some_and(|resources| resources.iter().any(|r| r == "pods"))
+        {
+            rule["verbs"]
+                .as_array_mut()
+                .context("Pod verbs")?
+                .retain(|v| v != "delete");
+        }
+    }
+    Ok(())
 }
 
 fn root() -> &'static Path {
@@ -361,7 +378,9 @@ impl Cluster {
 
     fn hold_repair_commit(&self, namespace: &str, scenario: Scenario) -> Result<()> {
         // Reject only the first owner's selected intent or membership CAS.
-        let cut = if scenario == Scenario::PendingPromotionFmRestart {
+        let cut = if scenario.retirement_restart() == Some(IdleRestart::PendingRemoval) {
+            "has(object.status.nativeAuthority.repair) && object.status.nativeAuthority.repair != null && has(object.status.nativeAuthority.repair.idleRemoved) && object.status.nativeAuthority.repair.idleRemoved == true"
+        } else if scenario == Scenario::PendingPromotionFmRestart {
             "object.status.configurationEpoch == 8589934595 && size(object.status.nativeAuthority.members) == 2"
         } else if scenario == Scenario::PendingRemovalFmRestart {
             "object.status.configurationEpoch == 4294967299 && size(object.status.nativeAuthority.members) == 2"
@@ -556,6 +575,15 @@ impl Cluster {
                                 {
                                     continue;
                                 }
+                            }
+                            if scenario.retirement_restart() == Some(IdleRestart::Removed) {
+                                let mut rules = json!(kuberic_operator::deploy::role_rules());
+                                withhold_pod_deletion(&mut rules)?;
+                                self.apply(&json!({
+                                    "apiVersion":"rbac.authorization.k8s.io/v1", "kind":"Role",
+                                    "metadata":{"namespace":namespace,"name":"kuberic-operator"},
+                                    "rules": rules
+                                }))?;
                             }
                             self.original_pod(namespace, &cohort, victim)?;
                             let crash: Value = serde_json::from_str(&self.kubectl(&[
@@ -841,7 +869,9 @@ impl Cluster {
                                 copy_released |= lost_build;
                                 role_released |= !lost_build;
                             }
-                            if missing.is_some() && !scenario.pending_removal() {
+                            if (missing.is_some() && !scenario.pending_removal())
+                                || scenario.retirement_restart() == Some(IdleRestart::Removed)
+                            {
                                 self.apply(&json!({
                                     "apiVersion":"rbac.authorization.k8s.io/v1", "kind":"Role",
                                     "metadata":{"namespace":namespace,"name":"kuberic-operator"},
@@ -1190,7 +1220,11 @@ impl Cluster {
         generation: i64,
         scenario: Scenario,
     ) -> Result<Vec<Value>> {
-        let missing = scenario.removed_slot();
+        let missing = scenario.removed_slot().or_else(|| {
+            scenario
+                .retirement_restart()
+                .map(|_| usize::from(!scenario.secondary_first()))
+        });
         let build = scenario.replays_build();
         let held = scenario.lost_configuration().filter(|_| generation == 1);
         let snapshots = std::thread::scope(|scope| {
@@ -2100,17 +2134,7 @@ fn scenario_resources(
                 .iter_mut()
                 .find(|item| item["kind"] == "Role")
                 .context("operator role")?;
-            for rule in role["rules"].as_array_mut().context("operator rules")? {
-                if rule["resources"]
-                    .as_array()
-                    .is_some_and(|resources| resources.iter().any(|r| r == "pods"))
-                {
-                    rule["verbs"]
-                        .as_array_mut()
-                        .context("Pod verbs")?
-                        .retain(|v| v != "delete");
-                }
-            }
+            withhold_pod_deletion(&mut role["rules"])?;
         }
         let deployment = installation["items"]
             .as_array_mut()
@@ -2126,7 +2150,15 @@ fn scenario_resources(
                     .push(json!({"name":"KUBERIC_TEST_IDLE_HOLD","value":cut.argument()}));
             }
             deployment["spec"]["template"]["spec"]["containers"][0]["args"] = if scenario
-                .holds_repair_commit()
+                .retirement_restart()
+                .is_some()
+            {
+                json!([
+                    "run",
+                    "--experimental-healthy-fm-restart",
+                    "--experimental-idle-retirement-restart"
+                ])
+            } else if scenario.holds_repair_commit()
                 || scenario.activation_slots().is_some()
                 || scenario.replays_build()
                 || scenario.lost_configuration().is_some()

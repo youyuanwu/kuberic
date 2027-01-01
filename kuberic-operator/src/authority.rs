@@ -188,6 +188,10 @@ impl<'a> AuthorityView<'a> {
             }
             next.reason = None;
         }
+        if proposal.replayed_idle().is_some() {
+            next.phase = ControllerPhase::Restoring;
+            next.service_endpoint = None;
+        }
         if let Some(node) = proposal.deletion_receipt() {
             let teardown = next
                 .teardown

@@ -146,15 +146,31 @@ impl PodProcesses {
         }
     }
 
-    pub(crate) fn retain_container(&mut self, retired: &crate::PairRetirement) -> Result<()> {
-        let id = retired
-            .container_id
+    fn retained_container(status: &crate::KubericSetStatus) -> Result<(&crate::Binding, &str)> {
+        if let Some(failed) = &status.failed_replacement {
+            ensure!(!failed.vacated, "failed Idle already vacated");
+            return Ok((&failed.binding, &failed.container_id));
+        }
+        let retired = status
+            .pair_retirement
             .as_ref()
-            .context("missing retained container")?;
+            .context("missing retirement")?;
+        ensure!(!retired.vacated, "predecessor already vacated");
+        Ok((
+            &retired.predecessor,
+            retired
+                .container_id
+                .as_deref()
+                .context("missing retained container")?,
+        ))
+    }
+
+    pub(crate) fn retain_container(&mut self, status: &crate::KubericSetStatus) -> Result<()> {
+        let (binding, id) = Self::retained_container(status)?;
         self.pairs
             .get_mut()
             .running
-            .insert(retired.predecessor.pod_uid.clone(), id.clone());
+            .insert(binding.pod_uid.clone(), id.into());
         Ok(())
     }
 
@@ -187,23 +203,20 @@ impl PodProcesses {
     pub(crate) fn confirmed_removal(
         pod: &Pod,
         cohort: &FrozenCohort,
-        retired: &crate::PairRetirement,
-        removed: &kuberic_fm::RemovedPair,
+        status: &crate::KubericSetStatus,
+        termination: &kuberic_fm::PairTermination,
     ) -> Result<PairExit> {
+        let (binding, id) = Self::retained_container(status)?;
         let index = cohort
             .bindings
             .iter()
-            .position(|b| b == &retired.predecessor)
+            .position(|b| b == binding)
             .context("missing retained Pod binding")?;
-        let id = retired
-            .container_id
-            .as_ref()
-            .context("missing retained container")?;
         let exit = Self::confirmed_exit(pod, cohort, index, id)?;
         ensure!(
-            exit.placement == removed.termination.placement
-                && exit.host_pid == removed.termination.host_pid
-                && exit.application_pid == removed.termination.application_pid,
+            exit.placement == termination.placement
+                && exit.host_pid == termination.host_pid
+                && exit.application_pid == termination.application_pid,
             "retained supervisor evidence changed"
         );
         Ok(exit)
@@ -555,6 +568,7 @@ mod tests {
         }
         native.repair = Some(crate::NativeRepairIntent {
             idle_removed: None,
+            idle_ready_endpoint: None,
             node_id: retired.node_id.clone(),
             predecessor: crate::NativePredecessor {
                 replica_id: cohort.allocation.nodes[victim].replica_id,
@@ -670,7 +684,51 @@ mod tests {
                 application_pid: 24,
             }));
             let before = kuberic_api::validate_authority(&set).unwrap();
-            assert!(kuberic_api::restart_recovery(&set).is_err());
+            for removed in [false, true] {
+                let mut retained = set.clone();
+                let native = retained
+                    .status
+                    .as_mut()
+                    .unwrap()
+                    .native_authority
+                    .as_mut()
+                    .unwrap();
+                native.repair.as_mut().unwrap().idle_removed = Some(removed);
+                let recovery = kuberic_api::restart_recovery(&retained).unwrap();
+                assert!(kuberic_api::healthy_recovery(&retained).is_err());
+                assert!(!crate::runtime::RepairRecoveryPolicy::default().allows(&recovery));
+                let replay = recovery.retiring_idle.unwrap();
+                assert_eq!(
+                    replay.before,
+                    kuberic_api::validate_authority(&retained).unwrap()
+                );
+                assert_eq!(replay.exit.placement, replay.assignment.replacement);
+                assert_eq!(replay.assignment.predecessor.placement.identity.instance, 1);
+                assert_eq!(replay.exit.placement.identity.instance, 2);
+                for fault in 0..5 {
+                    let mut changed = retained.clone();
+                    let status = changed.status.as_mut().unwrap();
+                    let failed = status.failed_replacement.as_mut().unwrap();
+                    let repair = status
+                        .native_authority
+                        .as_mut()
+                        .unwrap()
+                        .repair
+                        .as_mut()
+                        .unwrap();
+                    match fault {
+                        0 => failed.vacated = true,
+                        1 => failed.container_id = "containerd://original".into(),
+                        2 => repair.idle_ready_endpoint = Some(String::new()),
+                        3 => status.pair_retirement.as_mut().unwrap().removal_replay = None,
+                        _ => status.phase = crate::ControllerPhase::Blocked,
+                    }
+                    assert!(
+                        kuberic_api::restart_recovery(&changed).is_err(),
+                        "fault {fault}"
+                    );
+                }
+            }
             let status = set.status.as_mut().unwrap();
             let repair = status
                 .native_authority
@@ -691,6 +749,7 @@ mod tests {
             pair.replica.replica_instance = 32;
             repair.successor = Some(pair.replica.clone());
             let after = kuberic_api::validate_authority(&set).unwrap();
+            assert!(kuberic_api::restart_recovery(&set).is_err());
             assert_eq!(before.completed, after.completed);
             assert_eq!(
                 before.repair.unwrap().predecessor,
@@ -1010,7 +1069,6 @@ mod tests {
             .unwrap();
         let status = set.status.unwrap();
         let cohort = status.cohort().unwrap();
-        let retired = status.pair_retirement.unwrap();
         let report = serde_json::json!({
             "resource_uid": "set-uid", "pod_uid":"pod-0", "deployment":cohort.allocation.deployment,
             "placement":removed.termination.placement, "host_pid":19, "application_pid":23,
@@ -1030,8 +1088,8 @@ mod tests {
             PodProcesses::confirmed_removal(
                 &serde_json::from_value(pod).unwrap(),
                 &cohort,
-                &retired,
-                &removed,
+                &status,
+                &removed.termination,
             )
         };
         verify(pod.clone()).unwrap();

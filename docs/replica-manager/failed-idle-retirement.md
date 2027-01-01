@@ -184,6 +184,28 @@ without invalidating the survivor sessions. Disabled routing is not a writer fen
   failure blocks further allocation. Restore routing only after admission
   commits. No RPC queue, RA snapshot or copy progress belongs in status.
 
+## FM restart during retirement
+
+The [retirement restart flag](../../kuberic-operator/README.md#restart-during-idle-retirement)
+allows one successor when A.2 is still bound and its failed Pod is retained.
+`idleRemoved: false` is not proof of native completion. Conversely, `true`
+does not let the successor skip replay.
+
+1. Recheck the kubelet termination and supervisor PIDs against A.2, not
+   A.1. Retain A.1's removal epoch and placement separately. Fence the old
+   owner and disable routing before negotiating with B and C only.
+2. Both survivors must retain the removal of A.1 and the binding of A.2.
+   B must retain the exact `RemoveReplica` request, successful result and
+   a drained FM route. Both inventories must agree on just B and C at E.
+3. Replay the frozen InBuild or Ready request at B. Validate the new
+   generation's reply through the normal Idle removal completion checks.
+   Commit `idleRemoved: true` and return to `Restoring` before releasing
+   A.2. No voter removal or second election is involved.
+
+This does not resume an unfinished native removal or adopt an unsent reply.
+The retained success check prevents a new removal from being started based
+only on the two-voter inventory.
+
 ## Acceptance gates
 
 | Layer | Required result |

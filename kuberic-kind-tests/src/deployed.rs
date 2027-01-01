@@ -383,6 +383,8 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                 let mut removal = None;
                 let mut idle = None;
                 let mut removed_idle = false;
+                let retirement = scenario.retirement_restart().filter(|_| cycle == 0);
+                let mut retirement_held = false;
                 let mut loss: Option<kuberic_operator::KubericSetStatus> = None;
                 let mut removal_committed = false;
                 let mut admission: Option<kuberic_operator::KubericSetStatus> = None;
@@ -426,6 +428,48 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                         .contains_key(&cohort.allocation.nodes[victim].node_id),
                                 "Idle loss changed membership or publication"
                             );
+                            if let Some(cut) = retirement {
+                                let committed = cut == crate::IdleRestart::Removed;
+                                let repair = native
+                                    .repair
+                                    .as_ref()
+                                    .context("missing failed Idle repair")?;
+                                if !retirement_held && repair.idle_removed == Some(committed) {
+                                    ensure!(
+                                        &native.owner == owner
+                                            && !failed.vacated
+                                            && repair.idle_ready_endpoint.is_some()
+                                                == matches!(
+                                                    scenario,
+                                                    Scenario::RetryIdle {
+                                                        cut: crate::IdleCut::Ready,
+                                                        ..
+                                                    }
+                                                )
+                                            && kuberic_api::restart_recovery(&current)?
+                                                .retiring_idle
+                                                .is_some(),
+                                        "missed retained failed Idle"
+                                    );
+                                    println!(
+                                        "{}",
+                                        serde_json::json!({"event":"restart_ready", "cohort":current_cohort, "set_uid":uid})
+                                    );
+                                    retirement_held = true;
+                                }
+                                if native.owner.holder_id != owner.holder_id {
+                                    ensure!(
+                                        retirement_held
+                                            && kuberic_api::successor_of(
+                                                &native.owner,
+                                                &cohort.allocation.fm
+                                            )
+                                            && (!failed.vacated
+                                                || repair.idle_removed == Some(true)),
+                                        "unfenced Idle retirement takeover"
+                                    );
+                                }
+                            }
                             if !removed_idle
                                 && native.repair.as_ref().and_then(|r| r.idle_removed) == Some(true)
                             {
@@ -797,6 +841,16 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                     let idle = idle.context("missing A.2")?;
                     ensure!(
                         removed_idle
+                            && (retirement.is_none()
+                                || (retirement_held
+                                    && status.native_authority.as_ref().is_some_and(|a| a
+                                        .owner
+                                        .holder_id
+                                        != owner.holder_id
+                                        && kuberic_api::successor_of(
+                                            &a.owner,
+                                            &cohort.allocation.fm
+                                        ))))
                             && status.failed_replacement.is_none()
                             && new.pod_uid != idle.pod_uid
                             && new.config_map_uid != idle.config_map_uid
@@ -882,7 +936,7 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                     .status
                     .as_ref()
                     .and_then(|status| status.service_endpoint.clone());
-                if missing || interrupt_admission {
+                if missing || interrupt_admission || retirement.is_some() {
                     println!(
                         "{}",
                         serde_json::json!({"event":"restart_complete","cohort":cohort,"set_uid":uid})

@@ -129,6 +129,15 @@ under a promoted Primary, restarts the operator, then forces A.3 to take
 over. `healthy_fm_restart_after_two_primary_repairs` waits for both repairs
 before restarting, with an earlier replacement now serving as Primary.
 
+## Restart during Idle retirement
+
+`idle_retirement_fm_restart` exercises two restart points. After promotion,
+reject the status write accepting removal of a Ready Idle. With the original
+Primary, lose the Idle while its build reply is queued, then withhold Pod
+deletion after native removal commits. Both cases restart the operator with
+the failed Pod retained, require the same two survivor processes, admit A.3
+and then promote it after another Primary failure.
+
 ## Restart with two survivors
 
 `removed_secondary_fm_restart` and `removed_primary_fm_restart` enable

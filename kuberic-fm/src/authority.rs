@@ -65,6 +65,9 @@ pub struct RepairIntent {
     /// None before retirement, false while pending, true only after native success.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub idle_removed: Option<bool>,
+    /// Present only if the FM accepted the Ready Idle before retirement.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_ready_endpoint: Option<String>,
     pub node_id: String,
     pub predecessor: PredecessorReplica,
     pub successor: Option<ReplicaIdentity>,

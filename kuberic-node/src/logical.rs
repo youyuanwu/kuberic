@@ -201,6 +201,9 @@ pub(super) fn prepare_replay(
             return Err("ambiguous logical recovery result".into());
         }
         match replay {
+            Replay::IdleRemoval => {
+                return Err("Idle removal replay requires a drained original FM route".into())
+            }
             Replay::Build => {
                 if !build.is_some_and(|body| reply.matches_add_replica(&body)) {
                     return Err("held build differs from the assigned Idle".into());

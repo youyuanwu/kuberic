@@ -485,7 +485,7 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
     } else {
         None
     };
-    let removed = recovery.as_ref().and_then(|r| r.removed.as_ref());
+    let removed = recovery.as_ref().and_then(kuberic_fm::Recovery::exited);
     if let Some(cohort) = &cohort {
         if let Some(nodes) = crate::teardown::process_nodes(observation, cohort)? {
             ensure!(
@@ -523,7 +523,7 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
                     && pod.labels().get(NODE_ID) == Some(&allocation.nodes[index].node_id)
                     && pod.status.as_ref().is_none_or(|status| {
                         (removed.is_some_and(|r| {
-                            r.termination.placement.identity.id == allocation.nodes[index].node_id
+                            r.placement.identity.id == allocation.nodes[index].node_id
                         }) || !matches!(status.phase.as_deref(), Some("Failed" | "Succeeded")))
                             && status.container_statuses.as_ref().is_none_or(|containers| {
                                 containers
@@ -681,17 +681,12 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
                 let pod = observation.pods[index]
                     .as_ref()
                     .context("missing survivor")?;
-                if let Some(removed) = recovery.removed.as_ref().filter(|r| {
-                    r.termination.placement.identity.id == allocation.nodes[index].node_id
-                }) {
+                if let Some(removed) = recovery
+                    .exited()
+                    .filter(|r| r.placement.identity.id == allocation.nodes[index].node_id)
+                {
                     let exit = crate::processes::PodProcesses::confirmed_removal(
-                        pod,
-                        &cohort,
-                        status
-                            .pair_retirement
-                            .as_ref()
-                            .context("missing retirement")?,
-                        removed,
+                        pod, &cohort, status, removed,
                     )?;
                     ensure!(
                         observation.pair_exit.as_ref() == Some(&exit),

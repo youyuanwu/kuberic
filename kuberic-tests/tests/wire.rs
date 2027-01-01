@@ -77,6 +77,7 @@ async fn recovery_round(last_holder: &str) {
     let replies = support::serving(&mut original);
     let committed = decode_do_reconfiguration_reply(&replies[3].1).unwrap().0;
     let recovery = kuberic_fm::Recovery {
+        retiring_idle: None,
         expected: original.status().completed_configuration.unwrap(),
         names: (1..=3).map(|i| format!("node{i}")).collect(),
         removed: None,

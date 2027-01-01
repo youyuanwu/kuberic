@@ -62,7 +62,9 @@ pub(crate) fn failed_replacement(
         || set.metadata.deletion_timestamp.is_some()
         || !matches!(
             status.phase,
-            crate::ControllerPhase::Restoring | crate::ControllerPhase::Blocked
+            crate::ControllerPhase::Restoring
+                | crate::ControllerPhase::Blocked
+                | crate::ControllerPhase::Recovering
         )
     {
         return None;
@@ -214,10 +216,16 @@ pub(crate) fn plan(observation: &Observation, settings: &Settings) -> Result<Opt
         let pair = &binding.pair;
         ensure!(
             !deleting
-                && status.phase == crate::ControllerPhase::Restoring
                 && native.accepted.is_none()
-                && native.owner.instance == allocation.fm.instance
-                && native.owner.generation == allocation.fm.generation
+                && ((status.phase == crate::ControllerPhase::Restoring
+                    && native.owner.instance == allocation.fm.instance
+                    && native.owner.generation == allocation.fm.generation)
+                    || (failed.is_some()
+                        && kuberic_api::successor_of(&native.owner, &allocation.fm)
+                        && matches!(
+                            status.phase,
+                            crate::ControllerPhase::Recovering | crate::ControllerPhase::Restoring
+                        )))
                 && pair.node_instance == 2
                 && failed.is_none_or(|f| f.binding == *binding),
             "replacement replica {}/{} on {} exited during repair",
@@ -301,22 +309,45 @@ pub(crate) fn plan(observation: &Observation, settings: &Settings) -> Result<Opt
     );
     if report.status.phase == Phase::Recovering {
         let replay = kuberic_api::restart_recovery(set)?;
-        let removed = replay
-            .removed
-            .as_ref()
-            .context("missing retained removal")?;
+        let terminated = replay.exited().context("missing retained removal")?;
         if let Some(work) = &report.native_work {
             let confirmed = crate::processes::PodProcesses::confirmed_removal(
                 observation.pods[index]
                     .as_ref()
                     .context("missing retained Pod")?,
                 &cohort,
-                retired.context("missing retirement")?,
-                removed,
+                status,
+                terminated,
             )?;
+            if let Some(idle) = &replay.retiring_idle {
+                let mut expected = idle.before.clone();
+                expected
+                    .repair
+                    .as_mut()
+                    .context("missing Idle retirement")?
+                    .idle_removed = Some(true);
+                ensure!(
+                    &confirmed == exit
+                        && work.replayed_idle() == Some(terminated)
+                        && work.after() == &expected
+                        && ((status.phase == crate::ControllerPhase::Recovering
+                            && work.before() == &idle.before)
+                            || (status.phase == crate::ControllerPhase::Restoring
+                                && idle.before == expected)),
+                    "Idle replay changed the failed assignment or voter configuration"
+                );
+                ensure!(
+                    crate::projection::routing_matches(
+                        observation,
+                        &resources::disabled_selector(set)?
+                    )?,
+                    "Idle retirement recovery requires disabled routing"
+                );
+                return native_work_plan(observation);
+            }
             ensure!(
                 &confirmed == exit
-                    && work.replayed_removal() == Some(removed)
+                    && work.replayed_removal() == replay.removed.as_ref()
                     && work.after().completed.as_ref() == Some(&replay.expected)
                     && work.after().repair == work.before().repair
                     && work.after().accepted.is_none()

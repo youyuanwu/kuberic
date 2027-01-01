@@ -141,7 +141,7 @@ impl Reconciler {
                 "restart at this repair stage is disabled"
             );
         }
-        if let Some(removed) = &recovery.removed {
+        if let Some(exit) = recovery.exited() {
             let retired = next
                 .pair_retirement
                 .as_ref()
@@ -156,8 +156,8 @@ impl Reconciler {
             crate::processes::PodProcesses::confirmed_removal(
                 &pod,
                 &next.cohort().context("missing cohort")?,
-                retired,
-                removed,
+                &next,
+                exit,
             )?;
         }
         let native = next

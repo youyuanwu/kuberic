@@ -33,7 +33,15 @@ pub fn restart_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
     };
     ensure!(
         set.metadata.deletion_timestamp.is_none()
-            && status.failed_replacement.is_none()
+            && status.failed_replacement.as_ref().is_none_or(|failed| {
+                !failed.vacated
+                    && cohort.bindings.contains(&failed.binding)
+                    && projection.accepted.is_none()
+                    && projection
+                        .repair
+                        .as_ref()
+                        .is_some_and(|r| r.idle_removed.is_some())
+            })
             && set.spec == cohort.allocation.spec
             && set.metadata.generation == Some(cohort.allocation.generation)
             && (status.phase == original_phase
@@ -49,6 +57,7 @@ pub fn restart_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
     );
     let config = cohort.fm_config()?;
     let mut pending_build = None;
+    let mut retiring_idle = None;
     let removed = match (
         &projection.accepted,
         &projection.repair,
@@ -101,7 +110,7 @@ pub fn restart_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
                     .context("missing predecessor receipt")?;
                 let mut previous = cohort.clone();
                 previous.bindings[index] = retired.predecessor.clone();
-                pending_build = Some(Box::new(kuberic_fm::PairReplacement {
+                let assignment = kuberic_fm::PairReplacement {
                     predecessor: kuberic_fm::PairTermination {
                         deployment: config.deployment.clone(),
                         partition: config.partition.clone(),
@@ -115,7 +124,23 @@ pub fn restart_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
                     survivors: std::array::from_fn(|i| {
                         config.nodes[if i < index { i } else { i + 1 }].clone()
                     }),
-                }));
+                };
+                if let Some(failed) = &status.failed_replacement {
+                    retiring_idle = Some(Box::new(kuberic_fm::IdleRetirement {
+                        exit: kuberic_fm::PairTermination {
+                            deployment: config.deployment.clone(),
+                            partition: config.partition.clone(),
+                            placement: assignment.replacement.clone(),
+                            configuration_epoch: failed.removal_epoch,
+                            host_pid: failed.host_pid,
+                            application_pid: failed.application_pid,
+                        },
+                        assignment,
+                        before: projection.clone(),
+                    }));
+                } else {
+                    pending_build = Some(Box::new(assignment));
+                }
             }
             None
         }
@@ -176,6 +201,7 @@ pub fn restart_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
         _ => (None, None),
     };
     let recovery = kuberic_fm::Recovery {
+        retiring_idle,
         pending_build,
         pending_removal,
         pending_admission,
@@ -299,7 +325,12 @@ pub fn validate_authority(set: &KubericSet) -> Result<AuthorityProjection> {
         authority
             .repair
             .as_ref()
-            .is_none_or(|r| r.idle_removed.is_none() || status.failed_replacement.is_some()),
+            .is_none_or(
+                |r| (r.idle_removed.is_none() || status.failed_replacement.is_some())
+                    && r.idle_ready_endpoint
+                        .as_ref()
+                        .is_none_or(|e| !e.is_empty() && r.idle_removed.is_some())
+            ),
         "Idle removal lacks physical evidence or allocation authority"
     );
     let mut ids = std::collections::BTreeSet::new();
@@ -537,6 +568,7 @@ pub fn validate_authority(set: &KubericSet) -> Result<AuthorityProjection> {
             }
             Ok(kuberic_fm::RepairIntent {
                 idle_removed: repair.idle_removed,
+                idle_ready_endpoint: repair.idle_ready_endpoint.clone(),
                 node_id: repair.node_id.clone(),
                 predecessor: kuberic_fm::PredecessorReplica {
                     identity: kuberic_fm::ReplicaIdentity {
@@ -651,9 +683,22 @@ fn validate_pairs(
         let retry = repair.idle_removed.is_some();
         let rebound = current != &failed.binding;
         let idle = &failed.binding.pair;
+        let successor = successor_of(&authority.owner, &cohort.allocation.fm);
+        let retained = successor && !failed.vacated && !rebound;
+        let recovering = retained
+            && matches!(
+                status.phase,
+                crate::ControllerPhase::Configuring | crate::ControllerPhase::Recovering
+            );
+        let original_owner = authority.owner.instance == cohort.allocation.fm.instance
+            && authority.owner.generation == cohort.allocation.fm.generation;
+        let retirement_owner = original_owner
+            || recovering
+            || (retained && status.phase == crate::ControllerPhase::Blocked)
+            || (successor && repair.idle_removed == Some(true));
         ensure!(
             (status.phase == crate::ControllerPhase::Blocked
-                || (retry && status.phase == crate::ControllerPhase::Restoring))
+                || (retry && (status.phase == crate::ControllerPhase::Restoring || recovering)))
                 && status.service_endpoint.is_none()
                 && status.teardown.is_none()
                 && (authority.accepted.is_none()
@@ -663,10 +708,7 @@ fn validate_pairs(
                             Some(AcceptedNativeIntent::AdmitRepair { .. })
                         )))
                 && (!retry
-                    || (old.node_instance == 1
-                        && idle.node_instance == 2
-                        && authority.owner.instance == cohort.allocation.fm.instance
-                        && authority.owner.generation == cohort.allocation.fm.generation))
+                    || (old.node_instance == 1 && idle.node_instance == 2 && retirement_owner))
                 && (!failed.vacated || repair.idle_removed == Some(true))
                 && (!rebound || failed.vacated)
                 && repair.successor.is_some()
