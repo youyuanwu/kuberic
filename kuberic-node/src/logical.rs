@@ -237,7 +237,51 @@ pub(super) fn prepare_replay(
         }
         match replay {
             Replay::IdleRemoval => {
-                return Err("Idle removal replay requires a drained original FM route".into())
+                #[cfg(feature = "kind-faults")]
+                if reply.action().kind
+                    == fube_node::control::dispatch::ActionKind::RemoveReplicaReply
+                    && config
+                        .run_directory
+                        .join("kind-idle-removal.probe")
+                        .try_exists()
+                        .map_err(crate::err)?
+                {
+                    let held = reply.action();
+                    drop(replies);
+                    let idle = &recovery
+                        .retiring_idle()
+                        .ok_or("missing retirement")?
+                        .exit
+                        .placement;
+                    let Some(Binding::Closed(closed)) = peers
+                        .iter()
+                        .find(|p| p.placement == *idle)
+                        .map(|p| p.binding)
+                    else {
+                        return Err("missing closed Idle binding".into());
+                    };
+                    // Probe the native grant only. Never submit a retry or activate this route.
+                    let result = owner.authorize_replay_after_peer_exit(
+                        binding,
+                        held.id,
+                        closed,
+                        &control_placement(idle)?,
+                    );
+                    let retained = owner
+                        .control()
+                        .pending_fm_replies()
+                        .any(|r| r.action() == held);
+                    crate::emit(
+                        &mut std::io::stderr().lock(),
+                        &serde_json::json!({
+                            "event": "idle_removal_replay_probe", "error": result.err(),
+                            "fm_instance": config.fm.identity.instance, "operation": held.operation,
+                            "replica_id": idle.replica_id, "replica_instance": idle.replica_instance,
+                            "epoch": state.body.unit.current.configuration, "retained": retained,
+                        }),
+                    )?;
+                }
+                return Err("Idle removal replay requires a drained original FM route".into());
             }
             Replay::Build => {
                 if !build.is_some_and(|body| reply.matches_add_replica(&body)) {

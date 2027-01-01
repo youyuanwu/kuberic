@@ -105,6 +105,7 @@ impl ConfigurationCut {
 pub enum IdleRestart {
     None,
     BeforeRemove,
+    UnsentRemoval,
     PendingRemoval,
     Removed,
     PodFinalizer,
@@ -173,6 +174,7 @@ impl Scenario {
             Self::RetryIdle {
                 restart:
                     cut @ (IdleRestart::BeforeRemove
+                    | IdleRestart::UnsentRemoval
                     | IdleRestart::PendingRemoval
                     | IdleRestart::Removed
                     | IdleRestart::PodFinalizer
@@ -295,9 +297,12 @@ impl Scenario {
         self.replays_admission()
             || self.pending_launch()
             || self.voter_cleanup()
-            || self
-                .retirement_restart()
-                .is_some_and(|cut| !matches!(cut, IdleRestart::Removed | IdleRestart::BeforeRemove))
+            || self.retirement_restart().is_some_and(|cut| {
+                !matches!(
+                    cut,
+                    IdleRestart::Removed | IdleRestart::BeforeRemove | IdleRestart::UnsentRemoval
+                )
+            })
             || matches!(
                 self,
                 Self::PendingRemovalFmRestart
@@ -438,6 +443,10 @@ impl Scenario {
                 restart: IdleRestart::BeforeRemove,
                 ..
             } => "before-idle-remove-fm-restart",
+            Self::RetryIdle {
+                restart: IdleRestart::UnsentRemoval,
+                ..
+            } => "unsent-idle-removal-fm-restart",
             Self::RetryIdle {
                 restart: IdleRestart::PendingRemoval,
                 ..

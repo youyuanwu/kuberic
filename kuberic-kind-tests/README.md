@@ -131,6 +131,29 @@ before restarting, with an earlier replacement now serving as Primary.
 
 ## Restart during Idle retirement
 
+### Unsent removal reply (negative probe)
+
+Use a fresh dedicated cluster with the environment from [Run](#run).
+This probe is separate from `just kind-test`: a blocked set retains its
+finalizers, so the namespace remains for inspection until cluster deletion.
+
+```sh
+just create-kind-cluster
+cargo test --locked -p kuberic-kind-tests --test idle_removal -- --ignored --nocapture
+just delete-kind-cluster
+```
+
+Kill A.2 before admission, either with its Add result waiting at the
+original FM or after the promoted Primary's Ready build was accepted.
+Hold the Primary's `local-idle-removal` callback for that replica ID.
+Restart the operator and finish the callback only after the Primary's
+original FM route disconnects.
+Require the [native replay refusal](../docs/replica-manager/failed-idle-retirement.md#remaining-fube-boundary),
+the unsent reply still queued, unchanged voters and pending removal,
+disabled routing and no A.3. A timeout alone does not pass this probe.
+
+### Recoverable retirement boundaries
+
 `before_idle_remove_fm_restart` holds the original operator after the
 retirement commit but before dispatch. The host verifies a successful
 Ready build, a drained FM route and no removal on the Primary. Test both

@@ -224,6 +224,28 @@ A.4. The launch configuration still waits for the binding commit.
 
 ### Remaining fube boundary
 
+The [KinD refusal probe](../../kuberic-kind-tests/README.md#unsent-removal-reply-negative-probe)
+reproduced this on `6e258b745d6f74857f53cac8fbafcf1a81bfda3f`. Kill A.2
+after its build, hold the application's removal callback for replica 31,
+and kill the original operator. Release the callback only after the
+Primary observes its FM route disconnected at generation 1. This leaves
+a successful local removal and one unsubmitted `RemoveReplicaReply`.
+
+| Primary | Original FM removal descriptor | Voter configuration epoch | Native grant at generation 2 |
+|---|---|---|---|
+| Original | InBuild, Add result not accepted | `0x1_0000_0003` | Refused, same action retained |
+| Promoted | Ready, Add result accepted | `0x2_0000_0003` | Refused, same action retained |
+
+After the inventory upload, the explicitly armed `kind-faults` Node
+called `authorize_replay_after_peer_exit` with the closed A.2 binding and
+the sole queued action. Both calls returned `expected one committed
+successful RAP result`. The Node withheld its consumption confirmation;
+the FM reported that missing confirmation and the parent blocked with
+`idleRemoved: false`. The two voters, epoch and A.2 binding stayed fixed.
+No A.3 was reserved. Normal builds refuse the queued reply without probing
+the grant. In contrast, a [lost status write after delivery](../../kuberic-kind-tests/README.md#restart-during-idle-retirement)
+leaves the original route drained and can recover.
+
 An in-flight removal must settle before [inventory readiness](../../fube/crates/libs/fube-node/src/control/controlled/bindings.rs#L333).
 If its successful reply remains queued after disconnect, R12 cannot
 supersede it. [Logical replay](../../fube/crates/libs/fube-node/src/control/controlled/logical/replay.rs)
@@ -231,12 +253,11 @@ only allows a configuration result after peer exit, and the
 [exact retry check](../../fube/crates/libs/fube-node/src/control/controlled/incoming.rs#L162)
 does not match `RemoveReplica`.
 
-Supporting that case needs a typed `RemoveReplicaReply` matcher, original
-RAP removal completion and applied FM retry identities in the
-[Node](../../fube/crates/libs/fube-node/src/local.rs#L2937), and a grant for
-the exact closed Idle binding, not a dropped voter. Require the same
-successful result from the applied duplicate before [supersession](../../fube/crates/libs/fube-node/src/control/dispatch/core.rs#L153).
-Do not discard a queued result in Kuberic or retry uncertain delivery.
+The [Node](../../fube/crates/libs/fube-node/src/local.rs#L2937) records
+applied FM commands and RAP completions for builds and reconfigurations,
+not removals. The [supersession check](../../fube/crates/libs/fube-node/src/control/dispatch/core.rs#L153)
+needs both identities. A matching RA snapshot cannot supply them. Do not
+discard a queued result in Kuberic or retry uncertain delivery.
 
 ## Acceptance gates
 

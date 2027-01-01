@@ -366,6 +366,11 @@ impl Cluster {
             }
             bail!("{error:#}; failed namespace retained: {namespace}");
         }
+        if scenario.retirement_restart() == Some(IdleRestart::UnsentRemoval) {
+            // A blocked set cannot finalize. This separate probe owns a disposable cluster.
+            eprintln!("Blocked removal evidence retained in {namespace} until cluster deletion");
+            return Ok(());
+        }
         self.kubectl(&[
             "delete",
             "namespace",
@@ -543,6 +548,7 @@ impl Cluster {
         let mut node_access_verified = false;
         let mut restart = None;
         let mut recovered = false;
+        let unsent_removal = scenario.retirement_restart() == Some(IdleRestart::UnsentRemoval);
         loop {
             let job: Value = serde_json::from_str(
                 &self.kubectl(&["-n", namespace, "get", "job", "driver", "-o", "json"])?,
@@ -618,6 +624,16 @@ impl Cluster {
                                 {
                                     continue;
                                 }
+                            }
+                            if unsent_removal {
+                                self.repair_barrier(
+                                    namespace,
+                                    &cohort,
+                                    primary,
+                                    true,
+                                    false,
+                                    Barrier::IdleRemoval,
+                                )?;
                             }
                             if scenario.retirement_restart() == Some(IdleRestart::Removed) {
                                 let mut rules = json!(kuberic_operator::deploy::role_rules());
@@ -870,7 +886,27 @@ impl Cluster {
                                 }
                                 check_copy_build(&cohort, &report)?;
                             }
-                            let held_reply = lost_build || scenario.lost_configuration().is_some();
+                            let removal_primary = usize::from(scenario.secondary_first());
+                            if unsent_removal {
+                                let report = self.repair_barrier(
+                                    namespace,
+                                    &cohort,
+                                    removal_primary,
+                                    false,
+                                    false,
+                                    Barrier::IdleRemoval,
+                                )?;
+                                if report["held"] != true {
+                                    continue;
+                                }
+                                ensure!(
+                                    report["status"]["control_pending"]["fm_replies"] == 0,
+                                    "removal already replied: {report}"
+                                );
+                            }
+                            let held_reply = lost_build
+                                || scenario.lost_configuration().is_some()
+                                || unsent_removal;
                             // Do not serialize independent Pod inspections and operator
                             // verification inside the application's copy callback.
                             let (operator, pid) = std::thread::scope(|scope| -> Result<_> {
@@ -907,11 +943,15 @@ impl Cluster {
                                 );
                                 copy_released = true;
                             } else if held_reply {
-                                let (slot, barrier) = scenario
-                                    .lost_configuration()
-                                    .map_or((1, Barrier::BuildReplay), |cut| {
-                                        (cut.primary(), Barrier::ConfigurationReplay(cut))
-                                    });
+                                let (slot, barrier) = if unsent_removal {
+                                    (removal_primary, Barrier::IdleRemoval)
+                                } else {
+                                    scenario
+                                        .lost_configuration()
+                                        .map_or((1, Barrier::BuildReplay), |cut| {
+                                            (cut.primary(), Barrier::ConfigurationReplay(cut))
+                                        })
+                                };
                                 let until = Instant::now() + Duration::from_secs(6);
                                 loop {
                                     let report = self.repair_barrier(
@@ -1084,7 +1124,8 @@ impl Cluster {
                     scenario,
                     Scenario::LostBuildReplyFmRestart | Scenario::RetryIdle { .. }
                 ) && !copy_released)
-                    || ((scenario.held_copy_slots().is_some()
+                    || ((unsent_removal
+                        || scenario.held_copy_slots().is_some()
                         || scenario.lost_configuration().is_some())
                         && !role_released));
             std::thread::sleep(if waiting_for_barrier {
@@ -1102,6 +1143,56 @@ impl Cluster {
             .collect::<std::result::Result<_, _>>()?;
         if matches!(scenario, Scenario::RetryIdle { .. }) {
             ensure!(idle_crashed, "missing replacement crash");
+        }
+        if unsent_removal {
+            let blocked = events
+                .iter()
+                .find(|event| event["event"] == "idle_removal_blocked")
+                .context("missing blocked retirement")?;
+            let cohort: kuberic_operator::FrozenCohort =
+                serde_json::from_value(blocked["cohort"].clone())?;
+            let primary = usize::from(scenario.secondary_first());
+            ensure!(
+                restart.is_some()
+                    && role_released
+                    && blocked["set_uid"] == cohort.allocation.resource_uid
+                    && original_operator.as_ref() == Some(&self.operator_uid(namespace, 1)?),
+                "missing interrupted removal or operator restart"
+            );
+            self.original_pod(namespace, &cohort, 2)?;
+            let status = self.inspect_survivor(namespace, &cohort, primary)?;
+            let logs = self.kubectl(&[
+                "-n",
+                namespace,
+                "logs",
+                &cohort.allocation.nodes[primary].pod_name,
+                "-c",
+                "node",
+            ])?;
+            let refusal = logs
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .find(|entry| {
+                    entry["event"] == "idle_removal_replay_probe" && entry["fm_instance"] == 2
+                })
+                .context("missing native replay refusal")?;
+            let idle = &cohort.bindings[1 - primary].pair.replica;
+            ensure!(
+                refusal["error"] == "expected one committed successful RAP result"
+                    && refusal["retained"] == true
+                    && refusal["replica_id"] == idle.replica_id
+                    && refusal["replica_instance"] == idle.replica_instance
+                    && refusal["epoch"] == status["replica_epoch"]["configuration"]
+                    && status["generations"]["send"] == 2
+                    && status["generations"]["receive"] == 2
+                    && status["control_pending"]["fm_replies"] == 1
+                    && status["control_pending"]["uncertain"] == 0
+                    && status["control_pending"]["in_flight"] == false
+                    && status["logical_replays"] == 0,
+                "unexpected removal replay: {refusal}; {status}"
+            );
+            eprintln!("{refusal}");
+            return Ok(());
         }
         let completed = events
             .iter()
@@ -2107,6 +2198,7 @@ impl Cluster {
         }
         match barrier {
             Barrier::Copy => {}
+            Barrier::IdleRemoval => arguments.push("--idle-removal"),
             Barrier::BuildReplay => arguments.push("--build-replay"),
             Barrier::NegotiatingCopy => arguments.extend(["--build-replay", "--during-copy"]),
             Barrier::ConfigurationReplay(cut) => {

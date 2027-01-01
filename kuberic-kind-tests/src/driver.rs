@@ -121,6 +121,7 @@ pub async fn probe_node_authority(
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Barrier {
     Copy,
+    IdleRemoval,
     BuildReplay,
     NegotiatingCopy,
     ConfigurationReplay(ConfigurationCut),
@@ -228,6 +229,46 @@ pub fn copy_barrier(
         cohort.allocation.spec.service.application_type,
         cohort.allocation.spec.service.application_number,
     ));
+    if barrier == Barrier::IdleRemoval {
+        ensure!(
+            node_index < 2 && status["replica_role"] == 4,
+            "expected the surviving Primary"
+        );
+        let idle = &cohort.bindings[1 - node_index].pair;
+        let gate = work.join("local-idle-removal.block");
+        let held = work.join("local-idle-removal.held");
+        let released = work.join("local-idle-removal.release");
+        ensure!(
+            idle.node_instance == 2 && !released.exists(),
+            "not the first Idle removal"
+        );
+        if hold {
+            ensure!(!gate.exists() && !held.exists(), "already armed removal");
+            std::fs::write(
+                config.run_directory.join("kind-idle-removal.probe"),
+                b"probe replay",
+            )?;
+            std::fs::write(&gate, b"hold Idle removal")?;
+        }
+        let reached =
+            held.exists() && std::fs::read_to_string(&held)? == idle.replica.replica_id.to_string();
+        if release {
+            ensure!(
+                reached
+                    && status["logical_route"] == "Disconnected"
+                    && status["generations"]["send"] == 1
+                    && status["generations"]["receive"] == 1,
+                "missed the original FM disconnect: {status}"
+            );
+            std::fs::write(released, b"finish Idle removal")?;
+            std::fs::remove_file(gate)?;
+        }
+        return Ok(serde_json::json!({
+            "event": "copy_barrier", "set_uid": cohort.allocation.resource_uid,
+            "pod_uid": cohort.bindings[node_index].pod_uid, "node_index": node_index,
+            "held": reached, "status": status,
+        }));
+    }
     if let Barrier::ConfigurationReplay(cut) = barrier {
         ensure!(
             node_index == cut.primary(),
@@ -251,6 +292,7 @@ pub fn copy_barrier(
             Barrier::ConfigurationReplay(_) => ("local-current-configuration", "End"),
             Barrier::Activation => ("local-secondary-role", "Secondary"),
             Barrier::Copy
+            | Barrier::IdleRemoval
             | Barrier::BuildReplay
             | Barrier::NegotiatingCopy
             | Barrier::PeerReply(_) => {
