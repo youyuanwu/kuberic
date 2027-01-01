@@ -521,6 +521,7 @@ impl Cluster {
         let mut restored = std::collections::BTreeSet::new();
         let mut copy_released = false;
         let mut held_promotion_reply = None;
+        let mut election_retries = None;
         let mut idle_crash = None;
         let mut role_released = false;
         let mut node_access_verified = false;
@@ -696,7 +697,9 @@ impl Cluster {
                                     false,
                                     Barrier::Activation,
                                 )?;
-                                if original["status"]["delayed_activate"] != true {
+                                if original["status"]["delayed_activate"] != true
+                                    || original["status"]["activate_submissions"] == 1
+                                {
                                     continue;
                                 }
                             }
@@ -788,6 +791,13 @@ impl Cluster {
                                 if logical && matches!(barrier, Barrier::PeerReply(_)) {
                                     held_promotion_reply =
                                         Some(report["status"]["held_peer_reply"].clone());
+                                    if barrier == Barrier::PeerReply(PeerCut::Election) {
+                                        election_retries = Some(
+                                            report["status"]["get_lsn_retries"]
+                                                .as_u64()
+                                                .context("missing election retry count")?,
+                                        );
+                                    }
                                 }
                             }
                             if let Some(cut) = scenario.lost_configuration() {
@@ -1000,6 +1010,15 @@ impl Cluster {
                                                 == &report["status"]["held_peer_reply"]),
                                     "promotion escaped its original barrier: {report}; {other}"
                                 );
+                                if let Some(before) = election_retries {
+                                    let retries = report["status"]["get_lsn_retries"]
+                                        .as_u64()
+                                        .context("missing election retry count")?;
+                                    if retries == before {
+                                        continue;
+                                    }
+                                    ensure!(retries > before, "election retry counter regressed");
+                                }
                             } else if report["status"]["fm_connected"] != false
                                 || (!matches!(barrier, Barrier::PeerReply(_))
                                     && report["status"]["control_error"]
@@ -1681,6 +1700,21 @@ impl Cluster {
                 let candidate = index == 0;
                 let late = barrier == Barrier::CurrentConfiguration;
                 if logical {
+                    // A candidate waiting for a held GetLSNReply can retry the
+                    // same query. Count only deliveries not matched by the RA.
+                    let mut queries = status["get_lsn_submissions"]
+                        .as_u64()
+                        .context("missing election query count")?;
+                    if !candidate && barrier == Barrier::PeerReply(PeerCut::Election) {
+                        let retries = status["get_lsn_retries"]
+                            .as_u64()
+                            .context("missing election retry count")?;
+                        ensure!(
+                            queries > retries,
+                            "missing original election query: {status}"
+                        );
+                        queries -= retries;
+                    }
                     // Compare the original survivors across promotion and the
                     // separate admission epoch, not the replaced Primary slot.
                     processes.push(json!([
@@ -1689,7 +1723,7 @@ impl Cluster {
                         status["replica_id"],
                         status["replica_instance"],
                         status["replication_endpoint"],
-                        status["get_lsn_submissions"]
+                        queries
                     ]));
                     ensure!(
                         status["logical_replays"] == u64::from(candidate && generation == 2)
@@ -1980,7 +2014,7 @@ impl Cluster {
                                 && status["control_pending"]["held_input"] == 0
                                 && status["activate_submissions"]
                                     .as_u64()
-                                    .is_some_and(|n| n >= 2),
+                                    .is_some_and(|n| n >= 3),
                             "late Activate did not drain through the original peer: {status}"
                         );
                     }

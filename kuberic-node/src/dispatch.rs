@@ -342,25 +342,27 @@ impl Host {
                 continue;
             };
             let link = peer.link.as_ref().expect("registered peer");
-            // Simulate a native retry still in transit when the original
-            // Secondary callback finishes and its readiness vote is sent.
+            // Delay one retry, not the peer's wire handoff. Later frames still
+            // need to be received before the transport's handler deadline.
             #[cfg(feature = "kind-faults")]
-            if self
-                .delayed_activate
-                .as_ref()
-                .is_some_and(|(binding, _)| *binding == id)
+            if peer.incoming.is_none()
+                && self
+                    .delayed_activate
+                    .as_ref()
+                    .is_some_and(|(binding, _)| *binding == id)
             {
                 let gate = self.config.run_directory.join("kind-ActivateRetry.block");
                 let phase = match self.handover {
-                    handover::Handover::Ready(_) => "ready",
-                    handover::Handover::Uploaded(_) => "uploaded",
-                    _ => continue,
+                    handover::Handover::Ready(_) => Some("ready"),
+                    handover::Handover::Uploaded(_) => Some("uploaded"),
+                    _ => None,
                 };
-                if std::fs::read_to_string(&gate).map_err(super::err)? != phase {
-                    continue;
+                if let Some(phase) = phase {
+                    if std::fs::read_to_string(&gate).map_err(super::err)? == phase {
+                        std::fs::remove_file(gate).map_err(super::err)?;
+                        peer.incoming = self.delayed_activate.take().map(|(_, frame)| *frame);
+                    }
                 }
-                std::fs::remove_file(gate).map_err(super::err)?;
-                peer.incoming = self.delayed_activate.take().map(|(_, frame)| *frame);
             }
             if peer.incoming.is_none() {
                 match link
@@ -416,6 +418,7 @@ impl Host {
             #[cfg(feature = "kind-faults")]
             if generation == Some(1)
                 && self.activate_submissions == 1
+                && self.delayed_activate.is_none()
                 && self
                     .config
                     .run_directory
@@ -426,15 +429,36 @@ impl Host {
                 self.delayed_activate = Some((id, Box::new(frame)));
                 continue;
             }
-            let get_lsn = generation.is_none() && decode_get_lsn(&frame.message).is_ok();
+            let get_lsn = generation
+                .is_none()
+                .then(|| decode_get_lsn(&frame.message).ok())
+                .flatten();
+            #[cfg(feature = "kind-faults")]
+            let retry = get_lsn.as_ref().is_some_and(|(request, header)| {
+                !header.for_fm_replica
+                    && header.number.generation == 1
+                    && header.number == node.generation_state().receive
+                    && node.snapshot().committed.is_some_and(|state| {
+                        state.progress_query.as_ref().is_some_and(|query| {
+                            query.source == *link.remote()
+                                && query.request == *request
+                                && query.error == 0
+                                && query.reply.is_some()
+                        })
+                    })
+            });
             match node.admit_peer(id, frame)? {
                 Admission::Retained(frame) => peer.incoming = Some(*frame),
                 Admission::Accepted => {
                     if let Some(generation) = generation {
                         self.activate_submissions = self.activate_submissions.saturating_add(1);
                         self.last_activate_generation = Some(generation);
-                    } else if get_lsn {
+                    } else if get_lsn.is_some() {
                         self.get_lsn_submissions = self.get_lsn_submissions.saturating_add(1);
+                        #[cfg(feature = "kind-faults")]
+                        if retry {
+                            self.get_lsn_retries = self.get_lsn_retries.saturating_add(1);
+                        }
                     }
                 }
             }

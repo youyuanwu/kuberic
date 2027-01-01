@@ -325,8 +325,9 @@ supersession. Hold the final callback during removal, promotion and
 admission, and the replacement's role callback during activation. For
 admission and activation repeat under both the original and promoted Primary.
 
-The `logical_fm_finishes_activation` tests delay a real generation-one
-`Activate` retry on its original peer link. Deliver it just after the
+The `logical_fm_finishes_activation` tests delay one real generation-one
+`Activate` retry without pausing its peer link. Require another `Activate`
+to reach the RA while the retry is held. Deliver the held frame just after the
 replacement's inventory vote with the original Primary, or after LFUM
 upload but before consumption confirmation with the promoted Primary.
 Both cases require the retry to drain without a new activation, election
@@ -350,9 +351,12 @@ during catch-up, and read-only access during deactivation and activation.
 
 Release only when both survivors are negotiating with generation one still
 in effect. A held peer reply must retain its action ID, operation and
-destination. Require the same survivor processes, replica identities,
-replication endpoints and `GetLSN` counts, the original election progress,
-one superseded promotion result and a separately admitted replacement.
+destination. During the election cut, wait for another `GetLSN` delivery.
+Only a generation-one request matching the RA's retained query, source and
+successful reply counts as a retry. Require unchanged counts of distinct
+queries, the same survivor processes, replica identities and replication
+endpoints, the original election progress, one superseded promotion result
+and a separately admitted replacement.
 The driver checks acknowledged data and subsequent writes through another
 Primary loss and verifies normal teardown.
 

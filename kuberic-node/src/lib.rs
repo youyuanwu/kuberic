@@ -132,6 +132,8 @@ struct Host {
     early_activation_held: bool,
     logical_replays: u64,
     get_lsn_submissions: u64,
+    #[cfg(feature = "kind-faults")]
+    get_lsn_retries: u64,
     fm_loss: Option<String>,
     unattached: Option<Box<Node>>,
     node: Option<Owner>,
@@ -233,6 +235,8 @@ impl Host {
             early_activation_held: false,
             logical_replays: 0,
             get_lsn_submissions: 0,
+            #[cfg(feature = "kind-faults")]
+            get_lsn_retries: 0,
             fm_loss: None,
             node: None,
             unattached: None,
@@ -364,6 +368,7 @@ impl Host {
             #[cfg(feature = "kind-faults")]
             {
                 status["delayed_activate"] = self.delayed_activate.is_some().into();
+                status["get_lsn_retries"] = self.get_lsn_retries.into();
                 let logs = self
                     .node
                     .as_ref()
