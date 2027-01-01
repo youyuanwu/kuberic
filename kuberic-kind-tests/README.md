@@ -124,6 +124,10 @@ fault cycles. The two repaired cases first crash a Primary or Secondary
 application and wait for a replacement at a new IP. They restart the
 operator, then crash the current Primary's RA host and require a second
 repair. In the Secondary case the rebuilt member must become Primary.
+`healthy_fm_restart_after_failed_idle_readmission` waits for A.3 admission
+under a promoted Primary, restarts the operator, then forces A.3 to take
+over. `healthy_fm_restart_after_two_primary_repairs` waits for both repairs
+before restarting, with an earlier replacement now serving as Primary.
 
 ## Restart with two survivors
 

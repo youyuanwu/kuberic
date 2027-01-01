@@ -57,6 +57,54 @@ impl Recovery {
         self.layout(config).map(|_| ())
     }
 
+    fn admitted_primary(
+        &self,
+        config: &Config,
+        original: usize,
+        latest: usize,
+        allocations: i64,
+    ) -> Result<usize> {
+        let primary = config
+            .nodes
+            .iter()
+            .position(|node| node.identity.id == self.expected.primary_node_id)
+            .context("missing committed Primary")?;
+        // Removal and admission each advance the low word. Only the first
+        // repair of a slot can consume an extra identity without an epoch.
+        let epoch = self.expected.configuration_epoch;
+        let changes = (epoch & 0xffff_ffff) - 2;
+        let repairs = changes / 2;
+        let promotions = (epoch >> 32) - 1;
+        let retry_slots = config
+            .nodes
+            .iter()
+            .filter(|node| config.retry_failed_idle && node.identity.instance >= 3)
+            .count();
+        ensure!(
+            changes > 0
+                && changes % 2 == 0
+                && repairs <= allocations
+                && allocations - repairs <= i64::try_from(retry_slots)?
+                && (0..=repairs).contains(&promotions),
+            "completed epoch contradicts replacement history"
+        );
+        // Without redirection the first surviving slot wins. Subsequent
+        // Primary losses alternate between slots zero and one.
+        let first = usize::from(original == 0);
+        let candidate = match promotions {
+            0 => original,
+            n if n % 2 == 1 => first,
+            _ => 1 - first,
+        };
+        ensure!(
+            primary != latest
+                && primary == candidate
+                && (promotions == 0) == (config.nodes[original].identity.instance == 1),
+            "completed Primary contradicts replacement history"
+        );
+        Ok(primary)
+    }
+
     fn layout(&self, config: &Config) -> Result<(usize, Option<usize>)> {
         config.validate()?;
         ensure!(
@@ -88,7 +136,6 @@ impl Recovery {
             "recovery requires the exact surviving pairs"
         );
         let original = config.primary_index()?;
-        let mut replacement = None;
         let initial_epoch = 0x1_0000_0002;
         if let Some(removed) = &self.removed {
             let receipt = &removed.termination;
@@ -142,23 +189,47 @@ impl Recovery {
                 );
             }
         }
+        let mut replacement = None;
+        let mut allocations = 0_i64;
         for (index, node) in config.nodes.iter().enumerate() {
-            if node.identity.instance == 1 && node.replica_instance == 1 {
+            if node.identity.instance == 1 {
+                ensure!(
+                    node.replica_instance == 1,
+                    "changed original replica instance"
+                );
                 continue;
             }
             ensure!(
-                self.removed.is_none()
-                    && replacement.is_none()
-                    && node.identity.instance == 2
+                node.identity.instance > 1
                     && node.replica_instance == node.replica_id
-                    && node.replica_id > 1
-                    && config
-                        .nodes
-                        .iter()
-                        .all(|other| other.replica_id <= node.replica_id),
-                "recovery supports only the first completed pair replacement"
+                    && node.replica_id > 1,
+                "invalid replacement identity"
             );
-            replacement = Some(index);
+            allocations = allocations
+                .checked_add(i64::try_from(node.identity.instance - 1)?)
+                .context("replacement count overflow")?;
+            if replacement.is_none_or(|i: usize| node.replica_id > config.nodes[i].replica_id) {
+                replacement = Some(index);
+            }
+        }
+        if let Some(latest) = replacement {
+            ensure!(
+                config
+                    .nodes
+                    .iter()
+                    .all(|node| node.replica_id <= config.nodes[latest].replica_id),
+                "replacement is not the newest replica"
+            );
+            if !self.repairing() {
+                // Earlier replacements are now ordinary voters. Only the
+                // highest issued ID was an Idle in the last admission.
+                let primary = self.admitted_primary(config, original, latest, allocations)?;
+                return Ok((primary, replacement));
+            }
+            ensure!(
+                self.removed.is_none() && allocations == 1,
+                "interrupted repair replay requires the first replacement"
+            );
         }
         let (primary, mut epoch) = if self.primary_removed() || replacement == Some(original) {
             // Only the first candidate is replayable; never infer a redirection.

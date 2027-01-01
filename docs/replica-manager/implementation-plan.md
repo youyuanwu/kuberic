@@ -214,8 +214,9 @@ absence is not an acceptable substitute.
 ### 5. FM restart (partial)
 
 The [healthy membership cut](reconfiguration.md#healthy-admitted-membership)
-supports one restart after initial admission or the first completed pair
-repair. The operator and all three Nodes must have the current implementation.
+supports one restart after initial admission or multiple completed pair
+repairs, including a successful retry after Idle loss. The operator and all
+three Nodes must have the current implementation.
 The replay uses the current bindings, completed epoch and Primary without
 persisting RA state. The [two-survivor cut](reconfiguration.md#completed-pair-removal)
 supports the first completed Secondary removal or Primary failover before
@@ -231,12 +232,12 @@ status](reconfiguration.md#completed-admission-with-pending-status) supports
 the first bound successor when all three native participants have completed
 T but its final status write was interrupted. [Activation](reconfiguration.md#interrupted-secondary-activation)
 must complete on the original peers before inventory. Candidate redirection,
-multiple repairs, switchover and teardown remain unsupported.
+interruption of later repairs, switchover and teardown remain unsupported.
 
 ### Remaining recovery blockers
 
-The remaining gaps include takeover across multiple repairs and
-interruption of failed Idle retirement.
+The remaining gaps include takeover during failed Idle retirement and
+before the retried Idle's admission commits.
 
 [The R10 recovery contract](fm-handover.md#r10-recovery-contract) provides typed bindings,
 membership-aware replay, fenced replacement and attach-first startup.

@@ -106,9 +106,9 @@ held result without the terminated Node's links. See [logical KinD journeys](../
 ### Healthy admitted membership
 
 The [opt-in implementation](../../kuberic-operator/README.md#healthy-fm-restart)
-accepts the original fully admitted schema 2 configuration or the first
-completed pair repair. The parent must have three exact bindings and the
-corresponding completed epoch, with no T, outstanding repair,
+accepts the original fully admitted schema 2 configuration or a stable
+configuration after one or more pair repairs. The parent must have three
+exact bindings and the corresponding completed epoch, with no T, outstanding repair,
 switchover, teardown or requested role change. The [claim](../../kuberic-operator/src/reconciler.rs)
 re-reads the parent and changes the holder, instance and generation together
 without changing C. `configuring` covers the child writer barriers; only
@@ -133,13 +133,19 @@ after the Service is disabled and discovery points to the successor does
    exact successful reply matching C restores FM membership and permits
    publication. No fresh bootstrap or new replica epoch is used.
 
-For the first repair, exactly one Node instance advances to 2 with the
-next replica identity from the original allocation. Secondary loss advances
-the configuration epoch by two. Primary loss advances it by `0x1_0000_0001` for
-the first candidate, then by one for admission. A redirected candidate or
-another replacement is outside this cut. Survivors must have observed the
-peer update before handover; a completed failover may remain in RA history
-only behind the current completed admission.
+Every new binding increments its slot's Node instance and consumes the
+next global replica ID, including an Idle that never became a voter.
+The latest admitted replacement therefore has the highest ID. Its ID must
+equal the original maximum plus the sum of all Node instance increments.
+Earlier replacements replay as ordinary voters, even when one is now Primary.
+
+Each removal and admission advances the epoch's low word once. Primary loss
+also advances the high word once for the first candidate. An A.2 retirement
+and A.3 rebuild consume an extra identity but no extra epoch. Takeover requires
+the final admission commit, not just a Ready Idle. Candidate redirection is
+outside this cut. Survivors must have observed the peer updates before
+handover; a completed failover may remain in RA history only behind the
+current completed admission.
 
 LFUM omits LSNs. New disposable-pair repair requests order the Primary,
 surviving Secondary and built Idle as P/P, S/S, I/S and omit historical

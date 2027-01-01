@@ -786,8 +786,7 @@ impl Cluster {
                                 original_operator
                                     .as_ref()
                                     .is_none_or(|uid| uid == &operator)
-                                    && restored.len()
-                                        == usize::from(scenario.restart_after_repair()),
+                                    && restored.len() == scenario.repairs_before_restart(),
                                 "unexpected operator or repair count at restart"
                             );
                             original_operator = Some(operator);

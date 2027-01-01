@@ -62,9 +62,10 @@ pending work is volatile. A Pod that exits still needs a fresh replacement.
 
 `--experimental-healthy-fm-restart` is off by default. Use one operator
 replica. The qualified case is **one abrupt
-operator process exit** after initial admission or the first completed
-pair repair, with all three current Pods running, no requested role change,
-no outstanding repair and no deletion.
+operator process exit** after initial admission or one or more completed
+pair repairs, with all three current Pods running, no requested role change,
+no outstanding repair and no deletion. This includes a committed A.3
+admission after a failed Idle, not a restart during its retirement or retry.
 
 The successor claims the next FM instance and generation by parent status
 CAS. It disables routing, fences the existing children, redirects the owned

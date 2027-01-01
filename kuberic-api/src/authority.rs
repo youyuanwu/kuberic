@@ -6,7 +6,7 @@ use crate::{AcceptedNativeIntent, KubericSet};
 
 const PRIMARY_INCREMENT: i64 = 0x1_0000_0001;
 
-/// Only stable initial membership or one completed, deterministic pair repair.
+/// Only fully admitted membership, with no outstanding repair.
 pub fn healthy_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
     let recovery = restart_recovery(set)?;
     ensure!(
@@ -189,17 +189,43 @@ pub fn restart_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
             .collect(),
     };
     recovery.validate(&config)?;
-    if let Some(fresh) = config.nodes.iter().find(|n| n.identity.instance > 1) {
-        let expected = kuberic_fm::next_replica_identity(
-            cohort.allocation.nodes.iter().map(|n| (n.replica_id, 1)),
-        )?;
+    validate_replacement_ids(&cohort)?;
+    Ok(recovery)
+}
+
+fn validate_replacement_ids(cohort: &crate::FrozenCohort) -> Result<()> {
+    let mut replacements: Vec<_> = cohort
+        .bindings
+        .iter()
+        .map(|binding| &binding.pair)
+        .filter(|pair| pair.node_instance > 1)
+        .collect();
+    replacements.sort_by_key(|pair| pair.replica.replica_id);
+    let mut issued = cohort
+        .allocation
+        .nodes
+        .iter()
+        .map(|node| node.replica_id.max(1))
+        .max()
+        .context("missing original replica identities")?;
+    // Each binding consumes one global replica ID and one local incarnation,
+    // even if it failed as an Idle. Superseded IDs can leave gaps between slots.
+    for pair in &replacements {
+        issued = issued
+            .checked_add(i64::try_from(pair.node_instance - 1)?)
+            .context("repair identity overflow")?;
         ensure!(
-            fresh.replica_id == expected.replica_id
-                && fresh.replica_instance == expected.replica_instance,
-            "recovery changed the first repair allocation"
+            pair.replica.replica_id >= issued,
+            "replacement predates its issued incarnations"
         );
     }
-    Ok(recovery)
+    ensure!(
+        replacements
+            .last()
+            .is_none_or(|pair| pair.replica.replica_id == issued),
+        "latest replacement differs from the allocation high-water mark"
+    );
+    Ok(())
 }
 
 pub fn successor_of(owner: &crate::NativeOwner, seed: &crate::FmAuthority) -> bool {

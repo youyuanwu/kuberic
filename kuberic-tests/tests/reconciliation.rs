@@ -9,6 +9,17 @@ use kuberic_fm::{AcceptedIntent, Phase, State};
 
 use support::*;
 
+fn stable_recovery(state: &State) -> kuberic_fm::Recovery {
+    kuberic_fm::Recovery {
+        pending_removal: None,
+        pending_build: None,
+        pending_admission: None,
+        removed: None,
+        expected: state.status().completed_configuration.unwrap(),
+        names: (1..=3).map(|i| format!("node{i}")).collect(),
+    }
+}
+
 #[test]
 fn healthy_replay_recovers_only_the_exact_original_admission() {
     let mut config = config();
@@ -25,14 +36,7 @@ fn healthy_replay_recovers_only_the_exact_original_admission() {
     let original = decode_do_reconfiguration(&admission.message).unwrap().0;
     let reply = completion(&admission.message);
     state.observe(admission.node, &reply).unwrap();
-    let recovery = kuberic_fm::Recovery {
-        pending_removal: None,
-        pending_build: None,
-        pending_admission: None,
-        removed: None,
-        expected: state.status().completed_configuration.unwrap(),
-        names: (1..=3).map(|i| format!("node{i}")).collect(),
-    };
+    let recovery = stable_recovery(&state);
     let mut members = decode_do_reconfiguration_reply(&reply)
         .unwrap()
         .0
@@ -58,6 +62,59 @@ fn healthy_replay_recovers_only_the_exact_original_admission() {
     let mut later = recovery;
     later.expected.configuration_epoch += 1;
     assert!(later.replay(&config, &members).is_err());
+}
+
+#[test]
+fn healthy_replay_tracks_the_latest_admission_across_repeated_pair_losses() {
+    let mut config = config();
+    config.schema_version = kuberic_fm::Lifetime::DisposablePair as u32;
+    let mut state = State::new(config.clone()).unwrap();
+    bootstrap(&mut state, &config);
+    let mut committed = decode_do_reconfiguration_reply(&serving(&mut state)[3].1)
+        .unwrap()
+        .0;
+    let inventory = replica_up_message(
+        &ReplicaUp {
+            last: true,
+            ..Default::default()
+        },
+        Owner::Fm,
+    )
+    .unwrap();
+    for victim in [2, 2, 1, 0, 2, 1] {
+        let receipt = pair_termination(&config, &committed, victim);
+        state.confirm_pair_termination(receipt.clone()).unwrap();
+        let removal = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
+        state
+            .observe(removal.node, &completion(&removal.message))
+            .unwrap();
+        let epoch = state.status().configuration_epoch.unwrap();
+        state.begin_pair_repair(receipt, epoch).unwrap();
+        config.nodes[victim] = state.status().pair_replacement.unwrap().replacement;
+        state.observe(victim, &node_up(&config, victim)).unwrap();
+        state.observe(victim, &inventory).unwrap();
+        let build = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
+        state
+            .observe(build.node, &completion(&build.message))
+            .unwrap();
+        let admission = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
+        let original = decode_do_reconfiguration(&admission.message).unwrap().0;
+        let pending = state.authority_projection();
+        let reply = completion(&admission.message);
+        state.observe(admission.node, &reply).unwrap();
+        let mut recovery = stable_recovery(&state);
+        assert!(recovery.replay(&config, &committed.replicas.0).is_err());
+        committed = decode_do_reconfiguration_reply(&reply).unwrap().0;
+        committed.replicas.0.reverse();
+        assert_eq!(
+            recovery.replay(&config, &committed.replicas.0).unwrap(),
+            original
+        );
+        if config.nodes.iter().any(|n| n.identity.instance > 2) {
+            recovery.pending_admission = Some(Box::new(pending));
+            assert!(recovery.validate(&config).is_err());
+        }
+    }
 }
 
 #[test]
@@ -106,14 +163,7 @@ fn healthy_replay_reproduces_first_pair_readmission_after_either_role_is_lost() 
         let original = decode_do_reconfiguration(&admission.message).unwrap().0;
         let reply = completion(&admission.message);
         state.observe(admission.node, &reply).unwrap();
-        let mut recovery = kuberic_fm::Recovery {
-            pending_removal: None,
-            pending_build: None,
-            pending_admission: None,
-            removed: None,
-            expected: state.status().completed_configuration.unwrap(),
-            names: (1..=3).map(|i| format!("node{i}")).collect(),
-        };
+        let mut recovery = stable_recovery(&state);
         let mut members = decode_do_reconfiguration_reply(&reply)
             .unwrap()
             .0
@@ -594,11 +644,16 @@ fn failed_idle_requires_exit_and_exact_primary_removal_before_one_new_assignment
                 .unwrap();
             let admission = state.reconcile(now).unwrap().pop().unwrap();
             assert_eq!(state.authority_projection().completed, before.completed);
-            state
-                .observe(admission.node, &completion(&admission.message))
-                .unwrap();
+            let reply = completion(&admission.message);
+            state.observe(admission.node, &reply).unwrap();
             assert_eq!(state.phase(), Phase::Serving);
             assert_eq!(state.status().configuration_epoch, Some(epoch + 1));
+            let recovery = stable_recovery(&state);
+            let members = decode_do_reconfiguration_reply(&reply).unwrap().0.replicas;
+            assert_eq!(
+                recovery.replay(&config, &members.0).unwrap(),
+                decode_do_reconfiguration(&admission.message).unwrap().0
+            );
         }
     }
 }

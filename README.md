@@ -51,7 +51,8 @@ own FM-core and durable-reconciler work, with explicit fube recovery gates.
 KubericSets use [logical FM routing](kuberic-operator/README.md#logical-fm-routing)
 to finish eligible peer work and replay a completed, unsent result after FM loss.
 An additional [healthy FM restart](kuberic-operator/README.md#healthy-fm-restart)
-opt-in supports a single takeover after initial admission or the first completed pair repair.
+opt-in supports a single takeover after initial admission or completed pair
+repairs, including admission after a failed Idle.
 With [role-specific restart flags](kuberic-operator/README.md#restart-after-pair-removal),
 two survivors can also resume repair after committed Secondary removal or
 Primary failover, before the failed Pod is deleted.

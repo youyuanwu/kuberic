@@ -140,11 +140,11 @@ The Kubernetes journeys use disposable pairs and logical routing throughout.
   [KinD](../../kuberic-kind-tests/README.md#retry-a-failed-idle) exercises all
   three failure points on both Primary histories with the standard runtime.
 - [x] **Healthy FM restart:** the [KinD restart journeys](../../kuberic-kind-tests/README.md#healthy-fm-restart)
-  restart once after initial admission, first Primary repair or first
-  Secondary repair. They preserve all three current replicas, the Primary
-  endpoint and acknowledged data across generation negotiation. Each then
-  requires another repair and Service write. In the Secondary case the
-  rebuilt member takes over from the failed Primary.
+  restart once after initial admission, Primary or Secondary repair, A.3
+  admission after an Idle failure, or two successive Primary repairs.
+  They preserve all three current replicas, the Primary endpoint and
+  acknowledged data across generation negotiation and require a new Service
+  write. The A.3 case then promotes the rebuilt member in another repair.
 - [x] **FM restart with one removed pair:** [KinD](../../kuberic-kind-tests/README.md#restart-with-two-survivors)
   holds the failed Pod after Secondary removal or completed Primary failover.
   It restarts the operator, checks the committed Primary and both surviving

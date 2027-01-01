@@ -108,10 +108,15 @@ pub enum Scenario {
     DeleteDuringBootstrap,
     StaggeredShutdown,
     DisposablePairs,
-    RetryIdle { cut: IdleCut, promoted: bool },
+    RetryIdle {
+        cut: IdleCut,
+        promoted: bool,
+        restart: bool,
+    },
     HealthyFmRestart,
     RepairedFmRestart,
     SecondaryRepairedFmRestart,
+    RepeatedRepairFmRestart,
     RemovedSecondaryFmRestart,
     PendingRemovalFmRestart,
     PendingPromotionFmRestart,
@@ -136,7 +141,7 @@ impl Scenario {
             || self == Self::LostBuildReplyFmRestart
             || self.lost_configuration().is_some()
             || self.removed_slot().is_some()
-            || self.restart_after_repair()
+            || self.repairs_before_restart() > 0
     }
 
     fn replays_build(self) -> bool {
@@ -226,11 +231,14 @@ impl Scenario {
             )
     }
 
-    fn restart_after_repair(self) -> bool {
-        matches!(
-            self,
-            Self::RepairedFmRestart | Self::SecondaryRepairedFmRestart
-        )
+    fn repairs_before_restart(self) -> usize {
+        match self {
+            Self::RepairedFmRestart
+            | Self::SecondaryRepairedFmRestart
+            | Self::RetryIdle { restart: true, .. } => 1,
+            Self::RepeatedRepairFmRestart => 2,
+            _ => 0,
+        }
     }
 
     fn repairs_pair(self) -> bool {
@@ -244,10 +252,12 @@ impl Scenario {
             Self::DeleteDuringBootstrap => "delete-during-bootstrap",
             Self::StaggeredShutdown => "staggered-shutdown",
             Self::DisposablePairs => "disposable-pairs",
+            Self::RetryIdle { restart: true, .. } => "retry-idle-fm-restart",
             Self::RetryIdle { .. } => "retry-idle",
             Self::HealthyFmRestart => "healthy-fm-restart",
             Self::RepairedFmRestart => "repaired-fm-restart",
             Self::SecondaryRepairedFmRestart => "secondary-repaired-fm-restart",
+            Self::RepeatedRepairFmRestart => "repeated-repair-fm-restart",
             Self::RemovedSecondaryFmRestart => "removed-secondary-fm-restart",
             Self::PendingRemovalFmRestart => "pending-removal-fm-restart",
             Self::PendingPromotionFmRestart => "pending-promotion-fm-restart",

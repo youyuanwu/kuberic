@@ -602,6 +602,59 @@ mod tests {
     }
 
     #[test]
+    fn healthy_restart_checks_issued_ids_even_when_older_bindings_are_gone() {
+        let mut set = bound_replacement(0);
+        let status = set.status.as_mut().unwrap();
+        status.phase = crate::ControllerPhase::Serving;
+        status.pair_retirement = None;
+        status.configuration_epoch = Some(0x1_0000_0008);
+        let native = status.native_authority.as_mut().unwrap();
+        native.repair = None;
+        // Secondary repairs at slots 0, 2, 0. The last admission superseded ID 31.
+        for (slot, instance, id) in [(0, 3, 33), (2, 2, 32)] {
+            let binding = &mut status.bindings.as_mut().unwrap()[slot];
+            binding.pair.node_instance = instance;
+            binding.pair.replica.replica_id = id;
+            binding.pair.replica.replica_instance = id;
+            native.members.insert(
+                status.allocation.as_ref().unwrap().nodes[slot]
+                    .node_id
+                    .clone(),
+                binding.pair.replica.clone(),
+            );
+        }
+        kuberic_api::healthy_recovery(&set).unwrap();
+        for fault in 0..6 {
+            let mut changed = set.clone();
+            let status = changed.status.as_mut().unwrap();
+            let bindings = status.bindings.as_mut().unwrap();
+            match fault {
+                0 => status.configuration_epoch = Some(0x1_0000_000a),
+                1 => status.configuration_epoch = Some(0x1_0000_0007),
+                2 => bindings[0].pair.node_instance = u64::MAX,
+                3 => bindings[0].pair.node_instance = 2,
+                4 => bindings[0].pair.replica.replica_instance = 31,
+                _ => {
+                    let pair = &mut bindings[0].pair;
+                    pair.replica.replica_id = 34;
+                    pair.replica.replica_instance = 34;
+                    let node = &status.allocation.as_ref().unwrap().nodes[0].node_id;
+                    status
+                        .native_authority
+                        .as_mut()
+                        .unwrap()
+                        .members
+                        .insert(node.clone(), pair.replica.clone());
+                }
+            }
+            assert!(
+                kuberic_api::healthy_recovery(&changed).is_err(),
+                "fault {fault}"
+            );
+        }
+    }
+
+    #[test]
     fn second_binding_requires_the_first_idle_exit_removal_and_vacancy() {
         for victim in [0, 1] {
             let mut set = bound_replacement(victim);

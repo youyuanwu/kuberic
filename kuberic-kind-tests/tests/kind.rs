@@ -6,7 +6,11 @@ fn retry_idle(cut: IdleCut) {
     let cluster = Cluster::from_env().unwrap();
     for promoted in [false, true] {
         cluster
-            .scenario(Scenario::RetryIdle { cut, promoted })
+            .scenario(Scenario::RetryIdle {
+                cut,
+                promoted,
+                restart: false,
+            })
             .unwrap();
     }
 }
@@ -27,6 +31,28 @@ fn retry_failed_idle_with_queued_reply() {
 #[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
 fn retry_failed_idle_before_admission() {
     retry_idle(IdleCut::Ready);
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn healthy_fm_restart_after_failed_idle_readmission() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RetryIdle {
+            cut: IdleCut::Ready,
+            promoted: true,
+            restart: true,
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn healthy_fm_restart_after_two_primary_repairs() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RepeatedRepairFmRestart)
+        .unwrap();
 }
 
 #[test]

@@ -315,7 +315,7 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                     ("continued", "write-final", "final"),
                     ("final", "write 4", "write-4"),
                 ]
-            } else if scenario.restart_after_repair() {
+            } else if scenario.repairs_before_restart() == 1 {
                 [
                     ("acknowledged", "write-more", "continued"),
                     ("final", "write 4", "write-4"),
@@ -897,8 +897,13 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                     })
                 );
                 await_host_restoration(&client, &namespace, cycle, &uid).await?;
-                if scenario.restart_after_repair() && cycle == 0 {
-                    restart(&promoted, "continued", "write-final", "final").await?;
+                if scenario.repairs_before_restart() == cycle + 1 {
+                    let (write, value) = if cycle == 0 {
+                        ("write-final", "final")
+                    } else {
+                        ("write 4", "write-4")
+                    };
+                    restart(&promoted, after, write, value).await?;
                 }
             }
         }
