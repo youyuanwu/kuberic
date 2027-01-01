@@ -486,9 +486,67 @@ async fn replacement_launch_waits_for_the_exact_binding_and_release_commit() {
     assert!(fixture.controller.reconcile(NAME).await.unwrap().changed);
     let released = fixture.set().await.status.unwrap();
     assert!(released.pending_launch().is_none());
+    assert!(released.pending_node_up().is_some());
     assert_eq!(released.bindings, bound.bindings);
     assert_eq!(fixture.fm.queued_commands().await, 0);
+    Box::pin(check_bootstrap_commit(&fixture)).await;
     fixture.api.check();
+}
+
+async fn check_bootstrap_commit(fixture: &Fixture) {
+    use fube_ra::protocol::*;
+    use kuberic_operator::{evaluate, Plan};
+
+    let config = fixture
+        .set()
+        .await
+        .status
+        .unwrap()
+        .cohort()
+        .unwrap()
+        .fm_config()
+        .unwrap();
+    fixture
+        .deliver(0, &kuberic_tests::fm::node_up(&config, 0))
+        .await
+        .unwrap();
+    assert!(fixture
+        .set()
+        .await
+        .status
+        .unwrap()
+        .pending_node_up()
+        .is_some());
+    let empty = replica_up_message(
+        &ReplicaUp {
+            last: true,
+            ..Default::default()
+        },
+        Owner::Fm,
+    )
+    .unwrap();
+    fixture.fm.deliver(0, &empty).await;
+    let observed = fixture.controller.observe(NAME).await.unwrap();
+    let plan = evaluate(&observed, &support::settings());
+    assert!(matches!(&plan, Plan::Status(next) if next.pending_node_up().is_none()));
+    fixture.api.conflict_next(Kind::Set, true);
+    assert!(fixture.controller.apply(&observed, plan).await.is_err());
+    assert_eq!(fixture.set().await.status, observed.set.status);
+    assert!(fixture.fm.response().await.is_none());
+    fixture.api.lose_next_response(Kind::Set, true);
+    assert!(fixture.controller.reconcile(NAME).await.unwrap().changed);
+    assert!(fixture
+        .set()
+        .await
+        .status
+        .unwrap()
+        .pending_node_up()
+        .is_none());
+    assert!(fixture.fm.response().await.is_none());
+    assert_eq!(fixture.fm.queued_commands().await, 0);
+    fixture.drive().await;
+    assert!(fixture.fm.response().await.is_some());
+    assert_eq!(fixture.fm.queued_commands().await, 1);
 }
 
 #[tokio::test]

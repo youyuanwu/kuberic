@@ -167,6 +167,28 @@ fn vacant_idle_fm_restart_after_reserving_retry_before_binding() {
 
 #[test]
 #[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn replacement_bootstrap_fm_restart_before_node_up_ack() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::NodeUpFmRestart)
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn replacement_bootstrap_fm_restart_before_retry_replica_up_ack() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RetryIdle {
+            cut: IdleCut::Ready,
+            promoted: true,
+            restart: IdleRestart::ReplicaUp,
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
 fn pending_launch_fm_restart_before_publishing_replacement_configuration() {
     Cluster::from_env()
         .unwrap()

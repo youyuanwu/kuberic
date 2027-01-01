@@ -12,6 +12,7 @@ use support::*;
 fn stable_recovery(state: &State) -> kuberic_fm::Recovery {
     kuberic_fm::Recovery {
         launch_pending: false,
+        node_up_pending: false,
         reserved_successor: None,
         idle_retirement: None,
         pending_removal: None,
@@ -249,6 +250,7 @@ fn build_replay_matches_the_original_request_only_for_consistent_idle_views() {
         config.nodes[victim] = pair.replacement.clone();
         let recovery = kuberic_fm::Recovery {
             launch_pending: false,
+            node_up_pending: false,
             reserved_successor: None,
             idle_retirement: None,
             pending_removal: None,
@@ -329,6 +331,7 @@ fn removed_pair_replay_requires_the_committed_exit_and_both_survivors() {
         let removed = proposal.removed_pair();
         let recovery = kuberic_fm::Recovery {
             launch_pending: false,
+            node_up_pending: false,
             reserved_successor: None,
             idle_retirement: None,
             pending_removal: None,

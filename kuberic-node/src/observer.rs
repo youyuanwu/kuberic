@@ -45,8 +45,12 @@ impl Grant {
     }
 
     pub(crate) fn read(&self) -> BoxFuture<'static, crate::Result<()>> {
+        self.read_for(false)
+    }
+
+    fn read_for(&self, peer_registration: bool) -> BoxFuture<'static, crate::Result<()>> {
         let sets = self.sets.clone();
-        let expected = self.expected.clone();
+        let mut expected = self.expected.clone();
         async move {
             let name = &expected
                 .allocation
@@ -57,6 +61,21 @@ impl Grant {
                 .await
                 .map_err(|_| "pair authority revalidation timed out".to_string())?
                 .map_err(crate::err)?;
+            // A peer may finish registering after the empty inventory ACK.
+            // Bootstrap redial and recovery grants require an exact match.
+            if peer_registration
+                && expected.pending_node_up().is_some()
+                && set
+                    .status
+                    .as_ref()
+                    .is_some_and(|s| s.pending_node_up().is_none())
+            {
+                Arc::make_mut(&mut expected)
+                    .pair_retirement
+                    .as_mut()
+                    .unwrap()
+                    .node_up_pending = false;
+            }
             revalidate(&expected, set).map_err(crate::err)
         }
         .boxed()
@@ -64,7 +83,7 @@ impl Grant {
 
     pub(crate) fn ready(&mut self) -> crate::Result<bool> {
         if self.reading.is_none() {
-            self.reading = Some(self.read());
+            self.reading = Some(self.read_for(self.expected.phase == ControllerPhase::Restoring));
         }
         let Some(result) = self.reading.as_mut().unwrap().now_or_never() else {
             return Ok(false);
@@ -110,6 +129,46 @@ fn revalidate(expected: &KubericSetStatus, set: KubericSet) -> Result<()> {
         current.phase
     );
     Ok(())
+}
+
+fn bootstrap_successor(
+    original: &KubericSetStatus,
+    set: &KubericSet,
+    local: usize,
+) -> Result<crate::Fm> {
+    let current = set.status.as_ref().context("missing bootstrap status")?;
+    let retired = current
+        .pending_node_up()
+        .context("bootstrap already accepted")?;
+    let cohort = original.cohort().context("missing bootstrap cohort")?;
+    let mut expected = original.clone();
+    let old = &mut expected
+        .native_authority
+        .as_mut()
+        .context("missing launch authority")?
+        .owner;
+    let owner = &current
+        .native_authority
+        .as_ref()
+        .context("missing successor authority")?
+        .owner;
+    ensure!(
+        original.pending_node_up().is_some()
+            && retired.node_id == cohort.allocation.nodes[local].node_id
+            && old.holder_id != owner.holder_id
+            && old.generation == cohort.allocation.fm.generation
+            && old.instance == cohort.allocation.fm.instance
+            && kuberic_api::successor_of(owner, &cohort.allocation.fm)
+            && current.phase == ControllerPhase::Restoring
+            && current.service_endpoint.is_none(),
+        "not a released bootstrap successor"
+    );
+    *old = owner.clone();
+    revalidate(&expected, set.clone())?;
+    let mut fm = cohort.allocation.fm.native()?;
+    fm.identity.instance = owner.instance;
+    fm.generation = owner.generation;
+    Ok(fm)
 }
 
 fn checked(
@@ -245,8 +304,9 @@ async fn run(
         let retired = first
             .status
             .as_ref()
-            .and_then(|status| status.pair_retirement.as_ref())
-            .context("replacement has no accepted predecessor")?;
+            .filter(|status| status.phase == ControllerPhase::Restoring)
+            .and_then(KubericSetStatus::pending_node_up)
+            .context("replacement has no pending fresh registration")?;
         ensure!(
             retired.node_id == config.node.identity.id
                 && retired.vacated
@@ -295,6 +355,25 @@ async fn run(
                 .and_then(KubericSetStatus::pending_launch)
                 .is_some();
             if owner != observed {
+                if let Some(original) = first.status.as_ref().filter(|s| {
+                    set.status
+                        .as_ref()
+                        .is_some_and(|current| current.pending_node_up().is_some())
+                        && s.pending_node_up()
+                            .is_some_and(|r| r.node_id == launch.allocation.nodes[local].node_id)
+                }) {
+                    if let Ok(fm) = bootstrap_successor(original, &set, local) {
+                        if tx
+                            .send(ParentUpdate::Bootstrap(fm, Grant::new(&sets, &set)))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        owner = observed;
+                    }
+                    continue;
+                }
                 if owner.holder_id != observed.holder_id
                     && owner.instance == launch.allocation.fm.instance
                     && owner.generation == launch.allocation.fm.generation
@@ -309,7 +388,7 @@ async fn run(
                     let Ok(recovery) = kuberic_api::restart_recovery(&set) else {
                         continue;
                     };
-                    if (recovery.launch_pending || recovery.pending_build.is_none())
+                    if (recovery.needs_bootstrap() || recovery.pending_build.is_none())
                         && !recovery
                             .expected
                             .members
@@ -594,8 +673,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn peer_recheck_allows_routing_but_not_a_different_repair_or_new_intent() {
+    fn bound_replacement() -> KubericSet {
         let mut set = recovering();
         let status = set.status.as_mut().unwrap();
         status.phase = ControllerPhase::Restoring;
@@ -603,6 +681,7 @@ mod tests {
         let binding = &mut status.bindings.as_mut().unwrap()[0];
         status.pair_retirement = Some(Box::new(kuberic_api::PairRetirement {
             launch_pending: false,
+            node_up_pending: false,
             cleanup_started: false,
             node_id: "1".into(),
             predecessor: binding.clone(),
@@ -634,6 +713,57 @@ mod tests {
             },
             successor: Some(successor),
         });
+        set
+    }
+
+    #[test]
+    fn bootstrap_retry_requires_the_same_pending_slot_and_a_released_successor() {
+        let mut set = bound_replacement();
+        let status = set.status.as_mut().unwrap();
+        let retired = status.pair_retirement.as_mut().unwrap();
+        retired.node_up_pending = true;
+        retired.cleanup_started = true;
+        retired.removal_replay = Some(kuberic_api::RemovalReplay {
+            host_pid: 21,
+            application_pid: 22,
+            replication_endpoint: "original".into(),
+            service_endpoint: None,
+        });
+        let mut original = status.clone();
+        let old = &mut original.native_authority.as_mut().unwrap().owner;
+        old.holder_id = uuid::Uuid::new_v4().to_string();
+        old.instance = 1;
+        old.generation = 1;
+        let successor = bootstrap_successor(&original, &set, 0).unwrap();
+        assert_eq!(successor.generation, 2);
+        assert!(bootstrap_successor(&original, &set, 1).is_err());
+        for fault in 0..7 {
+            let mut changed = set.clone();
+            let status = changed.status.as_mut().unwrap();
+            let owner = &mut status.native_authority.as_mut().unwrap().owner;
+            let retired = status.pair_retirement.as_mut().unwrap();
+            match fault {
+                0 => status.phase = ControllerPhase::Recovering,
+                1 => retired.node_up_pending = false,
+                2 => retired.launch_pending = true,
+                3 => retired.removal_replay.as_mut().unwrap().host_pid += 1,
+                4 => owner.generation += 1,
+                5 => owner
+                    .holder_id
+                    .clone_from(&original.native_authority.as_ref().unwrap().owner.holder_id),
+                _ => status.bindings.as_mut().unwrap()[0].pod_uid = "foreign".into(),
+            }
+            assert!(
+                bootstrap_successor(&original, &changed, 0).is_err(),
+                "fault {fault}"
+            );
+        }
+    }
+
+    #[test]
+    fn peer_recheck_allows_routing_but_not_a_different_repair_or_new_intent() {
+        let mut set = bound_replacement();
+        let status = set.status.as_mut().unwrap();
         let expected = status.clone();
         status.service_endpoint = Some("surviving-primary".into());
         revalidate(&expected, set.clone()).unwrap();

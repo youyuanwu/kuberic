@@ -778,7 +778,9 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
         );
         return Ok(Plan::StartFm(cohort));
     };
-    if launch_slot.is_some() && report.status.phase == Phase::Recovering {
+    if (launch_slot.is_some() || status.pending_node_up().is_some())
+        && report.status.phase == Phase::Recovering
+    {
         ensure!(
             status.phase == ControllerPhase::Recovering && report.native_work.is_none(),
             "unexpected native work before replacement launch"
@@ -796,7 +798,12 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
         );
         return Ok(Plan::ConfigureNode(index));
     }
-    if let Some(index) = launch_slot {
+    if let Some(retired) = status.pending_launch().or_else(|| status.pending_node_up()) {
+        let index = allocation
+            .nodes
+            .iter()
+            .position(|n| n.node_id == retired.node_id)
+            .context("missing replacement slot")?;
         let pair = report
             .status
             .pair_replacement
@@ -806,15 +813,23 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
             report.status.phase == Phase::Restoring
                 && report.status.configuration_epoch == status.configuration_epoch
                 && pair.replacement == cohort.fm_config()?.nodes[index]
-                && report.native_work.is_none()
                 && crate::projection::routing_matches(
                     observation,
                     &resources::disabled_selector(set)?
                 )?,
             "unconfirmed replacement launch"
         );
+        if status.pending_node_up().is_some() && status.phase == ControllerPhase::Restoring {
+            return Ok(native_work_plan(observation)?.unwrap_or(Plan::Wait));
+        }
+        ensure!(
+            report.native_work.is_none() && report.status.bootstrapped_nodes == 2,
+            "native work preceded bootstrap authorization"
+        );
         let mut next = status.clone();
-        next.pair_retirement.as_mut().unwrap().launch_pending = false;
+        let retired = next.pair_retirement.as_mut().unwrap();
+        retired.launch_pending = false;
+        retired.node_up_pending = true;
         next.phase = ControllerPhase::Restoring;
         return Ok(Plan::Status(Box::new(next)));
     }
@@ -1033,6 +1048,26 @@ pub(crate) fn native_work_plan(observation: &Observation) -> Result<Option<Plan>
         "original native work owner is unavailable"
     );
     let authority = AuthorityView::new(&observation.set)?;
+    #[cfg(feature = "kind-faults")]
+    if observation.set.status.as_ref().is_some_and(|s| {
+        s.pending_node_up().is_some()
+            && s.native_authority
+                .as_ref()
+                .is_some_and(|a| a.owner.generation == 1)
+    }) {
+        let cut = std::env::var("KUBERIC_TEST_HOLD_BOOTSTRAP").unwrap_or_default();
+        let retry = proposal
+            .before()
+            .repair
+            .as_ref()
+            .is_some_and(|r| r.idle_removed == Some(true));
+        if (!retry && proposal.is_replacement_node_up() && cut == "node-up")
+            || (retry && proposal.completes_replacement_bootstrap() && cut == "replica-up")
+        {
+            eprintln!("holding fresh replacement {cut} before acceptance");
+            return Ok(Some(Plan::Wait));
+        }
+    }
     #[cfg(feature = "kind-faults")]
     if proposal.starts_repair_build()
         && observation

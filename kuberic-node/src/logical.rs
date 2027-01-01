@@ -209,7 +209,7 @@ pub(super) fn prepare_replay(
             .fm_request
             .as_deref()
             .ok_or("missing retained build")?;
-        if recovery.launch_pending
+        if recovery.needs_bootstrap()
             || !config.peers.contains(&pair.replacement)
             || request.unit != state.body.unit
             || request.service != state.body.service

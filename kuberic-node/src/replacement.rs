@@ -20,6 +20,7 @@ pub(super) enum Events {
 pub(super) enum ParentUpdate {
     Peer(Update, Grant),
     Owner(crate::Fm, Box<kuberic_fm::Recovery>, Grant),
+    Bootstrap(crate::Fm, Grant),
 }
 
 pub(super) struct Update {
@@ -137,6 +138,9 @@ impl Host {
                             ParentUpdate::Owner(fm, recovery, grant) => {
                                 self.handover.request(fm, recovery, grant);
                                 return Ok(());
+                            }
+                            ParentUpdate::Bootstrap(..) => {
+                                return Err("fresh bootstrap grant after Node attachment".into());
                             }
                         }
                     }

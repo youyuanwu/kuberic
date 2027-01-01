@@ -305,6 +305,28 @@ enum ObservationDecision {
 }
 
 impl NativeProposal {
+    fn replacement_observation(&self) -> Option<&ObservationDecision> {
+        let NativeDecision::Observation(proposal) = &self.decision else {
+            return None;
+        };
+        let pair = self.status().pair_replacement.as_ref()?;
+        (proposal.source == pair.replacement.identity.native().ok()?).then_some(&proposal.decision)
+    }
+
+    pub fn is_replacement_node_up(&self) -> bool {
+        matches!(
+            self.replacement_observation(),
+            Some(ObservationDecision::NodeUp(_))
+        )
+    }
+
+    pub fn completes_replacement_bootstrap(&self) -> bool {
+        matches!(
+            self.replacement_observation(),
+            Some(ObservationDecision::Bootstrap)
+        )
+    }
+
     pub fn starts_repair_build(&self) -> bool {
         matches!(&self.decision, NativeDecision::Operation(op) if matches!(op.operation, Operation::RepairBuild(_)))
     }

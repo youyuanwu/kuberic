@@ -73,6 +73,7 @@ async fn empty_replacement_needs_matching_voters_and_permission_for_its_first_ad
 #[tokio::test]
 async fn pending_launch_requires_two_voter_uploads_then_fresh_node_up_before_add() {
     recovery_round(RecoveryCase::PendingLaunch).await;
+    recovery_round(RecoveryCase::PendingNodeUp).await;
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -82,6 +83,7 @@ enum RecoveryCase {
     EmptyReplacement,
     ConflictingPrimary,
     PendingLaunch,
+    PendingNodeUp,
 }
 
 async fn recovery_round(case: RecoveryCase) {
@@ -101,6 +103,7 @@ async fn recovery_round(case: RecoveryCase) {
         RecoveryCase::EmptyReplacement
             | RecoveryCase::ConflictingPrimary
             | RecoveryCase::PendingLaunch
+            | RecoveryCase::PendingNodeUp
     );
     let committed = if repairing {
         let exit = support::pair_termination(&config, &initial, 0);
@@ -119,6 +122,7 @@ async fn recovery_round(case: RecoveryCase) {
     };
     let recovery = kuberic_fm::Recovery {
         launch_pending: case == RecoveryCase::PendingLaunch,
+        node_up_pending: case == RecoveryCase::PendingNodeUp,
         reserved_successor: None,
         idle_retirement: None,
         expected: original.status().completed_configuration.unwrap(),
@@ -154,7 +158,7 @@ async fn recovery_round(case: RecoveryCase) {
             Ok(())
         },
     ));
-    let start = usize::from(recovery.launch_pending);
+    let start = usize::from(recovery.needs_bootstrap());
     let mut peers = Vec::new();
     for index in start..2 {
         peers.push(connect(&config, index, config.nodes[index].identity.instance).await);
@@ -184,7 +188,7 @@ async fn recovery_round(case: RecoveryCase) {
         "holder"
     };
     let mut last = scope(last_holder).connect(&config.nodes[2]).await.unwrap();
-    let mut first = if recovery.launch_pending {
+    let mut first = if recovery.needs_bootstrap() {
         None
     } else {
         Some(scope("holder").connect(&config.nodes[0]).await.unwrap())
@@ -283,7 +287,7 @@ async fn recovery_round(case: RecoveryCase) {
         }
         return;
     }
-    if recovery.launch_pending {
+    if recovery.needs_bootstrap() {
         wait_status(&mut observed, |s| {
             s.phase == Phase::Restoring && s.bootstrapped_nodes == 2
         })
@@ -292,7 +296,10 @@ async fn recovery_round(case: RecoveryCase) {
         let fresh = connect(&config, 0, config.nodes[0].identity.instance).await;
         let up = decode_node_up(&support::node_up(&config, 0)).unwrap();
         let (ack, ()) = tokio::join!(fresh.node_up(&up), async {
-            proposals.recv().await.unwrap().accept().await.unwrap();
+            let work = proposals.recv().await.unwrap();
+            assert!(work.proposal.is_replacement_node_up());
+            assert!(!work.proposal.completes_replacement_bootstrap());
+            work.accept().await.unwrap();
         });
         assert_eq!(ack.unwrap().1, generation);
         no_command(&peers[0]).await;
@@ -304,7 +311,10 @@ async fn recovery_round(case: RecoveryCase) {
             .send(replica_up_message(&empty, Owner::Fm).unwrap())
             .await
             .unwrap();
-        proposals.recv().await.unwrap().accept().await.unwrap();
+        let work = proposals.recv().await.unwrap();
+        assert!(work.proposal.completes_replacement_bootstrap());
+        no_command(&fresh).await;
+        work.accept().await.unwrap();
         assert_eq!(
             decode_replica_up_reply(&receive(&fresh).await).unwrap().0,
             empty

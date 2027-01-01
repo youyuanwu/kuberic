@@ -113,6 +113,7 @@ pub enum IdleRestart {
     Vacated,
     Reserved,
     Launch,
+    ReplicaUp,
     FirstBuild,
     Build,
     Admission,
@@ -150,6 +151,7 @@ pub enum Scenario {
     RemovedPrimaryFmRestart,
     BuildFmRestart,
     BeforeLaunchFmRestart,
+    NodeUpFmRestart,
     FirstBuildFmRestart {
         promoted: bool,
     },
@@ -185,6 +187,7 @@ impl Scenario {
             || self.activation_slots().is_some()
             || self.holds_repair_commit()
             || self.first_build()
+            || self.bootstrap_cut().is_some()
             || self == Self::LostBuildReplyFmRestart
             || self.lost_configuration().is_some()
             || self.removed_slot().is_some()
@@ -214,8 +217,23 @@ impl Scenario {
         )
     }
 
+    fn bootstrap_cut(self) -> Option<&'static str> {
+        match self {
+            Self::NodeUpFmRestart => Some("node-up"),
+            Self::RetryIdle {
+                restart: IdleRestart::ReplicaUp,
+                ..
+            } => Some("replica-up"),
+            _ => None,
+        }
+    }
+
+    fn needs_bootstrap(self) -> bool {
+        self.pending_launch() || self.bootstrap_cut().is_some()
+    }
+
     fn recovers_build(self) -> bool {
-        self.pending_launch()
+        self.needs_bootstrap()
             || self.first_build()
             || matches!(
                 self,
@@ -343,6 +361,7 @@ impl Scenario {
                 self,
                 Self::SecondaryRepairedFmRestart
                     | Self::BeforeLaunchFmRestart
+                    | Self::NodeUpFmRestart
                     | Self::FirstBuildFmRestart { promoted: false }
                     | Self::ReservedReplacementFmRestart { promoted: false }
                     | Self::RetryIdle {
@@ -423,6 +442,10 @@ impl Scenario {
                 ..
             } => "before-retry-launch-fm-restart",
             Self::RetryIdle {
+                restart: IdleRestart::ReplicaUp,
+                ..
+            } => "retry-replica-up-fm-restart",
+            Self::RetryIdle {
                 restart: IdleRestart::FirstBuild,
                 ..
             } => "first-retry-build-fm-restart",
@@ -460,6 +483,7 @@ impl Scenario {
             Self::RemovedPrimaryFmRestart => "removed-primary-fm-restart",
             Self::BuildFmRestart => "build-fm-restart",
             Self::BeforeLaunchFmRestart => "before-launch-fm-restart",
+            Self::NodeUpFmRestart => "node-up-fm-restart",
             Self::FirstBuildFmRestart { promoted: false } => "first-build-fm-restart",
             Self::FirstBuildFmRestart { promoted: true } => "promoted-first-build-fm-restart",
             Self::LostBuildReplyFmRestart => "lost-build-reply-fm-restart",

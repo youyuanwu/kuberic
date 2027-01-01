@@ -34,8 +34,11 @@ replica identity alongside the Pod UID, ConfigMap UID, IP and control port.
    For deployed pairs the binding write sets `pairRetirement.launchPending`.
    The new Node and both survivors wait for the operator to clear it after
    checking the immutable launch map and the FM assignment. They read this
-   grant directly from the named parent. The final three-member completion
-   clears the outstanding retirement.
+   grant directly from the named parent. Launch release sets
+   `pairRetirement.nodeUpPending`. Only acceptance of the exact replacement's
+   final empty ReplicaUp clears it, before the FM may acknowledge that
+   inventory. Neither checkpoint is evidence of copy or admission.
+   The final three-member completion clears the outstanding retirement.
 
 The deployed backend additionally checks the
 running and terminated container IDs and retains `pairRetirement.containerId`

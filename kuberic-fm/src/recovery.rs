@@ -188,6 +188,8 @@ pub struct Recovery {
     pub pending_removal: Option<Box<AuthorityProjection>>,
     /// Only the two voters participate; the bound target still owes a fresh NodeUp.
     pub launch_pending: bool,
+    /// Both peer links are required, but the replacement owes a new FM bootstrap.
+    pub node_up_pending: bool,
     pub pending_build: Option<Box<PairReplacement>>,
     pub idle_retirement: Option<Box<IdleRetirement>>,
     pub pending_admission: Option<Box<AuthorityProjection>>,
@@ -242,9 +244,13 @@ impl Recovery {
         })
     }
 
+    pub fn needs_bootstrap(&self) -> bool {
+        self.launch_pending || self.node_up_pending
+    }
+
     pub(crate) fn participates(&self, node: &Placement) -> bool {
         self.expected.members.contains_key(&node.identity.id)
-            || (!self.launch_pending && self.first_build_target() == Some(node))
+            || (!self.needs_bootstrap() && self.first_build_target() == Some(node))
     }
 
     fn first_assignment(&self) -> Option<&PairReplacement> {
@@ -333,8 +339,9 @@ impl Recovery {
     fn layout(&self, config: &Config) -> Result<(usize, Option<usize>)> {
         config.validate()?;
         ensure!(
-            !self.launch_pending || self.pending_build.is_some(),
-            "pending launch requires a bound build assignment"
+            !self.needs_bootstrap()
+                || (self.launch_pending != self.node_up_pending && self.pending_build.is_some()),
+            "pending bootstrap requires a single stage and a bound build assignment"
         );
         if let Some(reserved) = &self.reserved_successor {
             ensure!(
@@ -818,8 +825,8 @@ impl Recovery {
 
     fn build_replay(&self, config: &Config, inventories: &[Vec<Replica>]) -> Result<BuildReplay> {
         ensure!(
-            !self.launch_pending,
-            "unlaunched replacement cannot replay a build"
+            !self.needs_bootstrap(),
+            "unregistered replacement cannot replay a build"
         );
         let pair = self
             .pending_build

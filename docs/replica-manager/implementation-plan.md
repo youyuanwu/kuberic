@@ -228,6 +228,8 @@ dropped endpoints and supervisor evidence. Promotion requires the first
 nominated candidate's completed swap and original progress exchange.
 [Pending launch](reconfiguration.md#bound-replacement-waiting-for-launch)
 keeps a bound successor out of negotiation until the two voters recover.
+[Interrupted registration](reconfiguration.md#interrupted-replacement-registration)
+can repeat NodeUp and empty ReplicaUp under the new FM before attachment.
 [Before the first build](reconfiguration.md#before-the-first-build), the
 successor can dispatch Add for a connected, empty A.2 or for A.3 with
 the Primary's retained proof of A.2 removal.

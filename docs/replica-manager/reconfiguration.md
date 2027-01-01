@@ -362,8 +362,35 @@ Restore the assignment without marking the target bootstrapped. Once the
 FM and immutable map match the binding, clear `launchPending` by parent
 compare-and-swap. The survivors can now rebind, and the same Pod must
 complete fresh NodeUp and empty ReplicaUp under the current generation
-before the first Add. A missing connection after release is not permission
-to repeat bootstrap or allocate another replacement.
+before the first Add. A missing connection alone never permits another
+bootstrap or allocation.
+
+### Interrupted replacement registration
+
+Launch release atomically switches `pairRetirement.launchPending` to
+`nodeUpPending`. This second checkpoint ends when the FM accepts the
+bound replacement's final empty ReplicaUp by parent compare-and-swap,
+**before** sending its reply. NodeUpAck alone cannot clear the checkpoint.
+
+If the original FM transport fails during `bootstrap_fresh`, the replacement
+has not created an RA or started the application. The [build opt-in](../../kuberic-operator/README.md#restart-after-copy-before-admission)
+allows one retry within the original startup deadline:
+
+1. Keep the same replacement Pod and both live peer links. Only the voters
+   negotiate the successor generation. They must retain the replacement
+   placement, agree on membership and prove the build has not started.
+   For A.3 the Primary also checks the completed removal of A.2.
+2. The operator returns to `Restoring` with disabled routing and the
+   checkpoint still set. The replacement checks the exact successor,
+   unchanged bindings and retirement, then rereads the parent, joins the
+   failed FM transport and replaces only that target.
+3. Repeat fresh NodeUp and empty ReplicaUp on the new FM link. Apply only
+   the new generation's acknowledgments. A separate FM decision still
+   authorizes the first Add.
+
+Missing peer links, a changed grant or a lost final reply **after** the
+checkpoint clears do not authorize a fresh retry. An attached Node uses
+logical handover instead. Initial cluster bootstrap is unchanged.
 
 ### Before the first build
 
@@ -389,8 +416,8 @@ requires the same assignment, two committed voters and no admission intent.
    proposal barrier must approve the first `AddReplica`. Only its matching
    successful reply permits a separate admission intent.
 
-An opened Idle is not empty. This path does not cover a Pod still starting
-NodeUp. Routing for A.3 remains disabled until admission commits.
+An opened Idle is not empty. An unattached Pod cannot vote here. Routing
+for A.3 remains disabled until admission commits.
 
 ### Completed build before admission
 

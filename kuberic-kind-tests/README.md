@@ -214,6 +214,11 @@ release of A.3 after its ConfigMap is immutable. The two survivors must
 recover before the bound Node bootstraps under the new FM. Require the
 same binding, one build, admission and subsequent promotion.
 
+`replacement_bootstrap_fm_restart` holds A.2's NodeUp before acknowledgment
+or A.3's final empty ReplicaUp before acceptance. Both survivors must have
+two peer links before FM loss. The replacement must register under the
+new owner on its existing binding, build once and later take over as Primary.
+
 `first_build_fm_restart` holds the first repair `AddReplica` before
 dispatch, after A.2 has connected to both voters and bootstrapped with
 an empty RA. Under both the original and promoted Primary, require one

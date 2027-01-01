@@ -89,8 +89,9 @@ This does not extend Kuberic's single-successor authority policy.
 The [successor FM](../../kuberic-fm/src/recovery.rs) accepts every required
 native session **before** proposing a generation. A completed removal or
 [pending launch](reconfiguration.md#bound-replacement-waiting-for-launch)
-needs both survivors. After launch release, build and admission also need
-the bound replacement. Only a
+needs both survivors. During [fresh registration](reconfiguration.md#interrupted-replacement-registration)
+the same two voters negotiate with their new peer links intact. After
+registration, build and admission also need the bound replacement. Only a
 Node that applied the proposal and settled its reply opens a temporary
 [readiness connection](../../kuberic-fm/src/readiness.rs) to the same Service.
 This ordering separates the two protocols without changing native framing,

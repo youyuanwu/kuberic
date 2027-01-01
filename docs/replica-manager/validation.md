@@ -194,6 +194,10 @@ The Kubernetes journeys use disposable pairs and logical routing throughout.
 - [x] **Bound replacement before launch:** [KinD](../../kuberic-kind-tests/README.md#logical-fm-recovery)
   holds A.2's launch map or A.3's release write. Require two-voter
   negotiation followed by fresh bootstrap and one copy on the same binding.
+- [x] **Interrupted replacement registration:** [KinD](../../kuberic-kind-tests/README.md#logical-fm-recovery)
+  holds A.2's NodeUp or A.3's empty ReplicaUp before acceptance. Require
+  two live peer links, fresh registration under the successor, one copy
+  and admission on the same binding.
 - [x] **Before first Add:** [KinD](../../kuberic-kind-tests/README.md#logical-fm-recovery)
   interrupts both Primary histories with A.2 bootstrapped but empty. Require
   one fresh copy, the original bound placement and one admission.

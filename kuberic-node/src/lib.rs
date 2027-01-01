@@ -525,10 +525,14 @@ impl Host {
             version,
         )
         .map_err(err)?;
-        let (ack, generation) = self
+        let bootstrap = self
             .targets
             .bootstrap_fresh(&self.config.fm.identity.native()?, &up, deadline)
-            .await?;
+            .await;
+        let (ack, generation) = match bootstrap {
+            Ok(result) => result,
+            Err(error) => self.retry_bootstrap(&up, deadline, error).await?,
+        };
         self.create_node(local).await?;
         self.unattached
             .as_ref()
@@ -543,6 +547,74 @@ impl Host {
             &serde_json::json!({"event": "running", "status": self.config.run_directory.join("status.json")}),
         )?;
         Ok(())
+    }
+
+    async fn retry_bootstrap(
+        &mut self,
+        up: &NodeUp,
+        deadline: Instant,
+        error: String,
+    ) -> Result<(NodeUpAck, GenerationHeader)> {
+        let Some(replacement::Events::Parent {
+            updates,
+            launch_owner,
+        }) = &mut self.replacement.events
+        else {
+            return Err(error);
+        };
+        let seed = &self
+            .config
+            .authority
+            .as_ref()
+            .ok_or("missing launch authority")?
+            .cohort
+            .allocation
+            .fm;
+        if self.config.node.identity.instance <= 1
+            || launch_owner.instance != seed.instance
+            || launch_owner.generation != seed.generation
+            || !self
+                .fm
+                .as_ref()
+                .and_then(Link::terminal_error)
+                .is_some_and(|e| transport_loss(&e))
+        {
+            return Err(error);
+        }
+        // No RA exists until bootstrap_fresh returns both ACKs. Keep both
+        // original peer links and join the failed FM transport before redial.
+        let next = tokio::time::timeout_at(deadline, async {
+            let Some(replacement::ParentUpdate::Bootstrap(next, grant)) = updates.recv().await
+            else {
+                return Err("missing fresh bootstrap successor".to_string());
+            };
+            grant.read().await?;
+            Ok(next)
+        })
+        .await
+        .map_err(|_| format!("bootstrap takeover timed out after {error}"))??;
+        if !self
+            .peers
+            .iter()
+            .all(|p| p.link.as_ref().is_some_and(Link::is_live))
+        {
+            return Err("replacement lost a peer during bootstrap takeover".into());
+        }
+        let previous = self.config.fm.identity.native()?;
+        self.config.fm = next;
+        let successor = self.config.fm.identity.native()?;
+        let target = Target::new(
+            successor.clone(),
+            wire::Role::Node,
+            Some(self.config.fm.address.into()),
+            self.config.generation()?,
+        )?;
+        self.targets
+            .replace_after_fencing(&previous, target, deadline)
+            .await?;
+        self.authority = Some(Arc::new(authority::Authority::new(successor.clone())));
+        self.fm = Some(self.targets.connect(&successor, deadline).await?);
+        self.targets.bootstrap_fresh(&successor, up, deadline).await
     }
 
     async fn create_node(&mut self, local: NodeInstance) -> Result<()> {
@@ -791,17 +863,21 @@ impl Host {
     }
 }
 
+fn transport_loss(error: &wire::Failure) -> bool {
+    matches!(
+        error,
+        wire::Failure::Io(_)
+            | wire::Failure::Native(furpc::Error::Transport { .. } | furpc::Error::Closed)
+    )
+}
+
 fn channel_loss(
     retained: &mut Option<String>,
     name: &str,
     error: wire::Failure,
     stopping: bool,
 ) -> Result<()> {
-    if !matches!(
-        error,
-        wire::Failure::Io(_)
-            | wire::Failure::Native(furpc::Error::Transport { .. } | furpc::Error::Closed)
-    ) {
+    if !transport_loss(&error) {
         return Err(format!("original {name} Channel failed: {error:?}"));
     }
     if retained.is_none() {

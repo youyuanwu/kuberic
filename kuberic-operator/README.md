@@ -162,7 +162,11 @@ removal nor admission restart flags are needed.
 While `pairRetirement.launchPending` is true, the replacement has not been
 authorized to start NodeUp. The new FM can [recover the two voters](../docs/replica-manager/reconfiguration.md#bound-replacement-waiting-for-launch)
 on either side of ConfigMap publication and release the same binding.
-Once released, an interrupted NodeUp cannot be treated as a pending launch.
+Launch release sets `pairRetirement.nodeUpPending`. If both peer links
+are established but the FM connection fails before the final empty
+ReplicaUp reply is authorized, the same process can [repeat registration](../docs/replica-manager/reconfiguration.md#interrupted-replacement-registration)
+once under the successor. It cannot retry after that checkpoint clears,
+even if the final reply never arrived.
 
 Before the first `AddReplica`, the new FM can [start the build](../docs/replica-manager/reconfiguration.md#before-the-first-build)
 if the replacement finished NodeUp, its RA is empty and the Primary has

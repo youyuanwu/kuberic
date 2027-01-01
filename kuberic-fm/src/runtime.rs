@@ -360,6 +360,7 @@ async fn drive(
                 "FM recovery deadline".to_string()
             }
         })??;
+        let needs_bootstrap = recovery.needs_bootstrap();
         let replayed = if let Some(idle) = recovery.retiring_idle() {
             Some((
                 idle.before.clone(),
@@ -411,9 +412,9 @@ async fn drive(
             finish_native(permit, result)?;
         }
         *state = recovered;
-        // A bound but unlaunched successor still has to bootstrap. A removed
+        // A bound but unregistered successor still has to bootstrap. A removed
         // slot stays closed until an accepted replacement event.
-        admitted = std::array::from_fn(|i| !recovery.launch_pending || links[i].is_some());
+        admitted = std::array::from_fn(|i| !needs_bootstrap || links[i].is_some());
     }
     tokio::pin!(shutdown);
     loop {

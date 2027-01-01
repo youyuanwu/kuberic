@@ -765,6 +765,8 @@ impl Cluster {
                                 == Some(IdleRestart::BeforeRemove)
                             {
                                 Some("holding committed retirement before RemoveReplica")
+                            } else if scenario.bootstrap_cut().is_some() {
+                                Some("holding fresh replacement")
                             } else if scenario.first_build() {
                                 Some("holding first repair AddReplica before dispatch")
                             } else if scenario.holds_repair_commit() {
@@ -1283,7 +1285,7 @@ impl Cluster {
                     .map(|_| usize::from(!scenario.secondary_first()))
             })
             .or_else(|| {
-                (scenario.pending_launch() && generation == 1)
+                (scenario.needs_bootstrap() && generation == 1)
                     .then(|| usize::from(!scenario.secondary_first()))
             });
         let build = scenario.recovers_build();
@@ -1581,7 +1583,10 @@ impl Cluster {
                     && status["host_replacement_count"] == 0
                     && status["control_unknown"] == false
                     && status["peers_connected"]
-                        == if missing.is_some() && generation == 1 {
+                        == if missing.is_some()
+                            && generation == 1
+                            && scenario.bootstrap_cut().is_none()
+                        {
                             1
                         } else {
                             2
@@ -1616,7 +1621,7 @@ impl Cluster {
             }
             if build {
                 let primary = usize::from(scenario.secondary_first());
-                if (scenario.first_build() || scenario.pending_launch()) && index == 1 - primary {
+                if (scenario.first_build() || scenario.needs_bootstrap()) && index == 1 - primary {
                     let assigned = &cohort.bindings[index].pair.replica;
                     ensure!(
                         status["control_bootstrapped"] == true
@@ -1632,7 +1637,7 @@ impl Cluster {
                             },
                         "expected the empty replacement followed by its first admission: {status}"
                     );
-                    if !scenario.pending_launch() {
+                    if !scenario.needs_bootstrap() {
                         processes.push(status["node"].clone());
                     }
                     continue;
@@ -1669,7 +1674,7 @@ impl Cluster {
                 let builds = status["build_callbacks"]
                     .as_u64()
                     .context("missing application build count")?;
-                let fresh = scenario.first_build() || scenario.pending_launch();
+                let fresh = scenario.first_build() || scenario.needs_bootstrap();
                 let first = u64::from(fresh && index == primary && generation == 2);
                 let expected_builds = if scenario.secondary_first() { 3 } else { 1 }
                     + u64::from(matches!(scenario, Scenario::RetryIdle { .. }))
@@ -2248,6 +2253,12 @@ fn scenario_resources(
             .find(|item| item["kind"] == "Deployment")
             .context("missing operator")?;
         if scenario.repairs_pair() {
+            if let Some(cut) = scenario.bootstrap_cut() {
+                deployment["spec"]["template"]["spec"]["containers"][0]["env"]
+                    .as_array_mut()
+                    .context("operator environment")?
+                    .push(json!({"name":"KUBERIC_TEST_HOLD_BOOTSTRAP","value":cut}));
+            }
             if scenario.first_build() {
                 let instance = if matches!(scenario, Scenario::RetryIdle { .. }) {
                     "3"

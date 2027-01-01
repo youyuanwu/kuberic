@@ -213,6 +213,7 @@ pub fn restart_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
     };
     let recovery = kuberic_fm::Recovery {
         launch_pending: status.pending_launch().is_some(),
+        node_up_pending: status.pending_node_up().is_some(),
         reserved_successor,
         idle_retirement,
         pending_build,
@@ -754,9 +755,10 @@ fn validate_pairs(
         }
     }
     let loss = matches!(authority.accepted, Some(AcceptedNativeIntent::Loss { .. }));
-    if retired.launch_pending {
+    if retired.launch_pending || retired.node_up_pending {
         ensure!(
-            retired.cleanup_started
+            retired.launch_pending != retired.node_up_pending
+                && retired.cleanup_started
                 && retired.vacated
                 && status.vacated_binding().is_some_and(|old| old != current)
                 && authority.accepted.is_none()

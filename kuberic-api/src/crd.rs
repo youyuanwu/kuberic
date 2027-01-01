@@ -168,6 +168,9 @@ pub struct PairRetirement {
     /// The successor is bound, but neither its Node nor its peers may start the new link yet.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub launch_pending: bool,
+    /// Launch was released, but the FM has not authorized the final empty ReplicaUp reply.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub node_up_pending: bool,
     /// The terminated voter and completed removal were rechecked before cleanup.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cleanup_started: bool,
@@ -565,6 +568,12 @@ pub struct KubericSetStatus {
 }
 
 impl KubericSetStatus {
+    pub fn pending_node_up(&self) -> Option<&PairRetirement> {
+        self.pair_retirement
+            .as_deref()
+            .filter(|r| r.node_up_pending)
+    }
+
     pub fn pending_launch(&self) -> Option<&PairRetirement> {
         self.pair_retirement.as_deref().filter(|r| r.launch_pending)
     }

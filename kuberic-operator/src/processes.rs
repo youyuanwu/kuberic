@@ -624,6 +624,7 @@ mod tests {
         };
         let retired = crate::PairRetirement {
             launch_pending: false,
+            node_up_pending: false,
             cleanup_started: false,
             node_id: cohort.allocation.nodes[victim].node_id.clone(),
             container_id: Some("containerd://original".into()),

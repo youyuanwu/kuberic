@@ -612,7 +612,7 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                                         && status.phase
                                                             == ControllerPhase::Restoring
                                                         && (scenario.first_build()
-                                                            || scenario.pending_launch()
+                                                            || scenario.needs_bootstrap()
                                                             || resumed_admission
                                                             || status.configuration_epoch
                                                                 == Some(admission_epoch)))))),
@@ -638,14 +638,14 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                             }
                             if status.configuration_epoch == before.configuration_epoch {
                                 let mut retirement = before.pair_retirement.clone();
-                                if scenario.pending_launch()
+                                if scenario.needs_bootstrap()
                                     && native.owner != *owner
                                     && status.pending_launch().is_none()
                                 {
-                                    retirement
-                                        .as_mut()
-                                        .context("missing launch retirement")?
-                                        .launch_pending = false;
+                                    let retired =
+                                        retirement.as_mut().context("missing launch retirement")?;
+                                    retired.launch_pending = false;
+                                    retired.node_up_pending = status.pending_node_up().is_some();
                                 }
                                 ensure!(
                                     native.members == original.members
@@ -671,6 +671,8 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                         } else if (interrupt_build
                             && native.accepted.is_none()
                             && status.pending_launch().is_some() == scenario.pending_launch()
+                            && status.pending_node_up().is_some()
+                                == scenario.bootstrap_cut().is_some()
                             && status.cohort().is_some_and(|c| {
                                 c.bindings[victim].pair.node_instance
                                     == if retry_idle { 3 } else { 2 }
@@ -697,6 +699,8 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                     && if interrupt_build {
                                         replay.pending_build.is_some()
                                             && replay.launch_pending == scenario.pending_launch()
+                                            && replay.node_up_pending
+                                                == scenario.bootstrap_cut().is_some()
                                             && replay.expected.configuration_epoch
                                                 == admission_epoch - 1
                                     } else {
