@@ -214,6 +214,11 @@ release of A.3 after its ConfigMap is immutable. The two survivors must
 recover before the bound Node bootstraps under the new FM. Require the
 same binding, one build, admission and subsequent promotion.
 
+`peer_connection_fm_restart` holds the second voter's peer listener while
+A.2 or A.3 connects to the first voter. Release it on local FM loss,
+before waiting for the new owner. Require the same binding, both voter processes, one
+build and subsequent promotion.
+
 `replacement_bootstrap_fm_restart` holds A.2's NodeUp before acknowledgment
 or A.3's final empty ReplicaUp before acceptance. Both survivors must have
 two peer links before FM loss. The replacement must register under the

@@ -90,7 +90,9 @@ The [successor FM](../../kuberic-fm/src/recovery.rs) accepts every required
 native session **before** proposing a generation. A completed removal or
 [pending launch](reconfiguration.md#bound-replacement-waiting-for-launch)
 needs both survivors. During [fresh registration](reconfiguration.md#interrupted-replacement-registration)
-the same two voters negotiate with their new peer links intact. After
+each voter must finish registering its exact replacement peer before
+negotiation. The replacement waits for both voter confirmations before
+dialing the successor. After
 registration, build and admission also need the bound replacement.
 
 For a bound build with registration accepted, the replacement's first

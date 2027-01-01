@@ -229,7 +229,8 @@ nominated candidate's completed swap and original progress exchange.
 [Pending launch](reconfiguration.md#bound-replacement-waiting-for-launch)
 keeps a bound successor out of negotiation until the two voters recover.
 [Interrupted registration](reconfiguration.md#interrupted-replacement-registration)
-can repeat NodeUp and empty ReplicaUp under the new FM before attachment.
+can finish connecting to the two voters or repeat NodeUp and empty
+ReplicaUp under the new FM before attachment.
 After the final status commit, require [live attachment evidence](reconfiguration.md#final-replicaup-reply-lost-after-commit)
 before choosing fresh registration or logical handover.
 [Before the first build](reconfiguration.md#before-the-first-build), the

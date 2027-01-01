@@ -789,6 +789,18 @@ impl Cluster {
                             }
                             let cohort: kuberic_operator::FrozenCohort =
                                 serde_json::from_value(event["cohort"].clone())?;
+                            if let Some(instance) = scenario.held_peer_instance() {
+                                let [first, second] = Self::peer_order(&cohort, scenario)?;
+                                if self.inspect_survivor(namespace, &cohort, second)?
+                                    ["held_peer_instance"]
+                                    != instance
+                                    || self.inspect_survivor(namespace, &cohort, first)?
+                                        ["peers_connected"]
+                                        != 2
+                                {
+                                    continue;
+                                }
+                            }
                             if let Some((fresh, _)) = scenario.activation_slots() {
                                 let report = self.repair_barrier(
                                     namespace,
@@ -1246,6 +1258,49 @@ impl Cluster {
         Ok(())
     }
 
+    fn peer_order(
+        cohort: &kuberic_operator::FrozenCohort,
+        scenario: Scenario,
+    ) -> Result<[usize; 2]> {
+        // Host::startup dials peers in ascending native Node ID order, not slot order.
+        let primary = usize::from(scenario.secondary_first());
+        let id = |i: usize| u128::from_str_radix(&cohort.allocation.nodes[i].node_id, 16);
+        Ok(if id(primary)? < id(2)? {
+            [primary, 2]
+        } else {
+            [2, primary]
+        })
+    }
+
+    fn hold_peer_until_disconnect(
+        &self,
+        namespace: &str,
+        cohort: &kuberic_operator::FrozenCohort,
+        index: usize,
+        victim: usize,
+        instance: u64,
+    ) -> Result<()> {
+        self.original_pod(namespace, cohort, index)?;
+        let gate = kuberic_operator::resources::runner_config(cohort, index)?
+            .run_directory
+            .join(format!(
+                "kind-peer-{}-{instance}.block",
+                cohort.allocation.nodes[victim].node_id
+            ));
+        self.kubectl(&[
+            "-n",
+            namespace,
+            "exec",
+            &cohort.allocation.nodes[index].pod_name,
+            "-c",
+            "node",
+            "--",
+            "touch",
+            gate.to_str().context("peer gate")?,
+        ])?;
+        Ok(())
+    }
+
     fn inspect_survivor(
         &self,
         namespace: &str,
@@ -1586,6 +1641,8 @@ impl Cluster {
                         == if missing.is_some()
                             && generation == 1
                             && scenario.bootstrap_cut().is_none()
+                            && (scenario.held_peer_instance().is_none()
+                                || index == Self::peer_order(cohort, scenario)?[1])
                         {
                             1
                         } else {
@@ -1861,6 +1918,13 @@ impl Cluster {
             "fault request changed original Serving authority"
         );
         self.original_pod(namespace, &cohort, index)?;
+        if let Some(instance) = scenario
+            .held_peer_instance()
+            .filter(|_| event["cycle"] == 0)
+        {
+            let [_, second] = Self::peer_order(&cohort, scenario)?;
+            self.hold_peer_until_disconnect(namespace, &cohort, second, index, instance)?;
+        }
         if matches!(
             scenario,
             Scenario::RetryIdle {

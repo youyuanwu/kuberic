@@ -372,6 +372,16 @@ Launch release atomically switches `pairRetirement.launchPending` to
 bound replacement's final empty ReplicaUp by parent compare-and-swap,
 **before** sending its reply. NodeUpAck alone cannot clear the checkpoint.
 
+If the FM fails while the replacement is connecting to the voters, keep
+each live link and finish the missing connection within the original
+startup deadline. A voter that missed launch release must verify the
+exact predecessor, unchanged survivor and replacement binding before
+rebinding. An interrupted registration can continue under the fenced
+`Recovering` owner only for the same pending assignment. Both voters must
+have live replacement links before they confirm inventory. The replacement
+rereads the parent after connecting and waits for `Restoring` before its
+first FM dial. It never votes or starts an RA while waiting.
+
 If the original FM transport fails during `bootstrap_fresh`, the replacement
 has not created an RA or started the application. The [build opt-in](../../kuberic-operator/README.md#restart-after-copy-before-admission)
 allows one retry within the original startup deadline. While

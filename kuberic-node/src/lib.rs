@@ -354,6 +354,7 @@ impl Host {
             #[cfg(feature = "kind-faults")]
             {
                 status["delayed_activate"] = self.delayed_activate.is_some().into();
+                status["held_peer_instance"] = self.replacement.held_peer.into();
                 status["get_lsn_retries"] = self.get_lsn_retries.into();
                 let logs = self
                     .node
@@ -512,6 +513,30 @@ impl Host {
             );
         }
         drop(listener);
+        if let Some(replacement::Events::Parent {
+            launch_grant: Some(grant),
+            updates,
+            ..
+        }) = &mut self.replacement.events
+        {
+            let next = tokio::time::timeout_at(deadline, async {
+                if grant.before_dial().await? {
+                    return Ok(None);
+                }
+                let Some(replacement::ParentUpdate::Bootstrap(next, grant)) = updates.recv().await
+                else {
+                    return Err("missing pre-dial bootstrap successor".to_string());
+                };
+                grant.read().await?;
+                Ok(Some(next))
+            })
+            .await
+            .map_err(|_| "bootstrap authorization timed out")??;
+            self.require_bootstrap_peers()?;
+            if let Some(next) = next {
+                self.replace_bootstrap_target(next, deadline).await?;
+            }
+        }
         self.fm = Some(
             self.targets
                 .connect(&self.config.fm.identity.native()?, deadline)
@@ -555,10 +580,7 @@ impl Host {
         deadline: Instant,
         error: String,
     ) -> Result<(NodeUpAck, GenerationHeader)> {
-        let Some(replacement::Events::Parent {
-            updates,
-            launch_owner,
-        }) = &mut self.replacement.events
+        let Some(replacement::Events::Parent { launch_owner, .. }) = &mut self.replacement.events
         else {
             return Err(error);
         };
@@ -571,6 +593,7 @@ impl Host {
             .allocation
             .fm;
         if self.config.node.identity.instance <= 1
+            || self.config.fm.identity.instance != launch_owner.instance
             || launch_owner.instance != seed.instance
             || launch_owner.generation != seed.generation
             || !self
@@ -582,18 +605,15 @@ impl Host {
             return Err(error);
         }
         // No RA exists until bootstrap_fresh returns both ACKs.
-        if !self
-            .peers
-            .iter()
-            .all(|p| p.link.as_ref().is_some_and(Link::is_live))
-        {
-            return Err("replacement lost a peer before bootstrap takeover".into());
-        }
+        self.require_bootstrap_peers()?;
         self.fm
             .as_ref()
             .expect("failed bootstrap link")
             .closed(deadline)
             .await?;
+        let Some(replacement::Events::Parent { updates, .. }) = &mut self.replacement.events else {
+            unreachable!()
+        };
         let next = tokio::time::timeout_at(deadline, async {
             match updates.recv().await {
                 Some(replacement::ParentUpdate::Bootstrap(next, grant)) => {
@@ -618,13 +638,28 @@ impl Host {
         })
         .await
         .map_err(|_| format!("bootstrap takeover timed out after {error}"))??;
-        if !self
-            .peers
-            .iter()
-            .all(|p| p.link.as_ref().is_some_and(Link::is_live))
-        {
-            return Err("replacement lost a peer during bootstrap takeover".into());
+        self.require_bootstrap_peers()?;
+        self.replace_bootstrap_target(next, deadline).await?;
+        let successor = self.config.fm.identity.native()?;
+        self.fm = Some(self.targets.connect(&successor, deadline).await?);
+        self.targets.bootstrap_fresh(&successor, up, deadline).await
+    }
+
+    fn require_bootstrap_peers(&self) -> Result<()> {
+        for peer in &self.peers {
+            let id = peer.placement.identity.native()?;
+            if !peer
+                .link
+                .as_ref()
+                .is_some_and(|link| link.is_live() && link.remote() == &id)
+            {
+                return Err("replacement lost a peer during bootstrap".into());
+            }
         }
+        Ok(())
+    }
+
+    async fn replace_bootstrap_target(&mut self, next: Fm, deadline: Instant) -> Result<()> {
         let previous = self.config.fm.identity.native()?;
         self.config.fm = next;
         let successor = self.config.fm.identity.native()?;
@@ -637,9 +672,8 @@ impl Host {
         self.targets
             .replace_after_fencing(&previous, target, deadline)
             .await?;
-        self.authority = Some(Arc::new(authority::Authority::new(successor.clone())));
-        self.fm = Some(self.targets.connect(&successor, deadline).await?);
-        self.targets.bootstrap_fresh(&successor, up, deadline).await
+        self.authority = Some(Arc::new(authority::Authority::new(successor)));
+        Ok(())
     }
 
     async fn create_node(&mut self, local: NodeInstance) -> Result<()> {

@@ -113,6 +113,7 @@ pub enum IdleRestart {
     Vacated,
     Reserved,
     Launch,
+    PeerConnection,
     ReplicaUp,
     LostReplicaUpReply,
     FirstBuild,
@@ -152,6 +153,7 @@ pub enum Scenario {
     RemovedPrimaryFmRestart,
     BuildFmRestart,
     BeforeLaunchFmRestart,
+    PeerConnectionFmRestart,
     NodeUpFmRestart,
     LostReplicaUpReplyFmRestart,
     FirstBuildFmRestart {
@@ -189,7 +191,7 @@ impl Scenario {
             || self.activation_slots().is_some()
             || self.holds_repair_commit()
             || self.first_build()
-            || self.bootstrap_cut().is_some()
+            || self.needs_bootstrap()
             || self == Self::LostBuildReplyFmRestart
             || self.lost_configuration().is_some()
             || self.removed_slot().is_some()
@@ -235,12 +237,26 @@ impl Scenario {
         }
     }
 
+    fn held_peer_instance(self) -> Option<u64> {
+        match self {
+            Self::PeerConnectionFmRestart => Some(2),
+            Self::RetryIdle {
+                restart: IdleRestart::PeerConnection,
+                ..
+            } => Some(3),
+            _ => None,
+        }
+    }
+
     fn node_up_pending(self) -> bool {
-        matches!(self.bootstrap_cut(), Some("node-up" | "replica-up"))
+        self.held_peer_instance().is_some()
+            || matches!(self.bootstrap_cut(), Some("node-up" | "replica-up"))
     }
 
     fn needs_bootstrap(self) -> bool {
-        self.pending_launch() || self.bootstrap_cut().is_some()
+        self.pending_launch()
+            || self.held_peer_instance().is_some()
+            || self.bootstrap_cut().is_some()
     }
 
     fn recovers_build(self) -> bool {
@@ -372,6 +388,7 @@ impl Scenario {
                 self,
                 Self::SecondaryRepairedFmRestart
                     | Self::BeforeLaunchFmRestart
+                    | Self::PeerConnectionFmRestart
                     | Self::NodeUpFmRestart
                     | Self::LostReplicaUpReplyFmRestart
                     | Self::FirstBuildFmRestart { promoted: false }
@@ -454,6 +471,10 @@ impl Scenario {
                 ..
             } => "before-retry-launch-fm-restart",
             Self::RetryIdle {
+                restart: IdleRestart::PeerConnection,
+                ..
+            } => "retry-peer-connection-fm-restart",
+            Self::RetryIdle {
                 restart: IdleRestart::LostReplicaUpReply,
                 ..
             } => "lost-retry-replica-up-reply-fm-restart",
@@ -499,6 +520,7 @@ impl Scenario {
             Self::RemovedPrimaryFmRestart => "removed-primary-fm-restart",
             Self::BuildFmRestart => "build-fm-restart",
             Self::BeforeLaunchFmRestart => "before-launch-fm-restart",
+            Self::PeerConnectionFmRestart => "peer-connection-fm-restart",
             Self::NodeUpFmRestart => "node-up-fm-restart",
             Self::LostReplicaUpReplyFmRestart => "lost-replica-up-reply-fm-restart",
             Self::FirstBuildFmRestart { promoted: false } => "first-build-fm-restart",
