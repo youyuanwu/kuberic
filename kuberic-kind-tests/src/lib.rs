@@ -147,6 +147,9 @@ pub enum Scenario {
     PeerPromotionFmRestart(PeerCut),
     RemovedPrimaryFmRestart,
     BuildFmRestart,
+    FirstBuildFmRestart {
+        promoted: bool,
+    },
     LostBuildReplyFmRestart,
     LostConfigurationReply(ConfigurationCut),
     ActivationFmRestart,
@@ -178,6 +181,7 @@ impl Scenario {
         self == Self::HealthyFmRestart
             || self.activation_slots().is_some()
             || self.holds_repair_commit()
+            || self.first_build()
             || self == Self::LostBuildReplyFmRestart
             || self.lost_configuration().is_some()
             || self.removed_slot().is_some()
@@ -185,16 +189,21 @@ impl Scenario {
             || self.retirement_restart().is_some()
     }
 
-    fn replays_build(self) -> bool {
-        matches!(
-            self,
-            Self::BuildFmRestart
-                | Self::LostBuildReplyFmRestart
-                | Self::RetryIdle {
-                    restart: IdleRestart::Build,
-                    ..
-                }
-        )
+    fn first_build(self) -> bool {
+        matches!(self, Self::FirstBuildFmRestart { .. })
+    }
+
+    fn recovers_build(self) -> bool {
+        self.first_build()
+            || matches!(
+                self,
+                Self::BuildFmRestart
+                    | Self::LostBuildReplyFmRestart
+                    | Self::RetryIdle {
+                        restart: IdleRestart::Build,
+                        ..
+                    }
+            )
     }
 
     fn replays_admission(self) -> bool {
@@ -310,6 +319,7 @@ impl Scenario {
             || matches!(
                 self,
                 Self::SecondaryRepairedFmRestart
+                    | Self::FirstBuildFmRestart { promoted: false }
                     | Self::ReservedReplacementFmRestart { promoted: false }
                     | Self::RetryIdle {
                         promoted: false,
@@ -417,6 +427,8 @@ impl Scenario {
             Self::PeerPromotionFmRestart(PeerCut::Activation) => "promotion-activation-fm-restart",
             Self::RemovedPrimaryFmRestart => "removed-primary-fm-restart",
             Self::BuildFmRestart => "build-fm-restart",
+            Self::FirstBuildFmRestart { promoted: false } => "first-build-fm-restart",
+            Self::FirstBuildFmRestart { promoted: true } => "promoted-first-build-fm-restart",
             Self::LostBuildReplyFmRestart => "lost-build-reply-fm-restart",
             Self::LostConfigurationReply(cut) => match cut {
                 ConfigurationCut::Removal => "lost-removal-reply-fm-restart",

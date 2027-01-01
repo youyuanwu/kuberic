@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 use fube_node::control::{
     controlled::{BindingId, PendingWork},
@@ -334,7 +334,8 @@ pub(super) struct Coordination {
     grant: Grant,
     until: Instant,
     exchange: Exchange,
-    inventory: Option<Arc<ra::EntityState>>,
+    // An empty RA is itself a vote, distinct from not having voted yet.
+    inventory: Option<ra::Snapshot>,
 }
 
 enum Exchange {
@@ -349,7 +350,7 @@ impl Coordination {
     pub(super) fn check_inventory(&self, node: &ControlledNode) -> Result<()> {
         if let Some(voted) = &self.inventory {
             let snapshot = node.snapshot();
-            if snapshot.fenced || snapshot.committed.as_ref() != Some(voted) {
+            if snapshot.fenced || snapshot.committed != voted.committed {
                 return Err("committed inventory changed after readiness".into());
             }
         }
@@ -616,8 +617,7 @@ impl Host {
                 };
                 if let Some(result) = task.now_or_never() {
                     round.exchange = Exchange::Connected(result?);
-                    round.inventory =
-                        Some(node.snapshot().committed.ok_or("missing voted inventory")?);
+                    round.inventory = Some(node.snapshot());
                     self.handover = Handover::Ready(replay);
                 }
             }
@@ -663,9 +663,9 @@ impl Host {
                 };
                 result?;
                 round.exchange = Exchange::Confirmed;
-                let state = node.snapshot().committed.ok_or("missing survivor")?;
-                if state.body.replica.current_role == NativeReplicaRole::Primary
-                    && node.pending_fm_replies().next().is_some()
+                if node.snapshot().committed.is_some_and(|state| {
+                    state.body.replica.current_role == NativeReplicaRole::Primary
+                }) && node.pending_fm_replies().next().is_some()
                 {
                     self.handover = Handover::Replay(replay);
                 } else {
@@ -682,6 +682,17 @@ impl Host {
     fn recovery_replay(&self, recovery: &Recovery) -> Result<Replay> {
         let node = self.node.as_ref().expect("started Node");
         let snapshot = node.snapshot();
+        if snapshot.committed.is_none()
+            && !snapshot.fenced
+            && self.bootstrapped
+            && recovery.first_build_target() == Some(&self.config.node)
+            && self
+                .peers
+                .iter()
+                .all(|p| p.link.as_ref().is_some_and(Link::is_live))
+        {
+            return Ok(Replay::Build);
+        }
         let state = snapshot.committed.ok_or("missing stable replica")?;
         let epoch = recovery.expected.configuration_epoch;
         let removed = recovery.exited().map(|r| &r.placement);

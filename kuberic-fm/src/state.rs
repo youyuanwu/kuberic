@@ -305,6 +305,10 @@ enum ObservationDecision {
 }
 
 impl NativeProposal {
+    pub fn starts_repair_build(&self) -> bool {
+        matches!(&self.decision, NativeDecision::Operation(op) if matches!(op.operation, Operation::RepairBuild(_)))
+    }
+
     pub fn supersedable_idle_work(&self) -> bool {
         match &self.decision {
             NativeDecision::Operation(op) => op.operation == Operation::RepairConfigure,
@@ -636,35 +640,27 @@ impl State {
         self.accept_lifecycle_completion(completion)
     }
 
-    pub(crate) fn restored_build(
+    pub(crate) fn restore_build_assignment(
         &self,
         recovery: &crate::Recovery,
         descriptions: Vec<Option<NodeDescription>>,
-        replay: crate::recovery::BuildReplay,
-        evidence: Evidence,
+        node: usize,
+        baseline: ConfigurationReply,
     ) -> Result<Self> {
         let mut recovered = self.restore_nodes(recovery, descriptions)?;
-        recovered.validate_evidence(&evidence)?;
-        let Report::AddReplicaReply(reply) = evidence.report.as_ref() else {
-            bail!("missing build replay");
-        };
-        ensure!(
-            evidence.frame.node == recovered.primary && reply == &replay.expected,
-            "build reply differs from Idle inventory"
-        );
-        recovered.configured = Some(replay.baseline);
         if let Some(idle) = &recovery.idle_retirement {
             recovered.idle_loss = Some(IdleLoss::from_retirement(
                 idle,
-                &replay.request.unit,
-                &replay.request.service,
+                &baseline.unit,
+                &self.initial.service,
                 self.now,
                 true,
             )?);
         }
+        recovered.configured = Some(baseline);
         recovered.repair = Some(Repair {
-            node: replay.node,
-            target: replay.request.replica,
+            node,
+            target: repair_target(&self.config.nodes[node], &self.initial.service)?,
             predecessor: RepairPredecessor::Terminated {
                 assignment: recovery
                     .pending_build
@@ -672,7 +668,7 @@ impl State {
                     .context("missing build assignment")?,
                 started: self.now,
             },
-            built: Some(reply.clone()),
+            built: None,
         });
         ensure!(
             recovered.completed_configuration().as_ref() == Some(&recovery.expected)
@@ -682,6 +678,31 @@ impl State {
                     .is_none_or(|idle| recovered.authority_projection() == idle.before),
             "build replay changed the committed voters or retirement"
         );
+        Ok(recovered)
+    }
+
+    pub(crate) fn restored_build(
+        &self,
+        recovery: &crate::Recovery,
+        descriptions: Vec<Option<NodeDescription>>,
+        replay: crate::recovery::BuildReplay,
+        evidence: Evidence,
+    ) -> Result<Self> {
+        let mut recovered =
+            self.restore_build_assignment(recovery, descriptions, replay.node, replay.baseline)?;
+        recovered.validate_evidence(&evidence)?;
+        let Report::AddReplicaReply(reply) = evidence.report.as_ref() else {
+            bail!("missing build replay");
+        };
+        ensure!(
+            evidence.frame.node == recovered.primary && reply == &replay.expected,
+            "build reply differs from Idle inventory"
+        );
+        recovered
+            .repair
+            .as_mut()
+            .context("missing build assignment")?
+            .built = Some(reply.clone());
         recovered.record_completion(&evidence);
         Ok(recovered)
     }

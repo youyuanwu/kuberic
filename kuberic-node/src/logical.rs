@@ -157,7 +157,18 @@ pub(super) fn prepare_replay(
         return Err("logical upload has not settled".into());
     }
     let control = owner.control();
-    let state = control.snapshot().committed.ok_or("missing replay state")?;
+    let snapshot = control.snapshot();
+    let Some(state) = snapshot.committed else {
+        return if !snapshot.fenced
+            && replay == Replay::Build
+            && recovery.first_build_target() == Some(&config.node)
+            && control.pending().drained
+        {
+            Ok(())
+        } else {
+            Err("missing replay state".into())
+        };
+    };
     let primary = config.node.identity.id == recovery.expected.primary_node_id;
     if primary != state.fm_primary
         || primary != (state.body.replica.current_role == NativeReplicaRole::Primary)
@@ -170,7 +181,23 @@ pub(super) fn prepare_replay(
             .as_ref()
             .ok_or("missing repair assignment")?;
         let target = pair.replacement.identity.native()?;
-        let remote = state.remote_idle(&target).ok_or("missing retained Idle")?;
+        let Some(remote) = state.remote_idle(&target) else {
+            // A first dispatch is possible only before Open. An existing
+            // RemoteIdle without a successful result must never take this path.
+            return if recovery.first_build_target() == Some(&pair.replacement)
+                && config.peers.contains(&pair.replacement)
+                && state
+                    .configuration
+                    .as_ref()
+                    .is_some_and(|c| c.replicas.0.len() == 2)
+                && !state.remote_idles.iter().any(|r| r.target.id == target.id)
+                && control.pending().drained
+            {
+                Ok(())
+            } else {
+                Err("missing retained Idle".into())
+            };
+        };
         let request = remote
             .fm_request
             .as_deref()

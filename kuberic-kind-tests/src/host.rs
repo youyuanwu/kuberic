@@ -392,7 +392,7 @@ impl Cluster {
             "object.status.configurationEpoch == 8589934595 && size(object.status.nativeAuthority.members) == 2"
         } else if scenario == Scenario::PendingRemovalFmRestart {
             "object.status.configurationEpoch == 4294967299 && size(object.status.nativeAuthority.members) == 2"
-        } else if scenario.replays_build() {
+        } else if scenario.recovers_build() {
             "has(object.status.nativeAuthority.accepted) && object.status.nativeAuthority.accepted != null && object.status.nativeAuthority.accepted.kind == 'admitRepair'"
         } else if scenario.secondary_first() {
             "object.status.configurationEpoch == 4294967300"
@@ -757,6 +757,8 @@ impl Cluster {
                                 == Some(IdleRestart::BeforeRemove)
                             {
                                 Some("holding committed retirement before RemoveReplica")
+                            } else if scenario.first_build() {
+                                Some("holding first repair AddReplica before dispatch")
                             } else if scenario.holds_repair_commit() {
                                 Some("kuberic admission commit held")
                             } else {
@@ -1270,7 +1272,7 @@ impl Cluster {
                 .retirement_restart()
                 .map(|_| usize::from(!scenario.secondary_first()))
         });
-        let build = scenario.replays_build();
+        let build = scenario.recovers_build();
         let held = scenario.lost_configuration().filter(|_| generation == 1);
         let snapshots = std::thread::scope(|scope| {
             let inspections: Vec<_> = (0..cohort.allocation.nodes.len())
@@ -1600,6 +1602,25 @@ impl Cluster {
             }
             if build {
                 let primary = usize::from(scenario.secondary_first());
+                if scenario.first_build() && index == 1 - primary {
+                    let assigned = &cohort.bindings[index].pair.replica;
+                    ensure!(
+                        status["control_bootstrapped"] == true
+                            && if generation == 1 {
+                                status["replica_id"].is_null()
+                                    && status["replica_epoch"].is_null()
+                                    && status["fm_quiescent"] == true
+                            } else {
+                                status["replica_id"] == assigned.replica_id
+                                    && status["replica_instance"] == assigned.replica_instance
+                                    && status["replica_role"] == 3
+                                    && status["application_pid"].is_u64()
+                            },
+                        "expected the empty replacement followed by its first admission: {status}"
+                    );
+                    processes.push(status["node"].clone());
+                    continue;
+                }
                 let role = if index == primary {
                     4
                 } else if index == 1 - primary && generation == 1 {
@@ -1618,8 +1639,7 @@ impl Cluster {
                         && status["replica_role"] == role,
                     "unexpected build or admission state: {status}"
                 );
-                // Compare both snapshots after accounting for exactly one
-                // successor AddReplica and one written reply on the Primary.
+                // A first dispatch also runs the application build, unlike replay.
                 let replay = i64::from(index == primary && generation == 2);
                 let held_replays = if scenario == Scenario::LostBuildReplyFmRestart {
                     replay
@@ -1633,13 +1653,16 @@ impl Cluster {
                 let builds = status["build_callbacks"]
                     .as_u64()
                     .context("missing application build count")?;
+                let first =
+                    u64::from(scenario.first_build() && index == primary && generation == 2);
                 let expected_builds = if scenario.secondary_first() { 3 } else { 1 }
-                    + u64::from(matches!(scenario, Scenario::RetryIdle { .. }));
+                    + u64::from(matches!(scenario, Scenario::RetryIdle { .. }))
+                    - u64::from(scenario.first_build() && generation == 1);
                 ensure!(
                     index != primary || builds == expected_builds,
                     "missing original builds or repeated copy: {status}"
                 );
-                processes.push(builds.into());
+                processes.push((builds - first).into());
                 let count = status["build_reply_writes"]
                     .as_i64()
                     .context("missing build traffic count")?;
@@ -2209,6 +2232,12 @@ fn scenario_resources(
             .find(|item| item["kind"] == "Deployment")
             .context("missing operator")?;
         if scenario.repairs_pair() {
+            if scenario.first_build() {
+                deployment["spec"]["template"]["spec"]["containers"][0]["env"]
+                    .as_array_mut()
+                    .context("operator environment")?
+                    .push(json!({"name":"KUBERIC_TEST_HOLD_BEFORE_BUILD","value":"1"}));
+            }
             if let Scenario::RetryIdle { cut, .. } = scenario {
                 let env = deployment["spec"]["template"]["spec"]["containers"][0]["env"]
                     .as_array_mut()
@@ -2239,7 +2268,7 @@ fn scenario_resources(
                 ])
             } else if scenario.holds_repair_commit()
                 || scenario.activation_slots().is_some()
-                || scenario.replays_build()
+                || scenario.recovers_build()
                 || scenario.lost_configuration().is_some()
                 || scenario.promotion_barrier().is_some()
             {

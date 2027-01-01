@@ -204,6 +204,12 @@ Primary crash must promote the rebuilt member and preserve writes.
 
 ## Logical FM recovery
 
+`first_build_fm_restart` holds the first repair `AddReplica` before
+dispatch, after A.2 has connected to both voters and bootstrapped with
+an empty RA. Under both the original and promoted Primary, require one
+new build callback, one written reply, no supersession and admission of
+that same bound replacement before a subsequent failover.
+
 Use the isolated cluster above and run:
 
 ```sh

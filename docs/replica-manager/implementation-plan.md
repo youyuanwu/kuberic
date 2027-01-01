@@ -226,6 +226,8 @@ and [pending Primary promotion](reconfiguration.md#pending-primary-promotion)
 cover a lost two-voter status write when the accepted loss retains the
 dropped endpoints and supervisor evidence. Promotion requires the first
 nominated candidate's completed swap and original progress exchange.
+[Before the first build](reconfiguration.md#before-the-first-build), the
+successor can dispatch Add to the Primary for a connected, empty A.2.
 [Completed build before admission](reconfiguration.md#completed-build-before-admission)
 replays the exact successful `AddReplica` after the old FM lost its result
 and before `admitRepair` was committed. [Completed admission with pending

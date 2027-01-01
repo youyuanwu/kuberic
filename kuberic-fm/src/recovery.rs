@@ -224,6 +224,15 @@ impl Recovery {
             .or_else(|| self.retiring_idle().map(|r| &r.assignment))
     }
 
+    /// Only the first replacement can start from an empty RA after takeover.
+    /// A retry also needs the previous Idle's removal history at the Primary.
+    pub fn first_build_target(&self) -> Option<&Placement> {
+        self.pending_build
+            .as_ref()
+            .filter(|_| self.idle_retirement.is_none())
+            .map(|pair| &pair.replacement)
+    }
+
     fn first_assignment(&self) -> Option<&PairReplacement> {
         self.idle_retirement
             .as_ref()
@@ -696,12 +705,7 @@ impl Recovery {
         })
     }
 
-    fn inventory<'a>(
-        &self,
-        config: &Config,
-        index: usize,
-        body: &'a LfumUpload,
-    ) -> Result<&'a FailoverUnitInfo> {
+    fn inventory(&self, config: &Config, index: usize, body: &LfumUpload) -> Result<Vec<Replica>> {
         let expected = NodeUp::fresh_stateless(
             self.names[index].clone(),
             Lifetime::DisposablePair.node_type().into(),
@@ -709,21 +713,20 @@ impl Recovery {
             FabricVersionInstance::native_default(),
         )?;
         ensure!(
-            body.generation == config.generation()?.number
-                && body.node == expected.node
-                && body.any_replica_found
-                && body.units.0.len() == 1,
+            body.generation == config.generation()?.number && body.node == expected.node,
             "unexpected recovery Node or generation at slot {index}"
         );
-        Ok(&body.units.0[0])
-    }
-
-    fn stable_inventory(
-        &self,
-        config: &Config,
-        index: usize,
-        info: &FailoverUnitInfo,
-    ) -> Result<Vec<Replica>> {
+        if !body.any_replica_found
+            && body.units.0.is_empty()
+            && self.first_build_target() == Some(&config.nodes[index])
+        {
+            return Ok(Vec::new());
+        }
+        ensure!(
+            body.any_replica_found && body.units.0.len() == 1,
+            "missing recovery unit at slot {index}"
+        );
+        let info = &body.units.0[0];
         let members: Vec<_> = info
             .replicas
             .0
@@ -731,7 +734,8 @@ impl Recovery {
             .map(|r| r.description.clone())
             .collect();
         ensure!(
-            !info.local_deleted
+            !members.is_empty()
+                && !info.local_deleted
                 && info.service == config.service.native()
                 && info.unit == self.unit(config)?
                 && info.intermediate == Epoch::default()
@@ -751,10 +755,11 @@ impl Recovery {
         &self,
         config: &Config,
         inventories: &[Vec<Replica>],
+        built: bool,
     ) -> Result<(usize, usize, ConfigurationReply)> {
         let (primary, replacement) = self.layout(config)?;
         let node = replacement.context("missing repair slot")?;
-        let building = usize::from(self.pending_build.is_some());
+        let building = usize::from(built);
         let secondary = (0..3)
             .find(|i| *i != primary && *i != node)
             .context("missing Secondary")?;
@@ -798,7 +803,7 @@ impl Recovery {
             .pending_build
             .as_ref()
             .context("missing build assignment")?;
-        let (primary, node, baseline) = self.repair_voters(config, inventories)?;
+        let (primary, node, baseline) = self.repair_voters(config, inventories, true)?;
         let service = config.service.native();
         let target = crate::state::repair_target(&pair.replacement, &service)?;
         // Copy completion changes the Primary's view, not the local Idle's.
@@ -838,7 +843,7 @@ impl Recovery {
         state: &State,
         scope: crate::RecoveryScope,
     ) -> Result<State> {
-        let (primary_index, _) = self.layout(config)?;
+        let (primary_index, replacement) = self.layout(config)?;
         let generation = config.generation()?;
         let mut descriptions = vec![None; 3];
         let mut inventories = vec![Vec::new(); 3];
@@ -903,8 +908,7 @@ impl Recovery {
                 .prepare_lfum_upload(link)
                 .await
                 .map_err(anyhow::Error::msg)?;
-            let info = self.inventory(config, index, &body)?;
-            inventories[index] = self.stable_inventory(config, index, info)?;
+            inventories[index] = self.inventory(config, index, &body)?;
             if self.repair_assignment().is_none() {
                 let request = self.reconstruct(config, &inventories[index])?;
                 ensure!(
@@ -929,6 +933,14 @@ impl Recovery {
             "lost a participant before replay"
         );
         let primary = links[primary_index].as_ref().context("missing Primary")?;
+        if self.first_build_target().is_some()
+            && replacement.is_some_and(|index| inventories[index].is_empty())
+        {
+            // Both voters have confirmed the old configuration. Let the normal
+            // native proposal barrier dispatch AddReplica, not the replay path.
+            let (_, node, voters) = self.repair_voters(config, &inventories, false)?;
+            return state.restore_build_assignment(self, descriptions, node, voters);
+        }
         let build = self
             .pending_build
             .as_ref()
@@ -936,7 +948,7 @@ impl Recovery {
             .transpose()?;
         let mut retiring = None;
         let delivery = if self.retiring_idle().is_some() {
-            let (_, node, voters) = self.repair_voters(config, &inventories)?;
+            let (_, node, voters) = self.repair_voters(config, &inventories, false)?;
             let (restored, request) =
                 state.restore_retiring_idle(self, descriptions.clone(), node, voters)?;
             retiring = Some(restored);

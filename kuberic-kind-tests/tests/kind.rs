@@ -280,6 +280,24 @@ fn logical_fm_negotiates_during_copy_but_waits_for_the_original_result() {
 
 #[test]
 #[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn first_build_fm_restart_after_secondary_removal() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::FirstBuildFmRestart { promoted: false })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn first_build_fm_restart_after_primary_failover() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::FirstBuildFmRestart { promoted: true })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
 fn logical_fm_recovers_a_held_build_without_copying_twice() {
     Cluster::from_env()
         .unwrap()

@@ -344,6 +344,27 @@ while A.2 is retained. Only completed removal can be replayed during
 checkpointed cleanup or after vacancy commits, before A.3 is bound.
 Neither A.2's loss nor A.3's build changes the two voters or their epoch.
 
+### Before the first build
+
+After A.2 binds and finishes fresh NodeUp, all three live Nodes can change
+FM generation before the first `AddReplica`. The [build opt-in](../../kuberic-operator/README.md#restart-after-copy-before-admission)
+requires the same assignment, two committed voters and no admission intent.
+
+1. Both voters retain the completed removal or promotion of A.1 and live
+   links to A.2. Their inventories must agree on exactly the two voters
+   at the removal epoch. The Primary must have no remote Idle record for
+   the replacement Node ID and no undelivered FM result.
+2. Only the bound A.2 may report no local entity. Require an unfenced,
+   bootstrapped Node and a correlated LFUM with `anyReplicaFound` false
+   and no units. Freeze that empty snapshot through the same inventory and
+   consumption barrier as the two voters. A missing Node is not an empty vote.
+3. Restore the assignment without a build result. The normal native
+   proposal barrier must approve the first `AddReplica`. Only its matching
+   successful reply permits a separate admission intent.
+
+An opened Idle is not empty. This path does not apply to A.3, which also
+requires proof of A.2's prior removal, or to a Pod still starting NodeUp.
+
 ### Completed build before admission
 
 The [build opt-in](../../kuberic-operator/README.md#restart-after-copy-before-admission)

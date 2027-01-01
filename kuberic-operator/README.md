@@ -155,17 +155,23 @@ another election or replacement.
 
 ## Restart after copy, before admission
 
-`--experimental-build-restart` requires `--experimental-healthy-fm-restart`. Use it
-when the first replacement or its bound retry has completed native copy
-but the operator exited before committing `admitRepair`. The two voters and the bound Idle
-must still be running. Neither removal nor admission restart flags are needed.
+`--experimental-build-restart` requires `--experimental-healthy-fm-restart`.
+The two voters and bound replacement must still be running. Neither removal
+nor admission restart flags are needed.
+
+Before the first `AddReplica`, the new FM can [start the build](../docs/replica-manager/reconfiguration.md#before-the-first-build)
+if A.2 finished NodeUp, its RA is empty and the Primary has no record of
+the build. This does not cover an unconnected Pod or an empty A.3.
+
+After native copy, the same flag covers the first replacement or its bound
+retry if the operator exited before committing `admitRepair`.
 
 If the bound Idle exits before `admitRepair`, the build flag does not apply.
 `status.failedReplacement` records a [verified physical exit](../docs/replica-manager/reconfiguration.md#replacement-loss-during-copy)
 separately from `status.pairRetirement`. A disconnect alone leaves this field
 absent. Neither a restart nor another allocation is authorized by the record.
 
-The successor disables routing and checks all three inventories. The Primary
+For completed copy, the successor disables routing and checks all three inventories. The Primary
 must retain the exact successful build and return the same `AddReplicaReply`.
 Only then can normal repair commit the admission intent. For A.3, the
 successor preserves the original voter loss and A.2's completed removal;

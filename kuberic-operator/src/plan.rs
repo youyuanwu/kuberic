@@ -992,6 +992,19 @@ pub(crate) fn native_work_plan(observation: &Observation) -> Result<Option<Plan>
     );
     let authority = AuthorityView::new(&observation.set)?;
     #[cfg(feature = "kind-faults")]
+    if proposal.starts_repair_build()
+        && observation
+            .set
+            .status
+            .as_ref()
+            .and_then(|s| s.native_authority.as_ref())
+            .is_some_and(|a| a.owner.generation == 1)
+        && std::env::var_os("KUBERIC_TEST_HOLD_BEFORE_BUILD").is_some()
+    {
+        eprintln!("holding first repair AddReplica before dispatch");
+        return Ok(Some(Plan::Wait));
+    }
+    #[cfg(feature = "kind-faults")]
     if observation.pair_exit.is_none()
         && proposal.supersedable_idle_work()
         && proposal.before().repair.as_ref().is_some_and(|r| {

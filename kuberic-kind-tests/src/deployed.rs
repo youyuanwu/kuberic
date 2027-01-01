@@ -359,7 +359,7 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                 let pending_removal = missing && scenario.pending_removal();
                 let activation =
                     scenario.activation_slots() == Some((victim, primary)) && cycle == 0;
-                let interrupt_build = scenario.replays_build() && cycle == 0;
+                let interrupt_build = scenario.recovers_build() && cycle == 0;
                 let lost_admission = cycle == 0
                     && scenario
                         .lost_configuration()
@@ -611,7 +611,8 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                                     || (interrupt_build
                                                         && status.phase
                                                             == ControllerPhase::Restoring
-                                                        && (resumed_admission
+                                                        && (scenario.first_build()
+                                                            || resumed_admission
                                                             || status.configuration_epoch
                                                                 == Some(admission_epoch)))))),
                                     "unfenced admission takeover: {status:?}"
