@@ -344,6 +344,27 @@ while A.2 is retained. Only completed removal can be replayed during
 checkpointed cleanup or after vacancy commits, before A.3 is bound.
 Neither A.2's loss nor A.3's build changes the two voters or their epoch.
 
+### Bound replacement waiting for launch
+
+For a deployed repair, the binding commit sets `pairRetirement.launchPending`
+for A.2 or A.3. Publishing `node.json` does not release the binding. The
+replacement waits before dialing, and both survivors keep the previous peer
+placement until the operator clears the checkpoint.
+
+The [build opt-in](../../kuberic-operator/README.md#restart-after-copy-before-admission)
+allows takeover with either the empty bound ConfigMap or its exact immutable
+launch configuration. Check both resource UIDs, the Pod IP, predecessor
+annotations and disabled routing. Only the two voters negotiate. They must
+agree on the removal epoch and keep the old peer disconnected; the Primary
+must also prove A.2's removal before an A.3 launch.
+
+Restore the assignment without marking the target bootstrapped. Once the
+FM and immutable map match the binding, clear `launchPending` by parent
+compare-and-swap. The survivors can now rebind, and the same Pod must
+complete fresh NodeUp and empty ReplicaUp under the current generation
+before the first Add. A missing connection after release is not permission
+to repeat bootstrap or allocate another replacement.
+
 ### Before the first build
 
 After A.2 or A.3 binds and finishes fresh NodeUp, all three live Nodes can change

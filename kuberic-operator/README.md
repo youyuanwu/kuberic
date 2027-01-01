@@ -156,13 +156,18 @@ another election or replacement.
 ## Restart after copy, before admission
 
 `--experimental-build-restart` requires `--experimental-healthy-fm-restart`.
-The two voters and bound replacement must still be running. Neither removal
-nor admission restart flags are needed.
+Both voters and the bound replacement Pod must still be running. Neither
+removal nor admission restart flags are needed.
+
+While `pairRetirement.launchPending` is true, the replacement has not been
+authorized to start NodeUp. The new FM can [recover the two voters](../docs/replica-manager/reconfiguration.md#bound-replacement-waiting-for-launch)
+on either side of ConfigMap publication and release the same binding.
+Once released, an interrupted NodeUp cannot be treated as a pending launch.
 
 Before the first `AddReplica`, the new FM can [start the build](../docs/replica-manager/reconfiguration.md#before-the-first-build)
 if the replacement finished NodeUp, its RA is empty and the Primary has
 no record of the new build. For A.3, the Primary must also retain A.2's
-successful Open and completed removal. An unconnected Pod does not qualify.
+successful Open and completed removal.
 
 After native copy, the same flag covers the first replacement or its bound
 retry if the operator exited before committing `admitRepair`.

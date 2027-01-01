@@ -612,6 +612,7 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                                         && status.phase
                                                             == ControllerPhase::Restoring
                                                         && (scenario.first_build()
+                                                            || scenario.pending_launch()
                                                             || resumed_admission
                                                             || status.configuration_epoch
                                                                 == Some(admission_epoch)))))),
@@ -636,13 +637,23 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                 }
                             }
                             if status.configuration_epoch == before.configuration_epoch {
+                                let mut retirement = before.pair_retirement.clone();
+                                if scenario.pending_launch()
+                                    && native.owner != *owner
+                                    && status.pending_launch().is_none()
+                                {
+                                    retirement
+                                        .as_mut()
+                                        .context("missing launch retirement")?
+                                        .launch_pending = false;
+                                }
                                 ensure!(
                                     native.members == original.members
                                         && (native.accepted == original.accepted
                                             || resumed_admission)
                                         && native.repair == original.repair
                                         && status.failed_replacement == before.failed_replacement
-                                        && status.pair_retirement == before.pair_retirement,
+                                        && status.pair_retirement == retirement,
                                     "lost committed intent before replay"
                                 );
                             } else {
@@ -659,6 +670,7 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                             }
                         } else if (interrupt_build
                             && native.accepted.is_none()
+                            && status.pending_launch().is_some() == scenario.pending_launch()
                             && status.cohort().is_some_and(|c| {
                                 c.bindings[victim].pair.node_instance
                                     == if retry_idle { 3 } else { 2 }
@@ -684,6 +696,7 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                         == cohort.allocation.nodes[primary].node_id
                                     && if interrupt_build {
                                         replay.pending_build.is_some()
+                                            && replay.launch_pending == scenario.pending_launch()
                                             && replay.expected.configuration_epoch
                                                 == admission_epoch - 1
                                     } else {

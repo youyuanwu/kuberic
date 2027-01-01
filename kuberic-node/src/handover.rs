@@ -785,7 +785,11 @@ impl Host {
         }
         let state = snapshot.committed.ok_or("missing stable replica")?;
         let epoch = recovery.expected.configuration_epoch;
-        let removed = recovery.exited().map(|r| &r.placement);
+        let removed = if recovery.launch_pending {
+            recovery.build_peer()
+        } else {
+            recovery.exited().map(|r| &r.placement)
+        };
         let build = recovery.pending_build.as_deref();
         let idle = build.is_some_and(|p| p.replacement == self.config.node);
         let failover = state
@@ -826,7 +830,7 @@ impl Host {
             }
             if let Some(lost) = recovery.removed_voter() {
                 let old = &lost.placement;
-                let peer = recovery.repair_assignment().map_or(old, |p| &p.replacement);
+                let peer = recovery.build_peer().unwrap_or(old);
                 if !self.config.peers.contains(peer)
                     || request.unit.previous.configuration != lost.configuration_epoch
                     || (!failover

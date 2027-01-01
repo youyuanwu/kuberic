@@ -190,7 +190,9 @@ pub(super) fn prepare_replay(
                 .map(|idle| idle.request(state.body.unit.clone(), state.body.service.clone()))
                 .transpose()
                 .map_err(crate::err)?;
-            return if config.peers.contains(&pair.replacement)
+            return if recovery
+                .build_peer()
+                .is_some_and(|peer| config.peers.contains(peer))
                 && state
                     .configuration
                     .as_ref()
@@ -207,7 +209,8 @@ pub(super) fn prepare_replay(
             .fm_request
             .as_deref()
             .ok_or("missing retained build")?;
-        if !config.peers.contains(&pair.replacement)
+        if recovery.launch_pending
+            || !config.peers.contains(&pair.replacement)
             || request.unit != state.body.unit
             || request.service != state.body.service
             || request.replica.id != pair.replacement.replica_id

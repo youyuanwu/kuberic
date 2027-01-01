@@ -186,6 +186,8 @@ pub struct Recovery {
     /// The first replacement's identity committed while its predecessor is still bound.
     pub reserved_successor: Option<crate::ReplicaIdentity>,
     pub pending_removal: Option<Box<AuthorityProjection>>,
+    /// Only the two voters participate; the bound target still owes a fresh NodeUp.
+    pub launch_pending: bool,
     pub pending_build: Option<Box<PairReplacement>>,
     pub idle_retirement: Option<Box<IdleRetirement>>,
     pub pending_admission: Option<Box<AuthorityProjection>>,
@@ -228,6 +230,21 @@ impl Recovery {
     /// the Primary must independently confirm the previous Idle's removal.
     pub fn first_build_target(&self) -> Option<&Placement> {
         self.pending_build.as_ref().map(|pair| &pair.replacement)
+    }
+
+    pub fn build_peer(&self) -> Option<&Placement> {
+        self.repair_assignment().map(|pair| {
+            if self.launch_pending {
+                &pair.predecessor.placement
+            } else {
+                &pair.replacement
+            }
+        })
+    }
+
+    pub(crate) fn participates(&self, node: &Placement) -> bool {
+        self.expected.members.contains_key(&node.identity.id)
+            || (!self.launch_pending && self.first_build_target() == Some(node))
     }
 
     fn first_assignment(&self) -> Option<&PairReplacement> {
@@ -315,6 +332,10 @@ impl Recovery {
 
     fn layout(&self, config: &Config) -> Result<(usize, Option<usize>)> {
         config.validate()?;
+        ensure!(
+            !self.launch_pending || self.pending_build.is_some(),
+            "pending launch requires a bound build assignment"
+        );
         if let Some(reserved) = &self.reserved_successor {
             ensure!(
                 self.removed.is_some()
@@ -796,6 +817,10 @@ impl Recovery {
     }
 
     fn build_replay(&self, config: &Config, inventories: &[Vec<Replica>]) -> Result<BuildReplay> {
+        ensure!(
+            !self.launch_pending,
+            "unlaunched replacement cannot replay a build"
+        );
         let pair = self
             .pending_build
             .as_ref()
@@ -845,7 +870,7 @@ impl Recovery {
         let mut descriptions = vec![None; 3];
         let mut inventories = vec![Vec::new(); 3];
         let mut replay = None;
-        for _ in 0..3 - usize::from(self.exited().is_some()) {
+        for _ in config.nodes.iter().filter(|node| self.participates(node)) {
             let (stream, source) = listener.accept().await?;
             let index = config
                 .nodes
@@ -853,12 +878,7 @@ impl Recovery {
                 .position(|p| source.ip() == *p.address.ip())
                 .context("foreign recovery source")?;
             ensure!(
-                (self.pending_build.is_some()
-                    || self
-                        .expected
-                        .members
-                        .contains_key(&config.nodes[index].identity.id))
-                    && links[index].is_none(),
+                self.participates(&config.nodes[index]) && links[index].is_none(),
                 "retired or duplicate recovery channel"
             );
             let channel = wire::accept(stream, wire::Role::Fm, wire::deadline())

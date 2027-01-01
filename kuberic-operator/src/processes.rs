@@ -623,6 +623,7 @@ mod tests {
             allocation,
         };
         let retired = crate::PairRetirement {
+            launch_pending: false,
             cleanup_started: false,
             node_id: cohort.allocation.nodes[victim].node_id.clone(),
             container_id: Some("containerd://original".into()),
@@ -1183,6 +1184,45 @@ mod tests {
                     "fault {fault}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn launch_recovery_requires_a_vacated_predecessor_and_an_unadmitted_binding() {
+        let mut set = bound_replacement(0);
+        let retired = set
+            .status
+            .as_mut()
+            .unwrap()
+            .pair_retirement
+            .as_mut()
+            .unwrap();
+        retired.cleanup_started = true;
+        retired.launch_pending = true;
+        let launch = kuberic_api::restart_recovery(&set).unwrap();
+        assert!(launch.launch_pending);
+        assert_eq!(launch.build_peer().unwrap().identity.instance, 1);
+        assert_eq!(launch.first_build_target().unwrap().identity.instance, 2);
+        for fault in 0..5 {
+            let mut changed = set.clone();
+            let status = changed.status.as_mut().unwrap();
+            let retired = status.pair_retirement.as_mut().unwrap();
+            match fault {
+                0 => retired.cleanup_started = false,
+                1 => retired.vacated = false,
+                2 => status.bindings.as_mut().unwrap()[0] = retired.predecessor.clone(),
+                3 => status.service_endpoint = Some("premature".into()),
+                _ => {
+                    status.native_authority.as_mut().unwrap().accepted =
+                        Some(crate::AcceptedNativeIntent::AdmitRepair {
+                            configuration_epoch: status.configuration_epoch.unwrap() + 1,
+                        })
+                }
+            }
+            assert!(
+                kuberic_api::validate_authority(&changed).is_err(),
+                "fault {fault}"
+            );
         }
     }
 

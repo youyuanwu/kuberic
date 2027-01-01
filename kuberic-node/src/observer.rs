@@ -210,14 +210,35 @@ async fn run(
         .context("unbound local pair")?;
     let sets = Api::<KubericSet>::namespaced(client, &launch.allocation.namespace);
     let name = &launch.allocation.resource_name;
-    let first = tokio::time::timeout(Duration::from_secs(5), sets.get(name)).await??;
-    let (mut previous, mut owner) = checked(&first, &launch, local)?;
+    // The immutable launch map can arrive before the parent releases the
+    // binding. Never dial peers or choose an FM from that intermediate state.
+    let (first, mut previous, mut owner) = tokio::time::timeout(config.startup_budget(), async {
+        loop {
+            let set = tokio::time::timeout(Duration::from_secs(5), sets.get(name)).await??;
+            let (current, owner) = checked(&set, &launch, local)?;
+            ensure!(current == launch, "launch binding changed");
+            if set
+                .status
+                .as_ref()
+                .and_then(KubericSetStatus::pending_launch)
+                .is_none()
+            {
+                return Ok::<_, anyhow::Error>((set, current, owner));
+            }
+            ensure!(
+                set.metadata.deletion_timestamp.is_none(),
+                "replacement deleted before launch release"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .context("replacement launch was not released")??;
     ensure!(
-        previous == launch
-            && ((owner.instance == launch.allocation.fm.instance
-                && owner.generation == launch.allocation.fm.generation)
-                || (config.node.identity.instance > 1
-                    && kuberic_api::successor_of(&owner, &launch.allocation.fm))),
+        (owner.instance == launch.allocation.fm.instance
+            && owner.generation == launch.allocation.fm.generation)
+            || (config.node.identity.instance > 1
+                && kuberic_api::successor_of(&owner, &launch.allocation.fm)),
         "launch configuration no longer current"
     );
     if config.node.identity.instance > 1 {
@@ -268,11 +289,17 @@ async fn run(
             let Ok((current, observed)) = checked(&set, &launch, local) else {
                 continue;
             };
+            let pending = set
+                .status
+                .as_ref()
+                .and_then(KubericSetStatus::pending_launch)
+                .is_some();
             if owner != observed {
                 if owner.holder_id != observed.holder_id
                     && owner.instance == launch.allocation.fm.instance
                     && owner.generation == launch.allocation.fm.generation
-                    && current == previous
+                    && (current == previous
+                        || (pending && peer_update(&set, &previous, &current).is_ok()))
                     && kuberic_api::successor_of(&observed, &launch.allocation.fm)
                     && set.status.as_ref().is_some_and(|s| {
                         s.phase == kuberic_api::ControllerPhase::Recovering
@@ -282,7 +309,7 @@ async fn run(
                     let Ok(recovery) = kuberic_api::restart_recovery(&set) else {
                         continue;
                     };
-                    if recovery.pending_build.is_none()
+                    if (recovery.launch_pending || recovery.pending_build.is_none())
                         && !recovery
                             .expected
                             .members
@@ -308,7 +335,7 @@ async fn run(
                 }
                 continue;
             }
-            if current == previous {
+            if pending || current == previous {
                 continue;
             }
             match peer_update(&set, &previous, &current) {
@@ -575,6 +602,7 @@ mod tests {
         status.configuration_epoch = Some(0x1_0000_0003);
         let binding = &mut status.bindings.as_mut().unwrap()[0];
         status.pair_retirement = Some(Box::new(kuberic_api::PairRetirement {
+            launch_pending: false,
             cleanup_started: false,
             node_id: "1".into(),
             predecessor: binding.clone(),

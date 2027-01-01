@@ -108,6 +108,7 @@ impl<'a> AuthorityView<'a> {
                     .position(|node| *node == receipt.placement)
                     .context("foreign terminated placement")?;
                 next.pair_retirement = Some(Box::new(crate::PairRetirement {
+                    launch_pending: false,
                     cleanup_started: false,
                     container_id: None,
                     node_id: receipt.placement.identity.id.clone(),

@@ -566,9 +566,7 @@ impl State {
                 && descriptions
                     .iter()
                     .zip(&self.config.nodes)
-                    .all(|(d, n)| d.is_some()
-                        == (recovery.pending_build.is_some()
-                            || completed.members.contains_key(&n.identity.id))),
+                    .all(|(d, n)| d.is_some() == recovery.participates(n)),
             "not a fresh recovery session"
         );
         let mut recovered = self.clone();

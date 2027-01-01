@@ -411,8 +411,9 @@ async fn drive(
             finish_native(permit, result)?;
         }
         *state = recovered;
-        // Keep any removed slot closed until the accepted replacement event.
-        admitted.fill(true);
+        // A bound but unlaunched successor still has to bootstrap. A removed
+        // slot stays closed until an accepted replacement event.
+        admitted = std::array::from_fn(|i| !recovery.launch_pending || links[i].is_some());
     }
     tokio::pin!(shutdown);
     loop {

@@ -212,6 +212,7 @@ pub fn restart_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
         _ => (None, None),
     };
     let recovery = kuberic_fm::Recovery {
+        launch_pending: status.pending_launch().is_some(),
         reserved_successor,
         idle_retirement,
         pending_build,
@@ -753,6 +754,18 @@ fn validate_pairs(
         }
     }
     let loss = matches!(authority.accepted, Some(AcceptedNativeIntent::Loss { .. }));
+    if retired.launch_pending {
+        ensure!(
+            retired.cleanup_started
+                && retired.vacated
+                && status.vacated_binding().is_some_and(|old| old != current)
+                && authority.accepted.is_none()
+                && repair.successor.as_ref() == Some(&current.pair.replica)
+                && status.service_endpoint.is_none()
+                && status.teardown.is_none(),
+            "pending launch requires an unrouted, bound replacement"
+        );
+    }
     if loss || retired.cleanup_started {
         ensure!(
             !retired.cleanup_started || (!loss && retired.removal_replay.is_some()),

@@ -392,6 +392,8 @@ impl Cluster {
             "object.status.configurationEpoch == 8589934595 && size(object.status.nativeAuthority.members) == 2"
         } else if scenario == Scenario::PendingRemovalFmRestart {
             "object.status.configurationEpoch == 4294967299 && size(object.status.nativeAuthority.members) == 2"
+        } else if scenario.pending_launch() {
+            "has(object.status.bindings) && object.status.bindings != null && object.status.bindings.exists(b, b.pair.nodeInstance == 3) && has(object.status.pairRetirement) && object.status.pairRetirement != null && !has(object.status.pairRetirement.launchPending)"
         } else if scenario.recovers_build() {
             "has(object.status.nativeAuthority.accepted) && object.status.nativeAuthority.accepted != null && object.status.nativeAuthority.accepted.kind == 'admitRepair'"
         } else if scenario.secondary_first() {
@@ -400,11 +402,17 @@ impl Cluster {
             "object.status.configurationEpoch == 8589934596"
         };
         let hold = match scenario {
+            Scenario::BeforeLaunchFmRestart => Some(IdleRestart::Launch),
             Scenario::VoterFinalizerFmRestart => Some(IdleRestart::PodFinalizer),
             Scenario::VacatedVoterFmRestart => Some(IdleRestart::Vacated),
             _ => scenario.retirement_restart(),
         };
         let (rule, condition, expression) = match hold {
+            Some(IdleRestart::Launch) => (
+                json!({"apiGroups":[""],"apiVersions":["v1"],"operations":["UPDATE"],"resources":["configmaps"]}),
+                format!("request.namespace == '{namespace}' && request.name.endsWith('-i2') && has(object.immutable) && object.immutable"),
+                "object.metadata.annotations['operator.kuberic.io/writer-generation'] != '1'".to_string(),
+            ),
             Some(IdleRestart::PodFinalizer) => (
                 json!({"apiGroups":[""],"apiVersions":["v1"],"operations":["UPDATE"],"resources":["pods"]}),
                 format!("request.namespace == '{namespace}' && has(oldObject.metadata.deletionTimestamp) && has(oldObject.metadata.annotations) && ('operator.kuberic.io/replaces' in oldObject.metadata.annotations) == {}", !scenario.voter_cleanup()),
@@ -1267,11 +1275,17 @@ impl Cluster {
         generation: i64,
         scenario: Scenario,
     ) -> Result<Vec<Value>> {
-        let missing = scenario.removed_slot().or_else(|| {
-            scenario
-                .retirement_restart()
-                .map(|_| usize::from(!scenario.secondary_first()))
-        });
+        let missing = scenario
+            .removed_slot()
+            .or_else(|| {
+                scenario
+                    .retirement_restart()
+                    .map(|_| usize::from(!scenario.secondary_first()))
+            })
+            .or_else(|| {
+                (scenario.pending_launch() && generation == 1)
+                    .then(|| usize::from(!scenario.secondary_first()))
+            });
         let build = scenario.recovers_build();
         let held = scenario.lost_configuration().filter(|_| generation == 1);
         let snapshots = std::thread::scope(|scope| {
@@ -1602,7 +1616,7 @@ impl Cluster {
             }
             if build {
                 let primary = usize::from(scenario.secondary_first());
-                if scenario.first_build() && index == 1 - primary {
+                if (scenario.first_build() || scenario.pending_launch()) && index == 1 - primary {
                     let assigned = &cohort.bindings[index].pair.replica;
                     ensure!(
                         status["control_bootstrapped"] == true
@@ -1618,7 +1632,9 @@ impl Cluster {
                             },
                         "expected the empty replacement followed by its first admission: {status}"
                     );
-                    processes.push(status["node"].clone());
+                    if !scenario.pending_launch() {
+                        processes.push(status["node"].clone());
+                    }
                     continue;
                 }
                 let role = if index == primary {
@@ -1653,11 +1669,11 @@ impl Cluster {
                 let builds = status["build_callbacks"]
                     .as_u64()
                     .context("missing application build count")?;
-                let first =
-                    u64::from(scenario.first_build() && index == primary && generation == 2);
+                let fresh = scenario.first_build() || scenario.pending_launch();
+                let first = u64::from(fresh && index == primary && generation == 2);
                 let expected_builds = if scenario.secondary_first() { 3 } else { 1 }
                     + u64::from(matches!(scenario, Scenario::RetryIdle { .. }))
-                    - u64::from(scenario.first_build() && generation == 1);
+                    - u64::from(fresh && generation == 1);
                 ensure!(
                     index != primary || builds == expected_builds,
                     "missing original builds or repeated copy: {status}"

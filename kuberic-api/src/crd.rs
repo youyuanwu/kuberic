@@ -165,6 +165,9 @@ pub struct PairIdentity {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PairRetirement {
+    /// The successor is bound, but neither its Node nor its peers may start the new link yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub launch_pending: bool,
     /// The terminated voter and completed removal were rechecked before cleanup.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cleanup_started: bool,
@@ -562,6 +565,10 @@ pub struct KubericSetStatus {
 }
 
 impl KubericSetStatus {
+    pub fn pending_launch(&self) -> Option<&PairRetirement> {
+        self.pair_retirement.as_deref().filter(|r| r.launch_pending)
+    }
+
     pub fn cleanup_binding(&self) -> Option<&Binding> {
         if let Some(failed) = &self.failed_replacement {
             return failed.cleanup_started.then_some(&failed.binding);

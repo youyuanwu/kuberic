@@ -191,6 +191,9 @@ The Kubernetes journeys use disposable pairs and logical routing throughout.
   interrupts copy and the final removal, promotion and admission callbacks.
   A matching unsubmitted reply requires one proven replay, unchanged
   assignments and no duplicate build, role change or election.
+- [x] **Bound replacement before launch:** [KinD](../../kuberic-kind-tests/README.md#logical-fm-recovery)
+  holds A.2's launch map or A.3's release write. Require two-voter
+  negotiation followed by fresh bootstrap and one copy on the same binding.
 - [x] **Before first Add:** [KinD](../../kuberic-kind-tests/README.md#logical-fm-recovery)
   interrupts both Primary histories with A.2 bootstrapped but empty. Require
   one fresh copy, the original bound placement and one admission.

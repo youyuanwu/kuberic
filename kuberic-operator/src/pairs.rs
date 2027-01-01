@@ -803,6 +803,10 @@ pub(crate) fn plan(observation: &Observation, settings: &Settings) -> Result<Opt
         "changed FM assignment"
     );
     let mut next = status.clone();
+    if retired.cleanup_started && !deleting {
+        next.pair_retirement.as_mut().unwrap().launch_pending = true;
+        next.service_endpoint = None;
+    }
     next.bindings.as_mut().unwrap()[index] = Binding {
         pod_uid: uid,
         config_map_uid: map.uid().context("unidentified replacement map")?,

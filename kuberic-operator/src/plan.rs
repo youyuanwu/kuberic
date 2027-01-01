@@ -480,6 +480,9 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
     );
     let status = set.status.as_ref().context("missing accepted status")?;
     let cohort = status.cohort();
+    let launch_slot = status
+        .pending_launch()
+        .and_then(|r| allocation.nodes.iter().position(|n| n.node_id == r.node_id));
     let recovery = if observation.fm.is_none() && authority.projection().completed.is_some() {
         Some(kuberic_api::restart_recovery(set)?)
     } else {
@@ -596,6 +599,16 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
                     && pod.labels().get(POD_UID) == Some(&binding.pod_uid),
                 "original Pod/ConfigMap UID or Pod IP changed"
             );
+            if launch_slot == Some(index) {
+                let previous = status
+                    .vacated_binding()
+                    .context("missing launch predecessor")?;
+                ensure!(
+                    pod.annotations().get(resources::REPLACES) == Some(&previous.pod_uid)
+                        && map.annotations().get(resources::REPLACES) == Some(&previous.pod_uid),
+                    "pending launch changed the retired binding"
+                );
+            }
         }
         cohort.fm_config()?;
     } else {
@@ -707,12 +720,12 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
                 if cleanup_slot == Some(index) {
                     continue;
                 }
+                let map = map.as_ref().context("missing recovery configuration")?;
                 ensure!(
-                    resources::matches_config(
-                        map.as_ref().context("missing survivor configuration")?,
-                        &cohort,
-                        index
-                    )?,
+                    resources::matches_config(map, &cohort, index)?
+                        || (launch_slot == Some(index)
+                            && map.immutable != Some(true)
+                            && map.data.as_ref().is_none_or(BTreeMap::is_empty)),
                     "changed recovery configuration"
                 );
                 let pod = observation.pods[index]
@@ -765,6 +778,13 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
         );
         return Ok(Plan::StartFm(cohort));
     };
+    if launch_slot.is_some() && report.status.phase == Phase::Recovering {
+        ensure!(
+            status.phase == ControllerPhase::Recovering && report.native_work.is_none(),
+            "unexpected native work before replacement launch"
+        );
+        return Ok(Plan::Wait);
+    }
     for (index, map) in observation.config_maps.iter().enumerate() {
         let map = map.as_ref().context("missing ConfigMap")?;
         if resources::matches_config(map, &cohort, index)? {
@@ -775,6 +795,28 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
             "frozen node configuration changed"
         );
         return Ok(Plan::ConfigureNode(index));
+    }
+    if let Some(index) = launch_slot {
+        let pair = report
+            .status
+            .pair_replacement
+            .as_ref()
+            .context("missing launch assignment")?;
+        ensure!(
+            report.status.phase == Phase::Restoring
+                && report.status.configuration_epoch == status.configuration_epoch
+                && pair.replacement == cohort.fm_config()?.nodes[index]
+                && report.native_work.is_none()
+                && crate::projection::routing_matches(
+                    observation,
+                    &resources::disabled_selector(set)?
+                )?,
+            "unconfirmed replacement launch"
+        );
+        let mut next = status.clone();
+        next.pair_retirement.as_mut().unwrap().launch_pending = false;
+        next.phase = ControllerPhase::Restoring;
+        return Ok(Plan::Status(Box::new(next)));
     }
     if report.status.phase == Phase::Recovering {
         ensure!(

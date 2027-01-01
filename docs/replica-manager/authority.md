@@ -30,9 +30,12 @@ replica identity alongside the Pod UID, ConfigMap UID, IP and control port.
    then the exact new binding, before publishing a launch configuration.
    Between those writes the old binding still identifies the removed voter.
    A restart must preserve the reservation, not treat it as a built Idle.
-   The local supervisor relays the committed assignment to both survivors;
-   deployed Nodes read it directly from the named parent. The final
-   three-member completion clears the outstanding retirement.
+   The local supervisor relays the committed assignment to both survivors.
+   For deployed pairs the binding write sets `pairRetirement.launchPending`.
+   The new Node and both survivors wait for the operator to clear it after
+   checking the immutable launch map and the FM assignment. They read this
+   grant directly from the named parent. The final three-member completion
+   clears the outstanding retirement.
 
 The deployed backend additionally checks the
 running and terminated container IDs and retains `pairRetirement.containerId`

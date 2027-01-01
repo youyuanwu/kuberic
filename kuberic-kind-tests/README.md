@@ -209,6 +209,11 @@ Primary crash must promote the rebuilt member and preserve writes.
 
 ## Logical FM recovery
 
+`pending_launch_fm_restart` blocks publication of A.2's ConfigMap or the
+release of A.3 after its ConfigMap is immutable. The two survivors must
+recover before the bound Node bootstraps under the new FM. Require the
+same binding, one build, admission and subsequent promotion.
+
 `first_build_fm_restart` holds the first repair `AddReplica` before
 dispatch, after A.2 has connected to both voters and bootstrapped with
 an empty RA. Under both the original and promoted Primary, require one

@@ -112,6 +112,7 @@ pub enum IdleRestart {
     PendingVacancy,
     Vacated,
     Reserved,
+    Launch,
     FirstBuild,
     Build,
     Admission,
@@ -148,6 +149,7 @@ pub enum Scenario {
     PeerPromotionFmRestart(PeerCut),
     RemovedPrimaryFmRestart,
     BuildFmRestart,
+    BeforeLaunchFmRestart,
     FirstBuildFmRestart {
         promoted: bool,
     },
@@ -201,8 +203,20 @@ impl Scenario {
         )
     }
 
+    fn pending_launch(self) -> bool {
+        matches!(
+            self,
+            Self::BeforeLaunchFmRestart
+                | Self::RetryIdle {
+                    restart: IdleRestart::Launch,
+                    ..
+                }
+        )
+    }
+
     fn recovers_build(self) -> bool {
-        self.first_build()
+        self.pending_launch()
+            || self.first_build()
             || matches!(
                 self,
                 Self::BuildFmRestart
@@ -234,6 +248,7 @@ impl Scenario {
 
     fn holds_repair_commit(self) -> bool {
         self.replays_admission()
+            || self.pending_launch()
             || self.voter_cleanup()
             || self
                 .retirement_restart()
@@ -327,6 +342,7 @@ impl Scenario {
             || matches!(
                 self,
                 Self::SecondaryRepairedFmRestart
+                    | Self::BeforeLaunchFmRestart
                     | Self::FirstBuildFmRestart { promoted: false }
                     | Self::ReservedReplacementFmRestart { promoted: false }
                     | Self::RetryIdle {
@@ -403,6 +419,10 @@ impl Scenario {
                 ..
             } => "reserved-retry-fm-restart",
             Self::RetryIdle {
+                restart: IdleRestart::Launch,
+                ..
+            } => "before-retry-launch-fm-restart",
+            Self::RetryIdle {
                 restart: IdleRestart::FirstBuild,
                 ..
             } => "first-retry-build-fm-restart",
@@ -439,6 +459,7 @@ impl Scenario {
             Self::PeerPromotionFmRestart(PeerCut::Activation) => "promotion-activation-fm-restart",
             Self::RemovedPrimaryFmRestart => "removed-primary-fm-restart",
             Self::BuildFmRestart => "build-fm-restart",
+            Self::BeforeLaunchFmRestart => "before-launch-fm-restart",
             Self::FirstBuildFmRestart { promoted: false } => "first-build-fm-restart",
             Self::FirstBuildFmRestart { promoted: true } => "promoted-first-build-fm-restart",
             Self::LostBuildReplyFmRestart => "lost-build-reply-fm-restart",
