@@ -404,6 +404,33 @@ fn removed_secondary_fm_restart_replays_two_survivors_before_replacement() {
 
 #[test]
 #[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn voter_cleanup_fm_restart_during_secondary_pod_finalization() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::VoterFinalizerFmRestart)
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn voter_cleanup_fm_restart_before_primary_vacancy_commit() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::PendingVoterVacancyFmRestart)
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn voter_cleanup_fm_restart_after_secondary_vacancy_commit() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::VacatedVoterFmRestart)
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
 fn disposable_pairs_replace_terminated_pods_and_preserve_service_writes() {
     Cluster::from_env()
         .unwrap()

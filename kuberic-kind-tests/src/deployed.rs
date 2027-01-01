@@ -756,6 +756,10 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                         .clone()
                                         .context("missing predecessor")?;
                                     expected.removal_epoch = Some(*epoch);
+                                    expected.cleanup_started = status
+                                        .pair_retirement
+                                        .as_ref()
+                                        .is_some_and(|r| r.cleanup_started);
                                     ensure!(
                                         !release_role
                                             && native.owner != *owner
@@ -808,6 +812,12 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                             && status.phase == ControllerPhase::Reconfiguring)
                             || (!pending_removal
                                 && status.phase == ControllerPhase::Restoring
+                                && (!scenario.voter_cleanup()
+                                    || status.pair_retirement.as_ref().is_some_and(|r| {
+                                        r.cleanup_started
+                                            && r.vacated
+                                                == (scenario == Scenario::VacatedVoterFmRestart)
+                                    }))
                                 && native.members.len() == 2)
                         {
                             let replay = kuberic_api::restart_recovery(&current)?;

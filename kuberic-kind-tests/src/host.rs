@@ -384,6 +384,8 @@ impl Cluster {
             "has(object.status.failedReplacement) && object.status.failedReplacement != null && has(object.status.failedReplacement.vacated) && object.status.failedReplacement.vacated == true"
         } else if scenario.retirement_restart() == Some(IdleRestart::Reserved) {
             "has(object.status.bindings) && object.status.bindings != null && object.status.bindings.exists(b, b.pair.nodeInstance == 3)"
+        } else if scenario == Scenario::PendingVoterVacancyFmRestart {
+            "has(object.status.pairRetirement) && object.status.pairRetirement != null && object.status.pairRetirement.vacated == true"
         } else if scenario == Scenario::PendingPromotionFmRestart {
             "object.status.configurationEpoch == 8589934595 && size(object.status.nativeAuthority.members) == 2"
         } else if scenario == Scenario::PendingRemovalFmRestart {
@@ -395,10 +397,15 @@ impl Cluster {
         } else {
             "object.status.configurationEpoch == 8589934596"
         };
-        let (rule, condition, expression) = match scenario.retirement_restart() {
+        let hold = match scenario {
+            Scenario::VoterFinalizerFmRestart => Some(IdleRestart::PodFinalizer),
+            Scenario::VacatedVoterFmRestart => Some(IdleRestart::Vacated),
+            _ => scenario.retirement_restart(),
+        };
+        let (rule, condition, expression) = match hold {
             Some(IdleRestart::PodFinalizer) => (
                 json!({"apiGroups":[""],"apiVersions":["v1"],"operations":["UPDATE"],"resources":["pods"]}),
-                format!("request.namespace == '{namespace}' && has(oldObject.metadata.deletionTimestamp) && has(oldObject.metadata.annotations) && 'operator.kuberic.io/replaces' in oldObject.metadata.annotations"),
+                format!("request.namespace == '{namespace}' && has(oldObject.metadata.deletionTimestamp) && has(oldObject.metadata.annotations) && ('operator.kuberic.io/replaces' in oldObject.metadata.annotations) == {}", !scenario.voter_cleanup()),
                 "object.metadata.annotations['operator.kuberic.io/writer-generation'] != '1' || (has(object.metadata.finalizers) && 'operator.kuberic.io/cleanup-report' in object.metadata.finalizers)".to_string(),
             ),
             Some(IdleRestart::ConfigMapDeletion) => (
@@ -409,7 +416,8 @@ impl Cluster {
             Some(IdleRestart::Vacated) => (
                 json!({"apiGroups":[""],"apiVersions":["v1"],"operations":["CREATE"],"resources":["configmaps"]}),
                 format!(
-                    "request.namespace == '{namespace}' && object.metadata.name.endsWith('-i3')"
+                    "request.namespace == '{namespace}' && object.metadata.name.endsWith('-i{}')",
+                    if scenario.voter_cleanup() { 2 } else { 3 }
                 ),
                 "object.metadata.annotations['operator.kuberic.io/writer-generation'] != '1'"
                     .to_string(),
@@ -525,7 +533,6 @@ impl Cluster {
         let mut node_access_verified = false;
         let mut restart = None;
         let mut recovered = false;
-        let missing = scenario.removed_slot();
         loop {
             let job: Value = serde_json::from_str(
                 &self.kubectl(&["-n", namespace, "get", "job", "driver", "-o", "json"])?,
@@ -905,7 +912,7 @@ impl Cluster {
                                 copy_released |= lost_build;
                                 role_released |= !lost_build;
                             }
-                            if (missing.is_some() && !scenario.pending_removal())
+                            if scenario.retains_voter_pod()
                                 || scenario.retirement_restart() == Some(IdleRestart::Removed)
                             {
                                 self.apply(&json!({
@@ -2183,7 +2190,7 @@ fn scenario_resources(
     ]});
     if !scripted {
         let mut installation = kuberic_operator::deploy::installation(namespace, image)?;
-        if scenario.removed_slot().is_some() && !scenario.pending_removal() {
+        if scenario.retains_voter_pod() {
             // Retain the failed Pod and crash evidence until the original operator is gone.
             let role = installation["items"]
                 .as_array_mut()
@@ -2218,6 +2225,16 @@ fn scenario_resources(
                     "--experimental-healthy-fm-restart",
                     "--experimental-idle-retirement-restart"
                 ])
+            } else if scenario.retains_voter_pod() || scenario.voter_cleanup() {
+                json!([
+                    "run",
+                    "--experimental-healthy-fm-restart",
+                    if scenario.secondary_first() {
+                        "--experimental-removed-secondary-restart"
+                    } else {
+                        "--experimental-removed-primary-restart"
+                    }
+                ])
             } else if scenario.holds_repair_commit()
                 || scenario.activation_slots().is_some()
                 || scenario.replays_build()
@@ -2251,16 +2268,6 @@ fn scenario_resources(
                         | Scenario::PromotedActivationFmRestart =>
                             "--experimental-admission-restart",
                         _ => "--experimental-build-restart",
-                    }
-                ])
-            } else if scenario.removed_slot().is_some() {
-                json!([
-                    "run",
-                    "--experimental-healthy-fm-restart",
-                    if scenario == Scenario::RemovedPrimaryFmRestart {
-                        "--experimental-removed-primary-restart"
-                    } else {
-                        "--experimental-removed-secondary-restart"
                     }
                 ])
             } else if scenario.restarts_fm() {

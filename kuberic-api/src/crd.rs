@@ -165,6 +165,9 @@ pub struct PairIdentity {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PairRetirement {
+    /// The terminated voter and completed removal were rechecked before cleanup.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cleanup_started: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_id: Option<String>,
     pub node_id: String,
@@ -559,6 +562,14 @@ pub struct KubericSetStatus {
 }
 
 impl KubericSetStatus {
+    pub fn cleanup_binding(&self) -> Option<&Binding> {
+        if let Some(failed) = &self.failed_replacement {
+            return failed.cleanup_started.then_some(&failed.binding);
+        }
+        let retired = self.pair_retirement.as_ref()?;
+        retired.cleanup_started.then_some(&retired.predecessor)
+    }
+
     pub fn vacated_binding(&self) -> Option<&Binding> {
         if let Some(failed) = &self.failed_replacement {
             return failed.vacated.then_some(&failed.binding);

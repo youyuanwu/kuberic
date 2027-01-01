@@ -153,19 +153,15 @@ impl Reconciler {
                 .context("missing retired slot")?;
             let slot = &allocation.nodes[index];
             let cohort = next.cohort().context("missing cohort")?;
-            if let Some(failed) = next
-                .failed_replacement
-                .as_ref()
-                .filter(|f| f.cleanup_started)
-            {
-                if failed.vacated {
+            if next.cleanup_binding().is_some() {
+                if next.vacated_binding().is_some() {
                     let previous = resources::incarnation_config_map_name(
                         &slot.config_map_name,
                         cohort.bindings[index].pair.node_instance,
                     );
                     ensure!(
                         self.maps.get_opt(&previous).await?.is_none(),
-                        "vacated Idle ConfigMap still exists"
+                        "vacated pair ConfigMap still exists"
                     );
                 }
                 let map = resources::config_map_name(set, index, &slot.config_map_name)?;

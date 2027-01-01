@@ -575,6 +575,7 @@ mod tests {
         status.configuration_epoch = Some(0x1_0000_0003);
         let binding = &mut status.bindings.as_mut().unwrap()[0];
         status.pair_retirement = Some(Box::new(kuberic_api::PairRetirement {
+            cleanup_started: false,
             node_id: "1".into(),
             predecessor: binding.clone(),
             removal_epoch: status.configuration_epoch,

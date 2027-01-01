@@ -58,7 +58,7 @@ can start removal of a verified failed Ready Idle if the old FM never
 started it, or replay completed removal up to the retry's Pod binding.
 With [role-specific restart flags](kuberic-operator/README.md#restart-after-pair-removal),
 two survivors can also resume repair after committed Secondary removal or
-Primary failover, before the failed Pod is deleted.
+Primary failover, including interrupted cleanup up to replacement allocation.
 Separate opt-ins cover a lost status write after the first native
 [Secondary removal](kuberic-operator/README.md#restart-before-the-secondary-removal-status-commit)
 or [Primary promotion](kuberic-operator/README.md#restart-before-the-promotion-status-commit).

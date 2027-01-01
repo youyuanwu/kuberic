@@ -89,14 +89,16 @@ Each requires that flag, a fresh set and the current generated CRD:
   Primary failover to the original candidate. It does not resume an
   interrupted election or a redirected promotion.
 
-In either case, the two-member configuration must already be committed,
-the failed Pod and ConfigMap retained and no replacement allocated.
-Neither flag covers an absent Pod or worker loss.
+In either case, the two-member configuration must already be committed
+and no replacement identity allocated. The operator rechecks kubelet and
+supervisor evidence before committing `pairRetirement.cleanupStarted`.
+Without that checkpoint, takeover requires the original failed Pod and
+ConfigMap. With it, the new owner can resume Pod finalization, ConfigMap
+deletion or a vacated slot. Worker loss alone is not termination proof.
 
-The new owner rechecks kubelet and supervisor evidence before claiming the
-next term. Both surviving Nodes must report the same completed two-member
-configuration. The current Primary must replay its exact native result before
-the controller can release the failed Pod and resume cold replacement.
+Both surviving Nodes must report the same completed two-member configuration.
+The current Primary must replay its exact native result before the controller
+can resume cleanup or cold replacement.
 See the [replay contract](../docs/replica-manager/reconfiguration.md#completed-pair-removal).
 
 ## Restart before the Secondary removal status commit

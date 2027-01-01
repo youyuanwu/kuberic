@@ -486,20 +486,13 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
         None
     };
     let removed = recovery.as_ref().and_then(kuberic_fm::Recovery::exited);
-    let cleanup_slot = recovery
-        .as_ref()
-        .and_then(kuberic_fm::Recovery::retiring_idle)
-        .filter(|_| {
-            status
-                .failed_replacement
-                .as_ref()
-                .is_some_and(|f| f.cleanup_started)
-        })
-        .and_then(|idle| {
+    let cleanup_slot = removed
+        .filter(|_| status.cleanup_binding().is_some())
+        .and_then(|exit| {
             allocation
                 .nodes
                 .iter()
-                .position(|n| n.node_id == idle.exit.placement.identity.id)
+                .position(|n| n.node_id == exit.placement.identity.id)
         });
     if let Some(cohort) = &cohort {
         if let Some(nodes) = crate::teardown::process_nodes(observation, cohort)? {
@@ -580,7 +573,7 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
                 )?;
                 ensure!(
                     observation.pair_exit.as_ref() == Some(&exit),
-                    "missing committed Idle exit"
+                    "missing committed pair exit"
                 );
                 continue;
             }

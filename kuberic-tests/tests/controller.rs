@@ -1475,6 +1475,7 @@ async fn loss_and_repair_completion_cas_preserve_valid_routing_and_never_publish
         );
         assert_eq!(reduced.target_primary_node_id, reduced.primary_node_id);
         assert_eq!(selector(&fixture).await, pending_selector);
+        Box::pin(check_voter_cleanup_cas(&fixture, victim)).await;
         fixture.bind_successor(victim).await;
         let reduced = fixture.set().await.status.unwrap();
         let reduced_selector = selector(&fixture).await;
@@ -1506,6 +1507,53 @@ async fn loss_and_repair_completion_cas_preserve_valid_routing_and_never_publish
         );
         fixture.api.check();
     }
+}
+
+async fn check_voter_cleanup_cas(fixture: &Fixture, victim: usize) {
+    let mut observed = fixture.controller.observe(NAME).await.unwrap();
+    let mut plan = evaluate(&observed, &support::settings());
+    for _ in 0..4 {
+        if !matches!(
+            plan,
+            Plan::Native(_) | Plan::FenceProjection(_) | Plan::Route(_)
+        ) {
+            break;
+        }
+        fixture.controller.apply(&observed, plan).await.unwrap();
+        observed = fixture.controller.observe(NAME).await.unwrap();
+        plan = evaluate(&observed, &support::settings());
+    }
+    assert!(
+        matches!(&plan, Plan::Status(next) if next.cleanup_binding().is_some()),
+        "{plan:?}"
+    );
+    let mut changed = observed.clone();
+    changed.pair_exit.as_mut().unwrap().host_pid += 1;
+    assert!(matches!(
+        evaluate(&changed, &support::settings()),
+        Plan::Blocked(_)
+    ));
+    fixture.api.conflict_next(Kind::Set, true);
+    assert!(fixture.controller.apply(&observed, plan).await.is_err());
+    assert_eq!(fixture.set().await.status, observed.set.status);
+    fixture.api.lose_next_response(Kind::Set, true);
+    assert!(fixture.recreate().reconcile(NAME).await.unwrap().changed);
+    let cleaning = fixture.controller.observe(NAME).await.unwrap();
+    let original = observed.set.status.unwrap().cohort().unwrap();
+    assert_eq!(
+        cleaning.set.status.as_ref().unwrap().cleanup_binding(),
+        Some(&original.bindings[victim])
+    );
+    assert!(cleaning.pods[victim]
+        .as_ref()
+        .unwrap()
+        .metadata
+        .deletion_timestamp
+        .is_none());
+    assert_eq!(
+        evaluate(&cleaning, &support::settings()),
+        Plan::DeletePod(victim)
+    );
 }
 
 #[tokio::test]

@@ -19,8 +19,10 @@ replica identity alongside the Pod UID, ConfigMap UID, IP and control port.
 1. The process owner verifies physical exit for the bound UID. The loss
    status CAS retains `pairRetirement.predecessor` and the Node ID alongside
    the accepted transition. The local process backend keeps PIDs in memory.
-2. Exact two-survivor completion commits `removalEpoch`. Only then can the
-   operator delete the old Pod, release its cleanup finalizer and remove
+2. Exact two-survivor completion commits `removalEpoch`. For a deployed
+   repair, the operator rechecks the terminated container and supervisor
+   report and commits `pairRetirement.cleanupStarted` before deleting the
+   old Pod. It then releases the Pod's cleanup finalizer and removes
    its immutable ConfigMap. `vacated` records observation of both names
    absent. Neither normal receipt set credits the terminated pair.
 3. New resources carry the retired UID in the `operator.kuberic.io/replaces`

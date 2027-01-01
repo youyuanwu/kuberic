@@ -134,6 +134,9 @@ pub enum Scenario {
     SecondaryRepairedFmRestart,
     RepeatedRepairFmRestart,
     RemovedSecondaryFmRestart,
+    VoterFinalizerFmRestart,
+    PendingVoterVacancyFmRestart,
+    VacatedVoterFmRestart,
     PendingRemovalFmRestart,
     PendingPromotionFmRestart,
     ActivePromotionFmRestart,
@@ -211,6 +214,7 @@ impl Scenario {
 
     fn holds_repair_commit(self) -> bool {
         self.replays_admission()
+            || self.voter_cleanup()
             || self
                 .retirement_restart()
                 .is_some_and(|cut| !matches!(cut, IdleRestart::Removed | IdleRestart::BeforeRemove))
@@ -224,6 +228,22 @@ impl Scenario {
                     | Self::PendingPromotionFmRestart
                     | Self::BuildFmRestart
             )
+    }
+
+    fn voter_cleanup(self) -> bool {
+        matches!(
+            self,
+            Self::VoterFinalizerFmRestart
+                | Self::PendingVoterVacancyFmRestart
+                | Self::VacatedVoterFmRestart
+        )
+    }
+
+    fn retains_voter_pod(self) -> bool {
+        matches!(
+            self,
+            Self::RemovedPrimaryFmRestart | Self::RemovedSecondaryFmRestart
+        )
     }
 
     fn held_copy_slots(self) -> Option<(usize, usize)> {
@@ -265,8 +285,12 @@ impl Scenario {
     fn removed_slot(self) -> Option<usize> {
         match self {
             Self::LostConfigurationReply(cut) if !cut.admission() => Some(1 - cut.primary()),
-            Self::RemovedSecondaryFmRestart | Self::PendingRemovalFmRestart => Some(0),
+            Self::RemovedSecondaryFmRestart
+            | Self::PendingRemovalFmRestart
+            | Self::VoterFinalizerFmRestart
+            | Self::VacatedVoterFmRestart => Some(0),
             Self::RemovedPrimaryFmRestart
+            | Self::PendingVoterVacancyFmRestart
             | Self::PendingPromotionFmRestart
             | Self::ActivePromotionFmRestart
             | Self::CatchupFmRestart(_)
@@ -286,6 +310,8 @@ impl Scenario {
                         ..
                     }
                     | Self::RemovedSecondaryFmRestart
+                    | Self::VoterFinalizerFmRestart
+                    | Self::VacatedVoterFmRestart
                     | Self::PendingRemovalFmRestart
                     | Self::LostBuildReplyFmRestart
                     | Self::ActivationFmRestart
@@ -366,6 +392,9 @@ impl Scenario {
             Self::SecondaryRepairedFmRestart => "secondary-repaired-fm-restart",
             Self::RepeatedRepairFmRestart => "repeated-repair-fm-restart",
             Self::RemovedSecondaryFmRestart => "removed-secondary-fm-restart",
+            Self::VoterFinalizerFmRestart => "voter-finalizer-fm-restart",
+            Self::PendingVoterVacancyFmRestart => "pending-voter-vacancy-fm-restart",
+            Self::VacatedVoterFmRestart => "vacated-voter-fm-restart",
             Self::PendingRemovalFmRestart => "pending-removal-fm-restart",
             Self::PendingPromotionFmRestart => "pending-promotion-fm-restart",
             Self::ActivePromotionFmRestart => "active-promotion-fm-restart",

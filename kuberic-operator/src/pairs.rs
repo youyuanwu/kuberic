@@ -112,12 +112,8 @@ pub(crate) fn cleanup_exit(
     let exit = crate::processes::PodProcesses::cleanup_exit(status)?;
     let binding = &cohort.bindings[index];
     ensure!(binding.pod_uid == exit.pod_uid, "foreign cleanup slot");
-    let failed = status
-        .failed_replacement
-        .as_ref()
-        .context("missing failed Idle")?;
-    if !failed.vacated {
-        // A.2's Pod is released first. Until vacancy commits, no staged
+    if status.vacated_binding() != Some(binding) {
+        // The Pod is released first. Until vacancy commits, no staged
         // successor can stand in for either of its original resources.
         if let Some(map) = map {
             metadata(&map.metadata, set, &cohort.allocation, pod.is_none())?;
@@ -125,7 +121,7 @@ pub(crate) fn cleanup_exit(
                 map.uid().as_ref() == Some(&binding.config_map_uid)
                     && map.binary_data.as_ref().is_none_or(|d| d.is_empty())
                     && resources::matches_config(map, cohort, index)?,
-                "failed Idle configuration changed during cleanup"
+                "retired pair configuration changed during cleanup"
             );
         }
         if let Some(pod) = pod {
@@ -145,10 +141,12 @@ pub(crate) fn cleanup_exit(
                         pod,
                         cohort,
                         index,
-                        &failed.container_id,
+                        exit.container_id
+                            .as_deref()
+                            .context("missing cleanup container")?,
                         true
                     )? == exit,
-                "failed Idle exit changed during cleanup"
+                "retired pair exit changed during cleanup"
             );
         }
         return Ok(exit);
@@ -438,7 +436,7 @@ pub(crate) fn plan(observation: &Observation, settings: &Settings) -> Result<Opt
         let replay = kuberic_api::restart_recovery(set)?;
         let terminated = replay.exited().context("missing retained removal")?;
         if let Some(work) = &report.native_work {
-            let confirmed = if failed.is_some_and(|failed| failed.cleanup_started) {
+            let confirmed = if status.cleanup_binding() == Some(binding) {
                 cleanup_exit(
                     set,
                     &cohort,
@@ -620,6 +618,24 @@ pub(crate) fn plan(observation: &Observation, settings: &Settings) -> Result<Opt
     let pod = observation.pods[index].as_ref();
     let map = observation.config_maps[index].as_ref();
     if !failed.map_or(retired.vacated, |f| f.vacated) {
+        if !idle && !retired.cleanup_started && !deleting {
+            if let Some(container) = &retired.container_id {
+                let pod = pod.context("voter disappeared before cleanup")?;
+                if pod.status.as_ref().and_then(|s| s.phase.as_deref()) == Some("Running") {
+                    return Ok(Some(Plan::Wait));
+                }
+                let mut next = status.clone();
+                next.pair_retirement.as_mut().unwrap().cleanup_started = true;
+                ensure!(
+                    crate::processes::PodProcesses::cleanup_exit(&next)? == *exit
+                        && crate::processes::PodProcesses::confirmed_exit(
+                            pod, &cohort, index, container, false
+                        )? == *exit,
+                    "voter cleanup differs from verified termination"
+                );
+                return Ok(Some(Plan::Status(Box::new(next))));
+            }
+        }
         if let Some(failed) = failed.filter(|f| !f.cleanup_started) {
             ensure!(
                 removed && failed_replacement(observation).as_ref() == Some(failed),

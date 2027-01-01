@@ -17,7 +17,7 @@ pub fn healthy_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
 }
 
 /// Validate the parent only. A removed pair also requires independent
-/// revalidation of the retained Pod's termination by the process owner.
+/// revalidation of the retained Pod or committed cleanup by the process owner.
 pub fn restart_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
     let projection = validate_authority(set)?;
     let status = set.status.as_ref().context("missing accepted status")?;
@@ -160,7 +160,7 @@ pub fn restart_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
                 .context("missing pair removal replay")?;
             ensure!(
                 status.service_endpoint.is_none()
-                    && !retired.vacated
+                    && (!retired.vacated || retired.cleanup_started)
                     && retired.removal_epoch
                         == intent.is_none().then_some(expected.configuration_epoch)
                     && retired
@@ -168,7 +168,7 @@ pub fn restart_recovery(set: &KubericSet) -> Result<kuberic_fm::Recovery> {
                         .as_ref()
                         .is_some_and(|id| !id.is_empty())
                     && repair.successor.is_none(),
-                "restart requires a retained terminated pair before replacement"
+                "restart requires verified pair termination before replacement allocation"
             );
             if let Some(AcceptedIntent::Loss {
                 configuration_epoch,
@@ -750,29 +750,38 @@ fn validate_pairs(
         }
     }
     let loss = matches!(authority.accepted, Some(AcceptedNativeIntent::Loss { .. }));
+    if loss || retired.cleanup_started {
+        ensure!(
+            !retired.cleanup_started || (!loss && retired.removal_replay.is_some()),
+            "voter cleanup before verified removal"
+        );
+        if let Some(replay) = &retired.removal_replay {
+            ensure!(
+                retired
+                    .container_id
+                    .as_ref()
+                    .is_some_and(|id| !id.is_empty())
+                    && (!loss
+                        || replay.service_endpoint.is_some()
+                            == (status.primary_node_id.as_ref() == Some(&repair.node_id)))
+                    && replay
+                        .service_endpoint
+                        .as_ref()
+                        .is_none_or(|e| !e.is_empty())
+                    && !replay.replication_endpoint.is_empty()
+                    && replay.host_pid > 1
+                    && replay.application_pid > 1
+                    && replay.host_pid != replay.application_pid,
+                "invalid voter removal evidence"
+            );
+        }
+    }
     ensure!(
         retired.node_id == repair.node_id
             && old.replica.replica_id == repair.predecessor.replica_id
             && old.replica.replica_instance == repair.predecessor.replica_instance
             && if loss {
-                retired.removal_epoch.is_none()
-                    && retired.removal_replay.as_ref().is_none_or(|evidence| {
-                        retired
-                            .container_id
-                            .as_ref()
-                            .is_some_and(|id| !id.is_empty())
-                            && evidence.service_endpoint.is_some()
-                                == (status.primary_node_id.as_ref() == Some(&repair.node_id))
-                            && evidence
-                                .service_endpoint
-                                .as_ref()
-                                .is_none_or(|e| !e.is_empty())
-                            && !evidence.replication_endpoint.is_empty()
-                            && evidence.host_pid > 1
-                            && evidence.application_pid > 1
-                            && evidence.host_pid != evidence.application_pid
-                    })
-                    && !retired.vacated
+                retired.removal_epoch.is_none() && !retired.vacated
             } else {
                 retired.removal_epoch.is_some()
                     && retired.removal_epoch == status.configuration_epoch

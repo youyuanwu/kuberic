@@ -170,6 +170,11 @@ two-member configuration, successor term and single admission epoch. The
 host compares survivor PIDs, runtime roots, roles and endpoints. A subsequent
 Primary host crash must promote the rebuilt member without losing writes.
 
+`voter_cleanup_fm_restart` leaves deletion enabled. Namespace-scoped
+admission policies hold the failed Secondary's Pod finalizer, the failed
+Primary's vacancy write, or creation of the new Secondary's ConfigMap
+after vacancy. The same two survivors must complete replay before repair.
+
 ## Restart during the Secondary removal status commit
 
 `pending_removal_fm_restart` leaves Pod deletion enabled. A scoped admission

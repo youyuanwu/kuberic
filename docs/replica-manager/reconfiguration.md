@@ -159,17 +159,20 @@ The [role-specific opt-ins](../../kuberic-operator/README.md#restart-after-pair-
 cover **one** failed pair from the initial configuration. The parent must
 already contain the two-member C, the exact predecessor at `0x1_0000_0002`
 and its [retirement record](authority.md#pair-authority-records). No pending
-T, vacated slot, successor allocation, handoff or deletion is allowed.
+T, successor allocation, handoff or set deletion is allowed.
 
 | Failed role | Required C | Replayed roles in initial admission order |
 |---|---|---|
 | Secondary | `0x1_0000_0003`, original Primary | P/P, S/S for the survivor, S/None for the failed Secondary |
 | Primary | `0x2_0000_0003`, first nominated survivor | P/None, S/P, S/S |
 
-1. Before the owner CAS and again before FM launch, check the retained
-   failed Pod, container ID, kubelet termination and supervisor report.
-   The successor inherits the old owner's committed observation of the
-   running container ID, not a presumption that a missing process is dead.
+1. Before the owner CAS and again before FM launch, check the original
+   container ID, kubelet termination and supervisor report against any
+   retained failed Pod. A deleting or absent Pod requires committed
+   `pairRetirement.cleanupStarted` and the original removal receipt.
+   The immutable ConfigMap cannot disappear before the Pod. After
+   `vacated`, require the predecessor ConfigMap absent and any staged
+   resources to identify the predecessor UID with no launch configuration.
 2. Fence the children and negotiate the new generation with exactly the
    two survivors. Each requires the other peer live and the removed peer
    disconnected and marked Dropped in its completed request. Reject a
@@ -178,8 +181,8 @@ T, vacated slot, successor allocation, handoff or deletion is allowed.
    endpoints. The current Primary checks the full request against its
    retained intent. Its native duplicate reply must match both inventories,
    including the two active replicas, roles, endpoints and committed epoch.
-4. Restore `Degraded`, not `Serving`. Keep the removed slot closed until
-   normal replacement allocation. After binding, the committed Primary
+4. Restore `Degraded`, not `Serving`. Resume unfinished cleanup and keep
+   the removed slot closed until normal replacement allocation. After binding, the committed Primary
    may serve with the surviving quorum during copy. Only final admission
    advances C again, by one.
 

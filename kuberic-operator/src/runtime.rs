@@ -210,12 +210,16 @@ impl Operator {
                 })
         });
         if let Some(status) = recovery.filter(|s| {
-            s.pair_retirement.as_ref().is_some_and(|r| !r.vacated)
-                || s.failed_replacement.as_ref().is_some_and(|f| {
-                    s.bindings
-                        .as_ref()
-                        .is_some_and(|bindings| bindings.contains(&f.binding))
-                })
+            let binding = s
+                .failed_replacement
+                .as_ref()
+                .map(|f| &f.binding)
+                .or_else(|| s.pair_retirement.as_ref().map(|r| &r.predecessor));
+            binding.is_some_and(|b| {
+                s.bindings
+                    .as_ref()
+                    .is_some_and(|bindings| bindings.contains(b))
+            })
         }) {
             processes.retain_container(status)?;
         }

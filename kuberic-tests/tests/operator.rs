@@ -262,7 +262,7 @@ async fn idle_retirement_with_status_retries() {
         application_pid: 43,
     };
     let original = fixture.set().await.status.unwrap().cohort().unwrap();
-    *fixture.processes.exit.lock().await = Some(exit(&original, "original"));
+    fixture.exit_pair(0).await;
     let loss = fixture.command().await;
     fixture.fm.complete(&loss).await;
     fixture.drive().await;
