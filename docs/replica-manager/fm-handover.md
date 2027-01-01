@@ -19,7 +19,7 @@ Kubernetes allocation and the [existing restart flags](../../kuberic-operator/RE
 | [Exact replay][replay] can supersede one held successful build or final configuration result. | The host authorizes the held action on the candidate binding. The [core][supersede] requires the applied retry and its matching result. Reconnection, matching bytes or a write alone do not prove completion. |
 | [R10 replay after peer exit][exited] admits one fenced loss for a completed volatile 3/2 configuration. | Kuberic verifies physical exit and committed loss. An absent link alone is insufficient. |
 | [R10 process tests][cases] cover termination, recovery, replacement and another FM route loss. | The two embedded survivors use a test FM ledger. Kuberic separately exercises [real Pods and operator restart](../../kuberic-kind-tests/README.md#logical-fm-recovery). |
-| [R12 retires a failed repair Idle on a fresh Add](failed-idle-retirement.md#fube-r12). | The FM must accept the removal before reassignment. Kuberic still blocks after replacement loss. |
+| [R12 retires a failed repair Idle on a fresh Add](failed-idle-retirement.md#fube-r12). | `retryFailedIdle` requires removal acceptance by the original FM before reassignment. No takeover during retirement. |
 
 Keep these contracts. Do not add a second router, a host queue-discard
 operation or a persistent outbox. See [Kuberic integration](#kuberic-integration).

@@ -722,6 +722,7 @@ impl Reconciler {
             Plan::Status(status) => {
                 if status.allocation != accepted.allocation
                     || status.pair_retirement != accepted.pair_retirement
+                    || status.failed_replacement != accepted.failed_replacement
                     || status.bindings != accepted.bindings
                     || status.native_authority != accepted.native_authority
                     || status.primary_node_id != accepted.primary_node_id
@@ -963,7 +964,13 @@ impl Reconciler {
                 }
             }
         }
-        let failed_replacement = crate::pairs::failed_replacement(&current);
+        let failed_replacement = crate::pairs::failed_replacement(&current).filter(|_| {
+            current
+                .set
+                .status
+                .as_ref()
+                .is_none_or(|s| s.failed_replacement.is_none())
+        });
         let mut changed = false;
         if let Some(mut service) = current.service {
             let original_service = current

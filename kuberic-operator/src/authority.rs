@@ -56,6 +56,7 @@ impl<'a> AuthorityView<'a> {
     pub(crate) fn native_status(
         &self,
         proposal: &NativeProposal,
+        observation: &crate::Observation,
     ) -> Result<Option<KubericSetStatus>> {
         let cohort = self
             .status
@@ -96,6 +97,12 @@ impl<'a> AuthorityView<'a> {
                 .context("missing versioned native authority")?
                 .update(proposal.after());
             if cohort.allocation.spec.disposable_pairs {
+                if let Some(kuberic_fm::PairEvent::RetireIdle { .. }) = proposal.pair_event() {
+                    let failed = crate::pairs::failed_replacement(observation)
+                        .context("missing verified failed Idle exit")?;
+                    next.failed_replacement = Some(Box::new(failed));
+                    next.service_endpoint = None;
+                }
                 if let Some(kuberic_fm::PairEvent::Terminated(receipt)) = proposal.pair_event() {
                     let index = cohort
                         .fm_config()?
@@ -140,6 +147,7 @@ impl<'a> AuthorityView<'a> {
                         }
                     } else if proposal.after().repair.is_none() {
                         next.pair_retirement = None;
+                        next.failed_replacement = None;
                     }
                 }
             }

@@ -31,6 +31,7 @@ pub async fn run(scenario: Scenario) -> Result<()> {
     let pairs = scenario.disposable_pairs();
     desired.spec.disposable_pairs = pairs;
     desired.spec.logical_fm = std::env::var("KUBERIC_TEST_LOGICAL_FM").as_deref() == Ok("true");
+    desired.spec.retry_failed_idle = matches!(scenario, Scenario::RetryIdle { .. });
     if scenario == Scenario::CopyHeldSecondaryRepair {
         desired.spec.package_path = "/opt/fube/gated-package".into();
         let arguments = desired
@@ -414,6 +415,8 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                 }
                 let deadline = Instant::now() + Duration::from_secs(180);
                 let mut removal = None;
+                let mut idle = None;
+                let mut removed_idle = false;
                 let mut loss: Option<kuberic_operator::KubericSetStatus> = None;
                 let mut removal_committed = false;
                 let mut admission: Option<kuberic_operator::KubericSetStatus> = None;
@@ -429,6 +432,54 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                             && status.phase != ControllerPhase::Blocked,
                         "failover changed original authority or blocked: {current:?}"
                     );
+                    if started.spec.retry_failed_idle && cycle == 0 {
+                        let current_cohort = status.cohort().context("missing pair bindings")?;
+                        let binding = &current_cohort.bindings[victim];
+                        let native = status
+                            .native_authority
+                            .as_ref()
+                            .context("missing native authority")?;
+                        if binding.pair.as_ref().is_some_and(|p| p.node_instance == 2)
+                            && idle.is_none()
+                        {
+                            ensure!(
+                                native.members.len() == 2 && native.accepted.is_none(),
+                                "Idle admitted before fault"
+                            );
+                            idle = Some(binding.clone());
+                            println!(
+                                "{}",
+                                serde_json::json!({"event":"idle_bound", "cohort":current_cohort, "set_uid":uid})
+                            );
+                        }
+                        if let Some(failed) = &status.failed_replacement {
+                            ensure!(
+                                Some(&failed.binding) == idle.as_ref()
+                                    && status.configuration_epoch == Some(admission_epoch - 1)
+                                    && native.members.len() == 2
+                                    && status.service_endpoint.is_none()
+                                    && !native
+                                        .members
+                                        .contains_key(&cohort.allocation.nodes[victim].node_id),
+                                "Idle loss changed membership or publication"
+                            );
+                            if !removed_idle
+                                && native.repair.as_ref().and_then(|r| r.idle_removed) == Some(true)
+                            {
+                                ensure!(
+                                    services
+                                        .get(&resources::write_service_name(&name))
+                                        .await?
+                                        .spec
+                                        .context("client Service")?
+                                        .selector
+                                        == Some(resources::disabled_selector(&current)?),
+                                    "routing restored before Idle admission"
+                                );
+                                removed_idle = true;
+                            }
+                        }
+                    }
                     if interrupt_admission {
                         let native = status
                             .native_authority
@@ -781,6 +832,18 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                     let next = status.cohort().context("missing new cohort")?;
                     let old = &cohort.bindings[victim];
                     let new = &next.bindings[victim];
+                    if started.spec.retry_failed_idle && cycle == 0 {
+                        let idle = idle.context("missing A.2")?;
+                        ensure!(
+                            removed_idle
+                                && status.failed_replacement.is_none()
+                                && new.pod_uid != idle.pod_uid
+                                && new.config_map_uid != idle.config_map_uid
+                                && next.fm_config()?.nodes[victim].identity.instance == 3
+                                && status.configuration_epoch == Some(admission_epoch),
+                            "missing accepted retirement and fresh A.3 admission"
+                        );
+                    }
                     ensure!(
                         next.allocation == cohort.allocation
                             && status.pair_retirement.is_none()

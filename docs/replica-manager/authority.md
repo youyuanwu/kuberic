@@ -44,9 +44,17 @@ cannot authorize [two-survivor replay](reconfiguration.md#completed-pair-removal
 
 If the [bound Idle fails before admission](reconfiguration.md#replacement-loss-during-copy),
 `failedReplacement` records its verified container exit without overwriting
-`pairRetirement`. It is valid only on a blocked set with that exact binding,
+`pairRetirement`. In version 2 it is valid only on a blocked set with that exact binding,
 the two-member removal epoch, no accepted intent and no published endpoint.
 It cannot authorize a new launch, peer update, native removal or slot reuse.
+
+Version 3 (`retryFailedIdle`) also permits this record during live repair.
+The original owner commits it together with `repair.idleRemoved: false`,
+excluding `admitRepair` for A.2. Native removal acceptance changes that
+field to `true` before cleanup can mark `failedReplacement.vacated`.
+Only then can the FM allocate the next identity and bind new resource
+UIDs. A.1 and A.2 evidence stays until A.3 admission commits. This
+[protocol](failed-idle-retirement.md) does not support owner takeover.
 
 ## Proposed durable state
 

@@ -50,6 +50,8 @@ pub struct KubericSetSpec {
     pub disposable_pairs: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub logical_fm: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retry_failed_idle: bool,
     #[schemars(range(min = 3, max = 3))]
     pub replicas: u32,
     pub image: String,
@@ -58,6 +60,18 @@ pub struct KubericSetSpec {
     pub service: ServiceTemplate,
     #[serde(default)]
     pub parameters: BTreeMap<String, String>,
+}
+
+impl KubericSetSpec {
+    pub(crate) fn authority_version(&self) -> u32 {
+        if self.retry_failed_idle {
+            3
+        } else if self.disposable_pairs {
+            2
+        } else {
+            1
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -184,6 +198,8 @@ pub struct PairRetirement {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FailedReplacement {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vacated: bool,
     pub binding: Binding,
     pub removal_epoch: i64,
     pub container_id: String,
@@ -251,6 +267,10 @@ impl FrozenCohort {
 
     pub fn fm_config(&self) -> Result<kuberic_fm::Config> {
         ensure!(
+            !self.allocation.spec.retry_failed_idle || self.allocation.spec.logical_fm,
+            "retryFailedIdle requires logical FM"
+        );
+        ensure!(
             !self.allocation.spec.logical_fm || self.allocation.spec.disposable_pairs,
             "logical FM requires disposable pairs"
         );
@@ -260,6 +280,7 @@ impl FrozenCohort {
         );
         let allocation = &self.allocation;
         let config = kuberic_fm::Config {
+            retry_failed_idle: allocation.spec.retry_failed_idle,
             schema_version: if allocation.spec.disposable_pairs {
                 2
             } else {
@@ -451,6 +472,8 @@ pub struct NativePredecessor {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NativeRepairIntent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_removed: Option<bool>,
     pub node_id: String,
     pub predecessor: NativePredecessor,
     pub successor: Option<NativeReplicaIdentity>,
@@ -470,11 +493,7 @@ pub struct NativeAuthorityV1 {
 impl NativeAuthorityV1 {
     pub fn initial(holder_id: String, allocation: &Allocation) -> Self {
         Self {
-            schema_version: if allocation.spec.disposable_pairs {
-                2
-            } else {
-                1
-            },
+            schema_version: allocation.spec.authority_version(),
             owner: NativeOwner {
                 holder_id,
                 instance: allocation.fm.instance,
@@ -515,6 +534,7 @@ impl NativeAuthorityV1 {
             },
         });
         self.repair = projection.repair.as_ref().map(|repair| NativeRepairIntent {
+            idle_removed: repair.idle_removed,
             node_id: repair.node_id.clone(),
             predecessor: NativePredecessor {
                 replica_id: repair.predecessor.identity.replica_id,
@@ -568,6 +588,14 @@ pub struct KubericSetStatus {
 }
 
 impl KubericSetStatus {
+    pub fn vacated_binding(&self) -> Option<&Binding> {
+        if let Some(failed) = &self.failed_replacement {
+            return failed.vacated.then_some(&failed.binding);
+        }
+        let retired = self.pair_retirement.as_ref()?;
+        retired.vacated.then_some(&retired.predecessor)
+    }
+
     pub fn cohort(&self) -> Option<FrozenCohort> {
         Some(FrozenCohort {
             allocation: self.allocation.clone()?,

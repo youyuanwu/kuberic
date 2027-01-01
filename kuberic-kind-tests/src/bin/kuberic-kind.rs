@@ -70,6 +70,15 @@ enum Operation {
         disposable_pairs: bool,
         #[arg(long, requires = "disposable_pairs", conflicts_with_all = ["healthy_fm_restart", "after_secondary_removal", "after_primary_removal", "admission_restart", "build_restart", "lost_configuration_reply"])]
         replacement_loss: bool,
+        #[arg(
+            long,
+            value_enum,
+            requires = "disposable_pairs",
+            conflicts_with = "replacement_loss"
+        )]
+        retry_idle: Option<kuberic_kind_tests::IdleCut>,
+        #[arg(long, requires = "retry_idle")]
+        promoted_idle: bool,
         #[arg(long, conflicts_with_all = ["staggered_shutdown", "primary_app_failover", "secondary_app_repair"])]
         early_delete: bool,
         #[arg(long, conflicts_with_all = ["primary_app_failover", "secondary_app_repair"])]
@@ -190,6 +199,8 @@ async fn main() -> Result<()> {
             lost_configuration_reply,
             disposable_pairs,
             replacement_loss,
+            retry_idle,
+            promoted_idle,
             early_delete,
             staggered_shutdown,
             primary_app_failover,
@@ -240,6 +251,11 @@ async fn main() -> Result<()> {
                 Scenario::RepairedFmRestart
             } else if healthy_fm_restart {
                 Scenario::HealthyFmRestart
+            } else if let Some(cut) = retry_idle {
+                Scenario::RetryIdle {
+                    cut,
+                    promoted: promoted_idle,
+                }
             } else if replacement_loss {
                 Scenario::ReplacementLoss
             } else if disposable_pairs {

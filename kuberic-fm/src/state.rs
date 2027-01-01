@@ -71,6 +71,15 @@ struct PairLoss {
     termination: Option<PairTermination>,
 }
 
+#[derive(Clone)]
+struct IdleLoss {
+    original: PairTermination,
+    target: Replica,
+    started: Duration,
+    termination: Option<PairTermination>,
+    removed: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Status {
     pub deployment: String,
@@ -226,6 +235,7 @@ enum LifecycleCompletion {
     Primary(Box<AddPrimaryReply>),
     Build(Box<AddReplicaReply>),
     RepairBuild(Box<AddReplicaReply>),
+    RemoveIdle,
     Delete(usize),
     RepairDelete(usize),
 }
@@ -256,6 +266,19 @@ enum ObservationDecision {
 }
 
 impl NativeProposal {
+    pub fn supersedable_idle_work(&self) -> bool {
+        match &self.decision {
+            NativeDecision::Operation(op) => op.operation == Operation::RepairConfigure,
+            NativeDecision::Retry(outbound) => outbound.is_add_replica(),
+            NativeDecision::Observation(proposal) => matches!(
+                &proposal.decision,
+                ObservationDecision::LifecycleCompletion(completion)
+                    if matches!(completion.outcome, LifecycleCompletion::RepairBuild(_))
+            ),
+            _ => false,
+        }
+    }
+
     pub fn removed_pair(&self) -> Option<crate::RemovedPair> {
         let NativeDecision::Observation(observation) = &self.decision else {
             return None;
@@ -335,6 +358,7 @@ enum Operation {
     Delete(usize),
     RepairDelete(usize),
     RepairBuild(usize),
+    RemoveIdle,
     RepairConfigure,
     Switchover(usize),
 }
@@ -401,6 +425,7 @@ pub struct State {
     reconfiguration: Option<Reconfiguration>,
     losses: Vec<Option<ReplicaUp>>,
     pair_loss: Option<PairLoss>,
+    idle_loss: Option<IdleLoss>,
     retired_losses: VecDeque<(usize, ReplicaUp)>,
     identities: Vec<(i64, i64)>,
     repair: Option<Repair>,
@@ -469,6 +494,7 @@ impl State {
             reconfiguration: None,
             losses: vec![None; 3],
             pair_loss: None,
+            idle_loss: None,
             retired_losses: VecDeque::new(),
             identities,
             repair: None,
@@ -620,6 +646,11 @@ impl State {
             } else {
                 Phase::Deleting
             }
+        } else if self
+            .retiring_idle()
+            .is_some_and(|loss| loss.termination.is_none())
+        {
+            Phase::AwaitingTermination
         } else if let Some(loss) = &self.pair_loss {
             if loss.termination.is_none() {
                 Phase::AwaitingTermination
@@ -776,6 +807,7 @@ impl State {
             let predecessor = &report.dropped.0[0].replicas.0[0].description;
             let allocated = self.repair.as_ref().filter(|repair| repair.node == node);
             Some(RepairIntent {
+                idle_removed: None,
                 node_id: self.config.nodes[node].identity.id.clone(),
                 predecessor: PredecessorReplica {
                     identity: ReplicaIdentity {
@@ -794,10 +826,17 @@ impl State {
         });
         let repair = repair.or_else(|| {
             let replacement = self.replacement();
-            let termination = replacement
-                .map(|pair| &pair.predecessor)
+            let termination = self
+                .idle_loss
+                .as_ref()
+                .map(|loss| &loss.original)
+                .or_else(|| replacement.map(|pair| &pair.predecessor))
                 .or_else(|| self.pair_loss.as_ref()?.termination.as_ref())?;
             Some(RepairIntent {
+                idle_removed: self
+                    .idle_loss
+                    .as_ref()
+                    .and_then(|loss| loss.termination.as_ref().map(|_| loss.removed)),
                 node_id: termination.placement.identity.id.clone(),
                 predecessor: PredecessorReplica {
                     identity: ReplicaIdentity {
@@ -946,6 +985,9 @@ impl State {
         decision: NativeDecision,
         now: Duration,
     ) -> Result<NativeOutcome> {
+        if self.retiring_idle().is_some() {
+            self.validate_time(now)?;
+        }
         match decision {
             NativeDecision::ReplayedAdmission | NativeDecision::ReplayedRemoval(_) => {
                 bail!("configuration replay belongs to the recovery barrier")
@@ -956,6 +998,9 @@ impl State {
                 match event {
                     crate::PairEvent::Terminated(receipt) => {
                         self.confirm_pair_termination(receipt)?;
+                    }
+                    crate::PairEvent::RetireIdle { idle } => {
+                        self.retire_idle(idle)?;
                     }
                     crate::PairEvent::Replace {
                         predecessor,
@@ -1053,6 +1098,12 @@ impl State {
     fn validate_time(&self, now: Duration) -> Result<()> {
         self.healthy()?;
         ensure!(now >= self.now, "FM clock moved backwards");
+        if let Some(loss) = self.retiring_idle() {
+            ensure!(
+                now - loss.started < Duration::from_millis(self.config.operation_timeout_ms),
+                "failed Idle retirement timed out"
+            );
+        }
         if let Some(stopping) = self.stopping_at {
             ensure!(
                 self.phase() == Phase::Stopped
@@ -1179,6 +1230,24 @@ impl State {
                         .context("missing loss reconfiguration intent")?
                         .clone(),
                 ),
+            )
+        } else if let Some(loss) = self.retiring_idle() {
+            if loss.termination.is_none() || loss.removed {
+                return Ok(None);
+            }
+            (
+                Operation::RemoveIdle,
+                self.primary,
+                Command::RemoveReplica(RemoveReplica {
+                    unit: self
+                        .configured
+                        .as_ref()
+                        .context("missing survivor membership")?
+                        .unit
+                        .clone(),
+                    service: self.initial.service.clone(),
+                    replica: loss.target.clone(),
+                }),
             )
         } else if let Some(repair) = &self.repair {
             if !self.bootstrapped[repair.node] {
@@ -1315,6 +1384,9 @@ impl State {
     /// Returns no proposal until required native work completes, or if already accepted.
     pub fn propose_admission(&self) -> Result<Option<AdmissionProposal>> {
         self.healthy()?;
+        if self.retiring_idle().is_some() {
+            return Ok(None);
+        }
         let configuration = match self.phase() {
             Phase::Configuring => {
                 let mut replicas = vec![self
@@ -1658,6 +1730,7 @@ impl State {
             }
             Report::AddPrimaryReply(_)
             | Report::AddReplicaReply(_)
+            | Report::RemoveReplicaReply(_)
             | Report::DeleteReplicaReply(_) => {
                 if let Some(proposal) = self.lifecycle_completion(evidence)? {
                     decision = ObservationDecision::LifecycleCompletion(Box::new(proposal));
@@ -2242,6 +2315,7 @@ impl State {
             if let Some(repair) = proposal.repair {
                 self.identities[repair.node] = (repair.target.id, repair.target.instance);
                 self.repair = None;
+                self.idle_loss = None;
                 if let Some(loss) = proposal.predecessor_loss {
                     self.losses[repair.node] = None;
                     if self.retired_losses.len() == REPLAY_HISTORY {
@@ -2381,12 +2455,23 @@ impl State {
                 report,
                 Report::AddPrimaryReply(_)
                     | Report::AddReplicaReply(_)
+                    | Report::RemoveReplicaReply(_)
                     | Report::DeleteReplicaReply(_)
             ),
             "lifecycle completion requires a create, build or delete reply"
         );
         if self.completion_seen(evidence) {
             return Ok(None);
+        }
+        if let (Some(loss), Report::AddReplicaReply(reply)) = (&self.idle_loss, report) {
+            if node == self.primary
+                && reply.unit == self.configured.as_ref().context("missing survivors")?.unit
+                && reply.replica.node == loss.target.node
+                && reply.replica.id == loss.target.id
+                && reply.replica.instance == loss.target.instance
+            {
+                return Ok(None);
+            }
         }
         let pending = self
             .pending
@@ -2397,6 +2482,26 @@ impl State {
             "completion came from the wrong original channel"
         );
         let outcome = match (pending.operation, report) {
+            (Operation::RemoveIdle, Report::RemoveReplicaReply(reply)) => {
+                let loss = self.retiring_idle().context("missing failed Idle")?;
+                let mut expected = loss.target.clone();
+                expected.state = NativeReplicaState::Dropped;
+                if expected.replication_endpoint.is_empty() {
+                    expected
+                        .replication_endpoint
+                        .clone_from(&reply.replica.replication_endpoint);
+                }
+                ensure!(
+                    reply.error == 0
+                        && node == self.primary
+                        && reply.unit
+                            == self.configured.as_ref().context("missing survivors")?.unit
+                        && !expected.replication_endpoint.is_empty()
+                        && reply.replica == expected,
+                    "removal did not drop the exact opened repair Idle"
+                );
+                LifecycleCompletion::RemoveIdle
+            }
             (Operation::RepairBuild(target), Report::AddReplicaReply(reply)) => {
                 let repair = self.repair.as_ref().context("missing retained repair")?;
                 ensure!(
@@ -2512,6 +2617,12 @@ impl State {
                 "lifecycle completion differs from the current exact request"
             );
             match proposal.outcome {
+                LifecycleCompletion::RemoveIdle => {
+                    self.idle_loss
+                        .as_mut()
+                        .context("missing failed Idle")?
+                        .removed = true;
+                }
                 LifecycleCompletion::Primary(reply) => self.primary_reply = Some(*reply),
                 LifecycleCompletion::Build(reply) => self.builds.push(*reply),
                 LifecycleCompletion::RepairBuild(reply) => {
@@ -2987,6 +3098,86 @@ impl State {
         }
     }
 
+    fn retiring_idle(&self) -> Option<&IdleLoss> {
+        self.idle_loss.as_ref().filter(|loss| {
+            self.repair
+                .as_ref()
+                .is_some_and(|repair| repair.target.node == loss.target.node)
+        })
+    }
+
+    pub(crate) fn idle_permit_budget(&self) -> Option<Duration> {
+        if !self.config.retry_failed_idle || self.replacement().is_none() {
+            return None;
+        }
+        let start = self
+            .retiring_idle()
+            .map(|loss| loss.started)
+            .or_else(|| self.pending.as_ref().map(|p| p.started))
+            .unwrap_or(self.now);
+        Some(
+            Duration::from_millis(self.config.operation_timeout_ms)
+                .saturating_sub(self.now - start),
+        )
+    }
+
+    pub(crate) fn suspend_idle(&mut self) -> Result<()> {
+        if self.retiring_idle().is_some() {
+            return Ok(());
+        }
+        let pair = self.replacement().context("missing repair assignment")?;
+        let repair = self.repair.as_ref().context("missing repair")?;
+        ensure!(
+            self.config.retry_failed_idle
+                && self.idle_loss.is_none()
+                && pair.predecessor.placement.identity.instance == 1
+                && self.authority_projection().accepted.is_none()
+                && self.stopping_at.is_none()
+                && (self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| p.operation == Operation::RepairBuild(repair.node))
+                    || (self.pending.is_none() && repair.built.is_some())),
+            "only the first unadmitted repair build can be retired"
+        );
+        self.idle_loss = Some(IdleLoss {
+            original: pair.predecessor.clone(),
+            target: repair
+                .built
+                .as_ref()
+                .map_or(&repair.target, |reply| &reply.replica)
+                .clone(),
+            started: self.now,
+            termination: None,
+            removed: false,
+        });
+        self.pending = None;
+        Ok(())
+    }
+
+    fn retire_idle(&mut self, receipt: PairTermination) -> Result<()> {
+        let pair = self.replacement().context("missing repair assignment")?;
+        ensure!(
+            receipt.deployment == self.config.deployment
+                && receipt.partition == self.config.partition
+                && receipt.placement == pair.replacement
+                && receipt.configuration_epoch == pair.removal_epoch
+                && receipt.host_pid > 1
+                && receipt.application_pid > 1
+                && receipt.host_pid != receipt.application_pid,
+            "invalid failed Idle termination"
+        );
+        self.suspend_idle()?;
+        let loss = self.idle_loss.as_mut().context("missing failed Idle")?;
+        ensure!(
+            loss.termination.as_ref().is_none_or(|old| old == &receipt),
+            "changed Idle termination"
+        );
+        loss.termination = Some(receipt);
+        self.disconnected[self.repair.as_ref().unwrap().node] = true;
+        Ok(())
+    }
+
     /// Rebind one slot only after the exact two-survivor completion. The
     /// successor must still complete fresh NodeUp and empty inventory.
     pub fn begin_pair_repair(
@@ -3005,27 +3196,37 @@ impl State {
     ) -> Result<Option<usize>> {
         self.healthy()?;
         let ip = ip.unwrap_or(*predecessor.placement.address.ip());
-        if let Some(pair) = self.replacement() {
+        if let Some(pair) = self
+            .replacement()
+            .filter(|pair| pair.predecessor == predecessor)
+        {
             ensure!(
-                pair.predecessor == predecessor
-                    && pair.removal_epoch == removal_epoch
-                    && *pair.replacement.address.ip() == ip,
+                pair.removal_epoch == removal_epoch && *pair.replacement.address.ip() == ip,
                 "conflicting pair replacement request"
             );
             return Ok(None);
         }
         ensure!(
-            self.phase() == Phase::Degraded && self.pending.is_none(),
-            "pair replacement requires completed survivor removal"
+            self.pending.is_none(),
+            "pair replacement overlaps native work"
         );
-        let loss = self.pair_loss.as_ref().context("missing pair loss")?;
-        let node = loss.node;
+        let (node, termination) = if let Some(loss) = self.retiring_idle() {
+            ensure!(loss.removed, "missing native Idle removal");
+            (self.repair.as_ref().unwrap().node, &loss.termination)
+        } else {
+            ensure!(
+                self.phase() == Phase::Degraded,
+                "pair replacement requires completed survivor removal"
+            );
+            let loss = self.pair_loss.as_ref().context("missing pair loss")?;
+            (loss.node, &loss.termination)
+        };
         let completed = self
             .configured
             .as_ref()
             .context("missing survivor membership")?;
         ensure!(
-            loss.termination.as_ref() == Some(&predecessor)
+            termination.as_ref() == Some(&predecessor)
                 && self.disconnected[node]
                 && completed.unit.current.configuration == removal_epoch
                 && completed.replicas.0.len() == 2,
@@ -3038,23 +3239,17 @@ impl State {
             assignment.replacement.address != self.config.fm.address,
             "replacement collides with FM"
         );
-        let mut repair = self.fresh_repair(node)?;
-        repair.target.node = assignment
-            .replacement
-            .identity
-            .native()
-            .map_err(anyhow::Error::msg)?;
-        ensure!(
-            repair.target.id == assignment.replacement.replica_id
-                && repair.target.instance == assignment.replacement.replica_instance,
-            "repair identity mismatch"
-        );
+        let target = repair_target(&assignment.replacement, &self.initial.service)?;
         self.config.nodes[node] = assignment.replacement.clone();
-        repair.predecessor = RepairPredecessor::Terminated {
-            assignment: Box::new(assignment),
-            started: self.now,
-        };
-        self.repair = Some(repair);
+        self.repair = Some(Repair {
+            node,
+            target,
+            built: None,
+            predecessor: RepairPredecessor::Terminated {
+                assignment: Box::new(assignment),
+                started: self.now,
+            },
+        });
         self.pair_loss = None;
         self.disconnected[node] = false;
         self.node_up[node] = None;
@@ -3181,6 +3376,18 @@ impl State {
         ensure!(node < 3, "foreign disconnected node");
         if !self.deleted[node] {
             if self.lifetime == crate::Lifetime::DisposablePair {
+                if self.config.retry_failed_idle
+                    && self
+                        .replacement()
+                        .is_some_and(|p| p.replacement == self.config.nodes[node])
+                {
+                    if let Err(error) = self.suspend_idle() {
+                        self.fail(format!("pair {node} channel lost: {error:#}"));
+                        return Err(error);
+                    }
+                    self.disconnected[node] = true;
+                    return Ok(());
+                }
                 if let Err(error) = self.suspect_pair(node) {
                     self.fail(format!("pair {node} channel lost: {error:#}"));
                     return Err(error);

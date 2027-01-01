@@ -116,6 +116,21 @@ deadline. The failed Pod, its finalizer and its mounted ConfigMap must be
 retained. This is a refusal, not a second repair or a normal
 teardown. The owned cluster's deletion removes the blocked namespace.
 
+## Retry a failed Idle
+
+Run `retry_failed_idle` to exercise the opt-in with the original Primary
+and after Primary failover. Each test starts with a fresh logical set
+using `retryFailedIdle: true`. Kill the first replacement during provider
+copy, with its successful build reply awaiting FM acceptance, or after
+the build was accepted but before the `admitRepair` write. The latter
+two barriers are compiled only into the `kind-faults` operator image.
+
+The driver checks that the two voters and removal epoch stay fixed, the
+client Service stays disabled during retirement, and a different Pod and
+ConfigMap are bound to instance 3. After admission, read the acknowledged
+value and write through the Service. Crash the Primary to promote the new
+replica, verify another write, and require normal finalizer-driven cleanup.
+
 ## Healthy FM restart
 
 ```sh

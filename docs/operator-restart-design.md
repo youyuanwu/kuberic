@@ -885,7 +885,7 @@ explicit recovery gates rather than adopting fube's local FM manager.
 
 The [current fube pin](replica-manager/fube-node-compatibility.md) includes
 [failed repair Idle retirement](replica-manager/failed-idle-retirement.md)
-without enabling a second allocation in Kuberic.
+with a second allocation only under `retryFailedIdle` and the original live FM.
 It includes [logical FM recovery after peer exit](replica-manager/fm-handover.md)
 as a separate, opt-in profile. Kuberic still uses the configured profile,
 which retains the authority extension in section 5.1 and provides

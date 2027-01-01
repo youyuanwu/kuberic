@@ -13,7 +13,7 @@ use anyhow::{bail, ensure, Context, Result};
 use kube::{CustomResourceExt, ResourceExt};
 use serde_json::{json, Value};
 
-use crate::{driver::Barrier, CatchupCut, ConfigurationCut, PeerCut, Scenario};
+use crate::{driver::Barrier, CatchupCut, ConfigurationCut, IdleCut, PeerCut, Scenario};
 
 #[derive(Clone, Debug)]
 pub struct Cluster {
@@ -565,23 +565,62 @@ impl Cluster {
                     let logs = self.kubectl(&["-n", namespace, "logs", "job/driver"])?;
                     for line in logs.lines().filter(|line| line.starts_with('{')) {
                         let event: Value = serde_json::from_str(line)?;
-                        if scenario == Scenario::ReplacementLoss
-                            && event["event"] == "idle_bound"
+                        if matches!(
+                            scenario,
+                            Scenario::ReplacementLoss | Scenario::RetryIdle { .. }
+                        ) && event["event"] == "idle_bound"
                             && idle_crash.is_none()
                         {
                             let cohort: kuberic_operator::FrozenCohort =
                                 serde_json::from_value(event["cohort"].clone())?;
-                            let report = self.copy_barrier(namespace, &cohort, 1, false, false)?;
-                            if report["held"] != true {
-                                continue;
-                            }
-                            check_copy_build(&cohort, &report, CopyStage::Held)?;
-                            self.original_pod(namespace, &cohort, 0)?;
+                            let victim = usize::from(!scenario.secondary_first());
+                            let primary = 1 - victim;
+                            let copy = matches!(
+                                scenario,
+                                Scenario::ReplacementLoss
+                                    | Scenario::RetryIdle {
+                                        cut: IdleCut::Copy,
+                                        ..
+                                    }
+                            );
+                            let status = if copy {
+                                let report =
+                                    self.copy_barrier(namespace, &cohort, primary, false, false)?;
+                                let target = cohort.fm_config()?.nodes[victim].replica_id;
+                                // The provider marker may precede the Node's
+                                // first snapshot of the matching remote build.
+                                if report["held"] != true
+                                    || !report["status"]["remote_builds"].as_array().is_some_and(
+                                        |builds| builds.iter().any(|b| b["replica_id"] == target),
+                                    )
+                                {
+                                    continue;
+                                }
+                                check_copy_build(&cohort, &report, CopyStage::Held)?;
+                                report["status"].clone()
+                            } else {
+                                let Scenario::RetryIdle { cut, .. } = scenario else {
+                                    unreachable!()
+                                };
+                                let logs = self.kubectl(&[
+                                    "-n",
+                                    namespace,
+                                    "logs",
+                                    "deployment/kuberic-operator",
+                                ])?;
+                                if !logs
+                                    .contains(&format!("holding repair Idle: {}", cut.argument()))
+                                {
+                                    continue;
+                                }
+                                self.inspect_survivor(namespace, &cohort, primary)?
+                            };
+                            self.original_pod(namespace, &cohort, victim)?;
                             let crash: Value = serde_json::from_str(&self.kubectl(&[
                                 "-n",
                                 namespace,
                                 "exec",
-                                &cohort.allocation.nodes[0].pod_name,
+                                &cohort.allocation.nodes[victim].pod_name,
                                 "-c",
                                 "node",
                                 "--",
@@ -590,37 +629,42 @@ impl Cluster {
                                 "--cohort",
                                 &serde_json::to_string(&cohort)?,
                                 "--node-index",
-                                "0",
+                                &victim.to_string(),
                             ])?)?;
                             ensure!(
                                 crash["event"] == "idle_host_crashed"
                                     && crash["host_fault"] == true
                                     && crash["set_uid"] == cohort.allocation.resource_uid
-                                    && crash["pod_uid"] == cohort.bindings[0].pod_uid,
+                                    && crash["pod_uid"] == cohort.bindings[victim].pod_uid,
                                 "missed the bound replacement: {crash}"
                             );
                             // Do not turn the injected Idle loss into a second
                             // failure by timing out the Primary's copy callback.
                             let until = Instant::now() + Duration::from_secs(5);
-                            loop {
-                                let current =
-                                    self.copy_barrier(namespace, &cohort, 1, false, false)?;
-                                if current["retired"] == "cancelled" {
-                                    break;
+                            if copy {
+                                loop {
+                                    let current = self
+                                        .copy_barrier(namespace, &cohort, primary, false, false)?;
+                                    if current["retired"] == "cancelled" {
+                                        break;
+                                    }
+                                    if scenario == Scenario::ReplacementLoss
+                                        && current["status"]["fm_connected"] == false
+                                    {
+                                        self.copy_barrier(
+                                            namespace, &cohort, primary, false, true,
+                                        )?;
+                                        break;
+                                    }
+                                    ensure!(
+                                        Instant::now() < until,
+                                        "copy did not retire after Idle loss: {current}"
+                                    );
+                                    std::thread::sleep(Duration::from_millis(20));
                                 }
-                                if current["status"]["fm_connected"] == false {
-                                    self.copy_barrier(namespace, &cohort, 1, false, true)?;
-                                    break;
-                                }
-                                ensure!(
-                                    Instant::now() < until,
-                                    "FM did not close after Idle loss: {current}"
-                                );
-                                std::thread::sleep(Duration::from_millis(20));
                             }
                             copy_released = true;
-                            idle_crash =
-                                Some((cohort, crash, report["status"]["application_pid"].clone()));
+                            idle_crash = Some((cohort, crash, status["application_pid"].clone()));
                         } else if event["event"] == "activation_bound" && !copy_released {
                             let (fresh, primary) =
                                 scenario.held_copy_slots().context("unexpected held copy")?;
@@ -1190,6 +1234,7 @@ impl Cluster {
                     Scenario::ActiveCopyFmRestart
                         | Scenario::LostBuildReplyFmRestart
                         | Scenario::ReplacementLoss
+                        | Scenario::RetryIdle { .. }
                 ) && !copy_released)
                     || ((scenario.held_copy_slots().is_some()
                         || scenario.lost_configuration().is_some())
@@ -1207,6 +1252,9 @@ impl Cluster {
             .filter(|line| line.starts_with('{'))
             .map(serde_json::from_str)
             .collect::<std::result::Result<_, _>>()?;
+        if matches!(scenario, Scenario::RetryIdle { .. }) {
+            ensure!(idle_crash.is_some(), "missing replacement crash");
+        }
         if scenario == Scenario::ReplacementLoss {
             let (cohort, crash, primary_pid) = idle_crash.context("missing Idle crash")?;
             let encoded = serde_json::to_value(&cohort)?;
@@ -2339,7 +2387,16 @@ impl Cluster {
             "fault request changed original Serving authority"
         );
         self.original_pod(namespace, &cohort, index)?;
-        if scenario == Scenario::CopyHeldSecondaryRepair && event["cycle"] == 0 {
+        if matches!(
+            scenario,
+            Scenario::RetryIdle {
+                cut: IdleCut::Copy,
+                ..
+            }
+        ) && event["cycle"] == 0
+        {
+            self.copy_barrier(namespace, &cohort, 1 - index, true, false)?;
+        } else if scenario == Scenario::CopyHeldSecondaryRepair && event["cycle"] == 0 {
             self.copy_barrier(namespace, &cohort, index, true, false)?;
         } else if let Some((_, primary)) =
             scenario.held_copy_slots().filter(|_| event["cycle"] == 0)
@@ -2933,6 +2990,13 @@ fn scenario_resources(
         Scenario::PrimaryAppFailover => vec!["run", "--primary-app-failover"],
         Scenario::DisposablePairs => vec!["run", "--disposable-pairs"],
         Scenario::ReplacementLoss => vec!["run", "--disposable-pairs", "--replacement-loss"],
+        Scenario::RetryIdle { cut, promoted } => {
+            let mut args = vec!["run", "--disposable-pairs", "--retry-idle", cut.argument()];
+            if promoted {
+                args.push("--promoted-idle");
+            }
+            args
+        }
         Scenario::HealthyFmRestart => vec!["run", "--disposable-pairs", "--healthy-fm-restart"],
         Scenario::RemovedSecondaryFmRestart => {
             vec!["run", "--disposable-pairs", "--after-secondary-removal"]
@@ -3133,6 +3197,12 @@ fn scenario_resources(
                 .iter_mut()
                 .find(|item| item["kind"] == "Deployment")
                 .context("missing operator")?;
+            if let Scenario::RetryIdle { cut, .. } = scenario {
+                deployment["spec"]["template"]["spec"]["containers"][0]["env"]
+                    .as_array_mut()
+                    .context("operator environment")?
+                    .push(json!({"name":"KUBERIC_TEST_IDLE_HOLD","value":cut.argument()}));
+            }
             deployment["spec"]["template"]["spec"]["containers"][0]["args"] = if scenario
                 .activation_slots()
                 .is_some()
@@ -3396,7 +3466,10 @@ fn build(manifest: &str, targets: &[(&str, &str)]) -> Result<BTreeMap<String, Pa
         .stderr(Stdio::inherit());
     let mut packages = std::collections::BTreeSet::new();
     if manifest == "Cargo.toml" {
-        command.args(["--features", "kuberic-node/kind-faults"]);
+        command.args([
+            "--features",
+            "kuberic-node/kind-faults,kuberic-operator/kind-faults",
+        ]);
     }
     for (package, _) in targets {
         if packages.insert(*package) {

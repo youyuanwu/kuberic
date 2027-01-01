@@ -32,6 +32,7 @@ pub fn spec(package: String, client_port: u16) -> KubericSetSpec {
     KubericSetSpec {
         disposable_pairs: false,
         logical_fm: false,
+        retry_failed_idle: false,
         replicas: 3,
         image: "sample:local".into(),
         package_path: package,
@@ -269,6 +270,35 @@ impl ScriptedFm {
 
 #[async_trait]
 impl FmApi for ScriptedFm {
+    async fn pair_event(&self, cohort: &FrozenCohort, event: kuberic_fm::PairEvent) -> Result<()> {
+        let mut session = self.session.lock().await;
+        let session = session.as_mut().unwrap();
+        assert_eq!(cohort, &session.cohort);
+        assert!(session.pending.is_none());
+        session.serial += 1;
+        session.pending = Some(session.state.propose_native_pair(
+            session.serial,
+            event,
+            session.now,
+        )?);
+        Ok(())
+    }
+
+    async fn bind_pair(
+        &self,
+        cohort: &FrozenCohort,
+        assignment: &kuberic_fm::PairReplacement,
+    ) -> Result<()> {
+        let mut session = self.session.lock().await;
+        let session = session.as_mut().unwrap();
+        assert_eq!(
+            session.state.status().pair_replacement.as_ref(),
+            Some(assignment)
+        );
+        session.cohort = cohort.clone();
+        Ok(())
+    }
+
     async fn owner_scope(
         &self,
         uid: &str,

@@ -48,6 +48,16 @@ the allocation, including for replacement Pods. It cannot be changed on
 a running set. It does not enable takeover by itself: also enable the
 healthy restart flag and the applicable repair restart flag below.
 
+To allow one more fresh allocation when the first repair Idle exits before
+admission, also set `spec.retryFailedIdle: true` at creation. This requires
+both fields above and the original live operator. It selects version 3 of
+the parent authority, not a different Pod storage mode. The operator
+withdraws routing until the new Idle has copied and joined the voters.
+It needs both a verified container exit and the Primary's successful
+[`RemoveReplicaReply`](../docs/replica-manager/failed-idle-retirement.md).
+It cannot adopt a blocked set, undo an accepted admission, or retry a
+second failed Idle.
+
 Fube owns the FM connection and keeps eligible peer work running while
 the operator is absent. Before changing generation, the successor waits
 for every required Node's [inventory readiness](../docs/replica-manager/fm-handover.md#configured-recovery-barrier).
@@ -158,7 +168,7 @@ when the first replacement has completed native copy but the operator
 exited before committing `admitRepair`. The two voters and the bound Idle
 must still be running. Neither removal nor admission restart flags are needed.
 
-If the bound Idle exits before `admitRepair`, both FM profiles block instead.
+If the bound Idle exits before `admitRepair`, both FM profiles block by default.
 `status.failedReplacement` records a [verified physical exit](../docs/replica-manager/reconfiguration.md#replacement-loss-during-copy)
 separately from `status.pairRetirement`. A disconnect alone leaves this field
 absent. Neither a restart nor another allocation is authorized by the record.

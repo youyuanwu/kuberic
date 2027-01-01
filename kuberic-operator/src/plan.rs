@@ -922,7 +922,7 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
         report.status.completed_configuration.as_ref() == authority.projection().completed.as_ref(),
         "native completed membership has no matched committed authority"
     );
-    let publish = serving && !deleting;
+    let publish = serving && !deleting && status.failed_replacement.is_none();
     let primary = report.primary_index()?;
     let selector = if publish {
         BTreeMap::from([
@@ -971,7 +971,27 @@ pub(crate) fn native_work_plan(observation: &Observation) -> Result<Option<Plan>
         "original native work owner is unavailable"
     );
     let authority = AuthorityView::new(&observation.set)?;
-    if let Some(mut status) = authority.native_status(proposal)? {
+    #[cfg(feature = "kind-faults")]
+    if observation.set.spec.retry_failed_idle
+        && observation.pair_exit.is_none()
+        && proposal.supersedable_idle_work()
+        && proposal.before().repair.as_ref().is_some_and(|r| {
+            r.idle_removed.is_none() && r.predecessor.configuration_epoch == 0x1_0000_0002
+        })
+    {
+        let stage = if proposal.is_observation() {
+            "queued"
+        } else {
+            "ready"
+        };
+        if std::env::var("KUBERIC_TEST_IDLE_HOLD").as_deref() == Ok(stage)
+            && (proposal.is_observation() || proposal.after().accepted.is_some())
+        {
+            eprintln!("holding repair Idle: {stage}");
+            return Ok(Some(Plan::Wait));
+        }
+    }
+    if let Some(mut status) = authority.native_status(proposal, observation)? {
         if let Some(removed) = proposal.loss_replay() {
             let exit = observation
                 .pair_exit

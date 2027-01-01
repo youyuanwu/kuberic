@@ -142,9 +142,11 @@ in the current fixed-Node profile or evidence that an RA store is required.
 - [x] **Native failed Idle retirement:** [fube R12](failed-idle-retirement.md#fube-r12)
   covers both Primary histories and three pre-admission failure points,
   with scripted FM acceptance of the removal.
-- [ ] **Second fresh allocation before admission:** implement Kuberic's
-  [removal and allocation decisions](failed-idle-retirement.md#kuberic-follow-up-after-upstream-qualification)
-  and qualify them in KinD before enabling recovery.
+- [x] **Second fresh allocation before admission:** the
+  [controller test](../../kuberic-tests/tests/operator.rs) injects conflicts
+  and lost status responses at retirement, removal, allocation and binding.
+  [KinD](../../kuberic-kind-tests/README.md#retry-a-failed-idle) exercises all
+  three failure points on both Primary histories with `retryFailedIdle`.
 - [x] **Healthy FM restart:** the [KinD restart journeys](../../kuberic-kind-tests/README.md#healthy-fm-restart)
   restart once after initial admission, first Primary repair or first
   Secondary repair. They preserve all three current replicas, the Primary

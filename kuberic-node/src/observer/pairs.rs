@@ -84,6 +84,7 @@ fn revalidate(expected: &KubericSetStatus, set: KubericSet) -> Result<()> {
             && current.bindings == expected.bindings
             && current.native_authority == expected.native_authority
             && current.pair_retirement == expected.pair_retirement
+            && current.failed_replacement == expected.failed_replacement
             && current.primary_node_id == expected.primary_node_id
             && current.target_primary_node_id == expected.target_primary_node_id
             && current.configuration_epoch == expected.configuration_epoch
@@ -113,7 +114,13 @@ fn checked(
     validate_authority(set)?;
     let status = set.status.as_ref().context("missing pair status")?;
     ensure!(
-        status.failed_replacement.is_none(),
+        status.failed_replacement.as_ref().is_none_or(|failed| {
+            failed.vacated
+                && status
+                    .bindings
+                    .as_ref()
+                    .is_some_and(|bindings| !bindings.contains(&failed.binding))
+        }),
         "failed Idle cannot authorize pair launch or peer replacement"
     );
     let cohort = status.cohort().context("missing pair bindings")?;
@@ -148,9 +155,11 @@ fn peer_update(
         .position(|n| n.node_id == retirement.node_id)
         .context("unknown replaced peer")?;
     ensure!(
-        retirement.vacated
-            && previous.bindings[slot] == retirement.predecessor
-            && current.bindings[slot] != retirement.predecessor
+        set.status
+            .as_ref()
+            .and_then(KubericSetStatus::vacated_binding)
+            == Some(&previous.bindings[slot])
+            && current.bindings[slot] != previous.bindings[slot]
             && (0..3).all(|i| i == slot || current.bindings[i] == previous.bindings[i]),
         "peer update changed the predecessor or a survivor"
     );
@@ -570,6 +579,7 @@ mod tests {
         let authority = status.native_authority.as_mut().unwrap();
         authority.members.remove("1");
         authority.repair = Some(kuberic_api::NativeRepairIntent {
+            idle_removed: None,
             node_id: "1".into(),
             predecessor: kuberic_api::NativePredecessor {
                 replica_id: 10,
@@ -601,6 +611,7 @@ mod tests {
         status.service_endpoint = None;
         let cohort = status.cohort().unwrap();
         status.failed_replacement = Some(Box::new(kuberic_api::FailedReplacement {
+            vacated: false,
             binding: cohort.bindings[0].clone(),
             removal_epoch: status.configuration_epoch.unwrap(),
             container_id: "idle-container".into(),

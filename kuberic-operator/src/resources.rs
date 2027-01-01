@@ -82,16 +82,17 @@ fn node_metadata(
     name: &str,
 ) -> Result<ObjectMeta> {
     let mut metadata = metadata(set, allocation, name)?;
-    if let Some(retired) = set
-        .status
-        .as_ref()
-        .and_then(|status| status.pair_retirement.as_ref())
-    {
-        if retired.vacated && allocation.nodes[node].node_id == retired.node_id {
+    if let Some(status) = &set.status {
+        if let Some(previous) = status.vacated_binding().filter(|_| {
+            status
+                .pair_retirement
+                .as_ref()
+                .is_some_and(|r| allocation.nodes[node].node_id == r.node_id)
+        }) {
             metadata
                 .annotations
                 .get_or_insert_default()
-                .insert(REPLACES.into(), retired.predecessor.pod_uid.clone());
+                .insert(REPLACES.into(), previous.pod_uid.clone());
         }
     }
     Ok(metadata)
@@ -109,11 +110,7 @@ pub(crate) fn config_map_name(set: &KubericSet, node: usize, base: &str) -> Resu
     let Some(pair) = &binding.pair else {
         return Ok(base.into());
     };
-    let instance = if status
-        .pair_retirement
-        .as_ref()
-        .is_some_and(|r| r.vacated && r.predecessor == *binding)
-    {
+    let instance = if status.vacated_binding() == Some(binding) {
         pair.node_instance
             .checked_add(1)
             .context("Node instance exhausted")?

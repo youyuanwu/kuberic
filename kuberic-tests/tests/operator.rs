@@ -269,6 +269,185 @@ async fn deployed_process_backend_cannot_enable_local_pair_recovery() {
 }
 
 #[tokio::test]
+async fn failed_idle_retry_requires_logical_fm_before_allocation() {
+    let fixture = Fixture::new().await;
+    let mut set = fixture.set().await;
+    set.spec.disposable_pairs = true;
+    set.spec.retry_failed_idle = true;
+    Api::<KubericSet>::namespaced(fixture.client.clone(), NAMESPACE)
+        .replace(NAME, &PostParams::default(), &set)
+        .await
+        .unwrap();
+    let outcome = fixture.controller.reconcile(NAME).await.unwrap();
+    assert!(outcome
+        .blocked
+        .unwrap()
+        .contains("retryFailedIdle requires logical FM"));
+    assert!(fixture.fm.allocation().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn idle_removal_and_reallocation_wait_for_exact_parent_cas() {
+    Box::pin(idle_retirement_with_status_retries()).await;
+}
+
+async fn idle_retirement_with_status_retries() {
+    use fube_ra::protocol::*;
+    use kuberic_operator::{evaluate, PairExit, Plan};
+
+    let fixture = Fixture::new().await;
+    let sets = Api::<KubericSet>::namespaced(fixture.client.clone(), NAMESPACE);
+    let pods = Api::<Pod>::namespaced(fixture.client.clone(), NAMESPACE);
+    let mut set = fixture.set().await;
+    set.spec.disposable_pairs = true;
+    set.spec.logical_fm = true;
+    set.spec.retry_failed_idle = true;
+    sets.replace(NAME, &PostParams::default(), &set)
+        .await
+        .unwrap();
+    fixture.serving().await;
+    let exit = |cohort: &kuberic_operator::FrozenCohort, id: &str| PairExit {
+        pod_uid: cohort.bindings[0].pod_uid.clone(),
+        placement: cohort.fm_config().unwrap().nodes[0].clone(),
+        container_id: Some(id.into()),
+        host_pid: 42,
+        application_pid: 43,
+    };
+    let original = fixture.set().await.status.unwrap().cohort().unwrap();
+    *fixture.processes.exit.lock().await = Some(exit(&original, "original"));
+    let loss = fixture.command().await;
+    fixture.fm.complete(&loss).await;
+    fixture.drive().await;
+    let name = &original.allocation.nodes[0].pod_name;
+    fixture
+        .api
+        .finalize(NAMESPACE, Kind::Pod, name, &original.bindings[0].pod_uid);
+    fixture.drive().await;
+    let pod = pods.get(name).await.unwrap();
+    support::publish_ip(&fixture.client, &pod, "127.0.0.5", true).await;
+    fixture.drive().await;
+    let idle = fixture.set().await.status.unwrap().cohort().unwrap();
+    let config = idle.fm_config().unwrap();
+    fixture
+        .deliver(0, &kuberic_tests::fm::node_up(&config, 0))
+        .await;
+    let inventory = replica_up_message(
+        &ReplicaUp {
+            last: true,
+            ..Default::default()
+        },
+        Owner::Fm,
+    )
+    .unwrap();
+    fixture.deliver(0, &inventory).await;
+    let build = fixture.command().await;
+    fixture.fm.disconnect(0).await;
+    fixture.drive().await;
+    let proof = exit(&idle, "idle");
+    *fixture.processes.exit.lock().await = Some(proof.clone());
+    fixture.drive().await;
+    assert_eq!(fixture.fm.queued_commands().await, 0);
+    let mut pod = pods.get(name).await.unwrap();
+    assert_eq!(pod.uid().as_ref(), Some(&proof.pod_uid));
+    let status = pod.status.as_mut().unwrap();
+    status.phase = Some("Failed".into());
+    status.container_statuses = Some(vec![ContainerStatus {
+        name: "node".into(),
+        container_id: proof.container_id.clone(),
+        state: Some(ContainerState {
+            terminated: Some(ContainerStateTerminated {
+                container_id: proof.container_id,
+                exit_code: 1,
+                finished_at: Some(serde_json::from_str("\"2026-01-01T00:00:00Z\"").unwrap()),
+                message: Some(serde_json::json!({
+                    "resource_uid": idle.allocation.resource_uid, "deployment": idle.allocation.deployment,
+                    "pod_uid": proof.pod_uid, "placement": proof.placement,
+                    "host_pid": proof.host_pid, "application_pid": proof.application_pid
+                }).to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }]);
+    pods.replace_status(name, &PostParams::default(), &pod)
+        .await
+        .unwrap();
+    let commit = |expected: &Pod| {
+        let expected_uid = expected.uid();
+        let fixture = &fixture;
+        let pods = &pods;
+        Box::pin(async move {
+            let observed = fixture.controller.observe(NAME).await.unwrap();
+            let plan = evaluate(&observed, &support::settings());
+            assert!(matches!(plan, Plan::Status(_)), "{plan:?}");
+            let before = fixture.fm.accepted_authority().await;
+            fixture.api.conflict_next(Kind::Set, true);
+            assert!(fixture.controller.apply(&observed, plan).await.is_err());
+            assert_eq!(fixture.set().await.status, observed.set.status);
+            fixture.api.lose_next_response(Kind::Set, true);
+            assert!(fixture.controller.reconcile(NAME).await.unwrap().changed);
+            assert_eq!(fixture.fm.accepted_authority().await, before);
+            assert_eq!(fixture.fm.queued_commands().await, 0);
+            assert_eq!(pods.get(name).await.unwrap().uid(), expected_uid);
+        })
+    };
+    let step = || Box::pin(fixture.controller.reconcile(NAME));
+    step().await.unwrap();
+    commit(&pod).await;
+    let remove = fixture.command().await;
+    let mut deleting = fixture.controller.observe(NAME).await.unwrap();
+    deleting.set.metadata.deletion_timestamp =
+        Some(serde_json::from_str("\"2026-01-01T00:00:00Z\"").unwrap());
+    assert!(matches!(
+        evaluate(&deleting, &support::settings()),
+        Plan::Blocked(_)
+    ));
+    assert_eq!(
+        decode_remove_replica(&remove.message).unwrap().0,
+        decode_add_replica(&build.message).unwrap().0
+    );
+    let mut dropped = decode_add_replica_reply(&kuberic_tests::fm::completion(&build.message))
+        .unwrap()
+        .0;
+    dropped.replica.state = NativeReplicaState::Dropped;
+    fixture
+        .fm
+        .deliver(
+            remove.node,
+            &remove_replica_reply_message(&dropped, Owner::Fm).unwrap(),
+        )
+        .await;
+    commit(&pod).await;
+    fixture.drive().await;
+    fixture
+        .api
+        .finalize(NAMESPACE, Kind::Pod, name, &idle.bindings[0].pod_uid);
+    fixture.drive().await;
+    let third = pods.get(name).await.unwrap();
+    assert_ne!(third.uid(), pod.uid());
+    support::publish_ip(&fixture.client, &third, "127.0.0.6", true).await;
+    step().await.unwrap();
+    commit(&third).await;
+    step().await.unwrap();
+    commit(&third).await;
+    fixture.drive().await;
+    let status = fixture.set().await.status.unwrap();
+    assert_eq!(
+        status.cohort().unwrap().fm_config().unwrap().nodes[0]
+            .identity
+            .instance,
+        3
+    );
+    assert_eq!(status.failed_replacement.unwrap().binding, idle.bindings[0]);
+    assert_eq!(
+        status.pair_retirement.unwrap().predecessor,
+        original.bindings[0]
+    );
+    fixture.api.check();
+}
+
+#[tokio::test]
 async fn disposable_pair_requires_matching_running_container_and_abnormal_report() {
     let fixture = Fixture::new().await;
     fixture.serving().await;

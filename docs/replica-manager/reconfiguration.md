@@ -378,7 +378,7 @@ either survivor's state on that basis.
 After the original Secondary is removed, its bound replacement is an
 Idle, not a third voter. If its control link fails during copy, the FM
 cannot treat that as another loss from a stable three-member configuration.
-It retains the two-member result and the assignment and reports control
+By default it retains the two-member result and the assignment and reports control
 uncertainty. A disconnect is not proof of physical exit.
 
 The operator blocks and withdraws routing without waiting for the kubelet.
@@ -392,10 +392,10 @@ An accepted `admitRepair` is a different cut and cannot acquire this record.
 The [KinD cases](../../kuberic-kind-tests/README.md#replacement-loss-during-copy)
 keep the original FM owner and interrupt copy before `admitRepair`.
 
-**No further allocation today.** Physical exit does not prove that the
-Primary retired its remote Idle. [fube R12](failed-idle-retirement.md#fube-r12)
-handles a fresh Add after retirement for both Primary histories. Kuberic
-still needs to accept native removal and separately authorize A.3.
+**Opt-in retry.** Physical exit does not prove that the Primary retired
+its remote Idle. With [`retryFailedIdle`](failed-idle-retirement.md),
+the original logical FM instead suspends admission, verifies exit,
+accepts native removal and separately authorizes A.3.
 Neither A.2's loss nor A.3's build changes the two voters or their epoch.
 
 ### Completed build before admission

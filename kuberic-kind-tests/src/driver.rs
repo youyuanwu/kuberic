@@ -375,7 +375,9 @@ pub fn copy_barrier(
         let original = cohort.fm_config()?.primary_index()?;
         // Arm the future winner before the original Primary exits. On every
         // subsequent observation it must have completed that failover.
-        let promoted = activation && node_index == 0 && original == 1;
+        let promoted = (activation || cohort.allocation.spec.retry_failed_idle)
+            && node_index == 0
+            && original == 1;
         ensure!(
             if promoted && hold {
                 status["replica_role"] == 3 && status["primary_swap_stage"].is_null()
@@ -436,11 +438,18 @@ pub fn copy_barrier(
                 }));
             }
         }
+        let retirement = std::fs::read_to_string(&retired).ok();
+        if cohort.allocation.spec.retry_failed_idle
+            && gate.exists()
+            && retirement.as_deref() == Some("cancelled")
+        {
+            std::fs::remove_file(&gate)?;
+        }
         return Ok(serde_json::json!({
             "event": "copy_barrier", "set_uid": cohort.allocation.resource_uid,
             "pod_uid": cohort.bindings[node_index].pod_uid, "node_index": node_index,
             "held": held.exists() && !retired.exists(), "status": status,
-            "retired": std::fs::read_to_string(&retired).ok(),
+            "retired": retirement,
             "armed": gate.exists() && !held.exists() && !retired.exists() && !released.exists(),
         }));
     }

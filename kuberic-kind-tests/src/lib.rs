@@ -7,6 +7,23 @@ pub mod driver;
 pub mod host;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum IdleCut {
+    Copy,
+    Queued,
+    Ready,
+}
+
+impl IdleCut {
+    fn argument(self) -> &'static str {
+        match self {
+            Self::Copy => "copy",
+            Self::Queued => "queued",
+            Self::Ready => "ready",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum PeerCut {
     Election,
     Deactivation,
@@ -85,6 +102,7 @@ pub enum Scenario {
     PrimaryAppFailover,
     DisposablePairs,
     ReplacementLoss,
+    RetryIdle { cut: IdleCut, promoted: bool },
     HealthyFmRestart,
     RepairedFmRestart,
     SecondaryRepairedFmRestart,
@@ -231,6 +249,10 @@ impl Scenario {
             || matches!(
                 self,
                 Self::SecondaryRepairedFmRestart
+                    | Self::RetryIdle {
+                        promoted: false,
+                        ..
+                    }
                     | Self::ReplacementLoss
                     | Self::RemovedSecondaryFmRestart
                     | Self::PendingRemovalFmRestart
@@ -250,7 +272,10 @@ impl Scenario {
     }
 
     fn disposable_pairs(self) -> bool {
-        matches!(self, Self::DisposablePairs | Self::ReplacementLoss) || self.restarts_fm()
+        matches!(
+            self,
+            Self::DisposablePairs | Self::ReplacementLoss | Self::RetryIdle { .. }
+        ) || self.restarts_fm()
     }
 
     pub fn name(self) -> &'static str {
@@ -262,6 +287,7 @@ impl Scenario {
             Self::PrimaryAppFailover => "primary-app-failover",
             Self::DisposablePairs => "disposable-pairs",
             Self::ReplacementLoss => "replacement-loss",
+            Self::RetryIdle { .. } => "retry-idle",
             Self::HealthyFmRestart => "healthy-fm-restart",
             Self::RepairedFmRestart => "repaired-fm-restart",
             Self::SecondaryRepairedFmRestart => "secondary-repaired-fm-restart",

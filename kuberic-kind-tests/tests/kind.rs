@@ -1,6 +1,33 @@
 #![cfg(target_os = "linux")]
 
-use kuberic_kind_tests::{host::Cluster, CatchupCut, ConfigurationCut, PeerCut, Scenario};
+use kuberic_kind_tests::{host::Cluster, CatchupCut, ConfigurationCut, IdleCut, PeerCut, Scenario};
+
+fn retry_idle(cut: IdleCut) {
+    let cluster = Cluster::from_env().unwrap();
+    for promoted in [false, true] {
+        cluster
+            .logical_scenario(Scenario::RetryIdle { cut, promoted })
+            .unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn retry_failed_idle_during_copy() {
+    retry_idle(IdleCut::Copy);
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn retry_failed_idle_with_queued_reply() {
+    retry_idle(IdleCut::Queued);
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn retry_failed_idle_before_admission() {
+    retry_idle(IdleCut::Ready);
+}
 
 #[test]
 #[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]

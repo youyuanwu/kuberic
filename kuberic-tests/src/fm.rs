@@ -86,6 +86,7 @@ async fn forwarded_listener_at(
 pub fn config() -> Config {
     Config {
         schema_version: 1,
+        retry_failed_idle: false,
         deployment: "11111111-1111-4111-8111-111111111111".into(),
         fm: Fm {
             identity: Identity {

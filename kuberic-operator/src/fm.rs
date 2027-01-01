@@ -280,6 +280,21 @@ impl FmApi for ProcessFm {
                 && session.failure.is_none(),
             "foreign pair session"
         );
+        // Work can reach the permit barrier after the event was queued but
+        // before the FM reads it. Release that barrier even on a requeue.
+        if matches!(event, kuberic_fm::PairEvent::RetireIdle { .. })
+            && session
+                .pending_native
+                .as_ref()
+                .is_some_and(|work| work.proposal.supersedable_idle_work())
+        {
+            session
+                .pending_native
+                .take()
+                .unwrap()
+                .suspend_idle()
+                .await?;
+        }
         if session.queued.as_ref() == Some(&event) {
             return Ok(());
         }

@@ -582,6 +582,7 @@ mod tests {
             );
         }
         native.repair = Some(crate::NativeRepairIntent {
+            idle_removed: None,
             node_id: retired.node_id.clone(),
             predecessor: crate::NativePredecessor {
                 replica_id: cohort.allocation.nodes[victim].replica_id,
@@ -630,6 +631,81 @@ mod tests {
     }
 
     #[test]
+    fn second_binding_requires_the_first_idle_exit_removal_and_vacancy() {
+        for victim in [0, 1] {
+            let mut set = bound_replacement(victim);
+            set.spec.logical_fm = true;
+            set.spec.retry_failed_idle = true;
+            let status = set.status.as_mut().unwrap();
+            status.allocation.as_mut().unwrap().spec = set.spec.clone();
+            let native = status.native_authority.as_mut().unwrap();
+            native.schema_version = 3;
+            native.repair.as_mut().unwrap().idle_removed = Some(false);
+            status.failed_replacement = Some(Box::new(kuberic_api::FailedReplacement {
+                vacated: false,
+                binding: status.bindings.as_ref().unwrap()[victim].clone(),
+                removal_epoch: status.configuration_epoch.unwrap(),
+                container_id: "containerd://idle".into(),
+                host_pid: 20,
+                application_pid: 24,
+            }));
+            let before = kuberic_api::validate_authority(&set).unwrap();
+            assert!(kuberic_api::restart_recovery(&set).is_err());
+            let status = set.status.as_mut().unwrap();
+            let repair = status
+                .native_authority
+                .as_mut()
+                .unwrap()
+                .repair
+                .as_mut()
+                .unwrap();
+            repair.idle_removed = Some(true);
+            status.failed_replacement.as_mut().unwrap().vacated = true;
+            let binding = &mut status.bindings.as_mut().unwrap()[victim];
+            binding.pod_uid = "third-pod".into();
+            binding.config_map_uid = "third-map".into();
+            binding.ip = "10.0.1.5".into();
+            let pair = binding.pair.as_mut().unwrap();
+            pair.node_instance = 3;
+            pair.replica.replica_id = 32;
+            pair.replica.replica_instance = 32;
+            repair.successor = Some(pair.replica.clone());
+            let after = kuberic_api::validate_authority(&set).unwrap();
+            assert_eq!(before.completed, after.completed);
+            assert_eq!(
+                before.repair.unwrap().predecessor,
+                after.repair.unwrap().predecessor
+            );
+            for fault in 0..10 {
+                let mut changed = set.clone();
+                let status = changed.status.as_mut().unwrap();
+                let native = status.native_authority.as_mut().unwrap();
+                let repair = native.repair.as_mut().unwrap();
+                let binding = &mut status.bindings.as_mut().unwrap()[victim];
+                match fault {
+                    0 => status.failed_replacement = None,
+                    1 => status.failed_replacement.as_mut().unwrap().vacated = false,
+                    2 => repair.idle_removed = Some(false),
+                    3 => repair.idle_removed = None,
+                    4 => native.schema_version = 2,
+                    5 => native.owner.generation += 1,
+                    6 => binding.pod_uid = "new-pod".into(),
+                    7 => binding.config_map_uid = "new-map".into(),
+                    8 => binding.pair.as_mut().unwrap().node_instance = 4,
+                    _ => {
+                        binding.pair.as_mut().unwrap().replica.replica_id += 1;
+                        repair.successor = Some(binding.pair.as_ref().unwrap().replica.clone());
+                    }
+                }
+                assert!(
+                    kuberic_api::validate_authority(&changed).is_err(),
+                    "fault {fault}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn failed_idle_fences_exactly_the_unadmitted_binding_without_changing_voters() {
         for victim in [0, 1] {
             let mut set = bound_replacement(victim);
@@ -637,6 +713,7 @@ mod tests {
             let status = set.status.as_mut().unwrap();
             status.phase = crate::ControllerPhase::Blocked;
             status.failed_replacement = Some(Box::new(kuberic_api::FailedReplacement {
+                vacated: false,
                 binding: status.bindings.as_ref().unwrap()[victim].clone(),
                 removal_epoch: status.configuration_epoch.unwrap(),
                 container_id: "containerd://idle".into(),

@@ -82,6 +82,8 @@ impl ServiceConfig {
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub schema_version: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retry_failed_idle: bool,
     pub deployment: String,
     pub fm: Fm,
     pub nodes: Vec<Placement>,
@@ -135,6 +137,10 @@ impl Config {
 
     pub fn validate(&self) -> Result<()> {
         Lifetime::from_schema(self.schema_version).map_err(anyhow::Error::msg)?;
+        ensure!(
+            !self.retry_failed_idle || self.schema_version == Lifetime::DisposablePair as u32,
+            "Idle retirement requires disposable pairs"
+        );
         ensure!(
             !uuid::Uuid::parse_str(&self.deployment)?.is_nil()
                 && !uuid::Uuid::parse_str(&self.partition)?.is_nil(),
