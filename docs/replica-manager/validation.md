@@ -139,6 +139,11 @@ in the current fixed-Node profile or evidence that an RA store is required.
   the two voters, assignment and failed resources with routing disabled. Check the original
   survivors after the copy callback deadline. The [FM state test](../../kuberic-tests/tests/reconciliation.rs)
   also rejects staged build and admission replies after a disconnect.
+- [ ] **Second fresh allocation before admission:** [R11 experiments](failed-idle-retirement.md#process-results)
+  reproduced the promoted Primary's A.3 rejection after successful A.2
+  removal. The isolated RA change is not in the pin. Require permanent
+  upstream tests and Kuberic's separate removal and allocation decisions
+  before claiming recovery on either Primary.
 - [x] **Healthy FM restart:** the [KinD restart journeys](../../kuberic-kind-tests/README.md#healthy-fm-restart)
   restart once after initial admission, first Primary repair or first
   Secondary repair. They preserve all three current replicas, the Primary

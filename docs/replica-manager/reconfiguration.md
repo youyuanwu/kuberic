@@ -392,27 +392,13 @@ An accepted `admitRepair` is a different cut and cannot acquire this record.
 The [KinD cases](../../kuberic-kind-tests/README.md#replacement-loss-during-copy)
 keep the original FM owner and interrupt copy before `admitRepair`.
 
-**No further allocation.** Physical exit is not proof that the Primary
-retired the remote Idle. In R10 even successful [native removal](../../fube/crates/libs/fube-ra/src/peer.rs#L1535-L1566)
-retains the old `RemoteIdle` result. A [different Node instance](../../fube/crates/libs/fube-ra/src/peer.rs#L542-L552)
-does not overwrite that entry. [Repair admission](../../fube/crates/libs/fube-ra/src/reconfiguration.rs#L1244-L1257)
-requires exactly one remote Idle for the current unit. Changing just the
-peer link or allocating another Pod cannot satisfy that contract.
-
-Continuation requires a successful native retirement that fences late
-build results and excludes the retired Idle from the next admission.
-Then a separate parent CAS would have to preserve both failed identities,
-advance the Node instance and replica identifiers past both, and bind a
-fresh Pod and ConfigMap without changing the two voters or their epoch.
-Only a new build and separate admission could give that replica a vote.
-
-The narrow upstream regression case is A.1 removed, A.2 lost during copy,
-then A.3 built on the same Node ID. After the Primary completes the exact
-`RemoveReplica` for A.2 and the host fences and replaces its peer, fube
-must distinguish that retired entry from a live build. Require A.3 admission
-with a single fresh copy, ignore late A.2 completions, and still refuse
-admission with an unresolved A.2 removal. Do not relax the one-live-Idle
-check or change same-instance retry semantics.
+**No further allocation today.** Physical exit does not prove that the
+Primary retired its remote Idle. R10 has separate admission paths after
+Secondary loss and Primary promotion; they do not count retired builds
+the same way. The [R11 proposal](failed-idle-retirement.md) covers the
+Service Fabric evidence, native retirement and a separate allocation
+decision for A.3. Neither A.2's loss nor A.3's build changes the two
+voters or their epoch.
 
 ### Completed build before admission
 
