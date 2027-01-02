@@ -205,7 +205,10 @@ The Kubernetes journeys use disposable pairs and logical routing throughout.
   no election traffic until takeover, one promotion and no logical replay.
   [Wire tests](../../kuberic-tests/tests/wire.rs) require dispatch permission
   and reject even matching inventories that change the failed endpoint.
-- [ ] **Undispatched redirect:** [blocked on fube R26](reconfiguration.md#undispatched-redirect).
+- [ ] **Undispatched redirect:** [R26 probe and upstream requirement](reconfiguration.md#undispatched-redirect).
+  The recommending RA cannot pass logical inventory readiness. After an
+  upstream change, require the original recommendation and queried peer,
+  no repeated first election and one new election at the accepted epoch.
 - [x] **Primary promotion before status commit:** [KinD](../../kuberic-kind-tests/README.md#restart-during-the-promotion-status-commit)
   rejects the original owner's two-voter write after a completed swap.
   Exercise both the first candidate and the redirected winner after

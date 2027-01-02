@@ -303,11 +303,34 @@ completes.
 
 ### Undispatched redirect
 
-**Blocked on fube R26.** After the parent commits a redirect but before
-the selected survivor starts its swap, the recommending RA is still at
-`ChangeConfiguration`. It cannot pass [logical inventory readiness](../../fube/crates/libs/fube-node/src/control/controlled/logical.rs).
-Neither survivor can prove a completed promotion. Keep routing disabled
-and retain the failed pair.
+**Blocked on fube R26.** In a KinD probe, keep the
+[redirect barrier](../../kuberic-kind-tests/src/host/progress.rs) closed
+and kill the operator after the parent accepts replica 30 at `0x3_0000_0004`.
+Replica 10 has already issued `ChangeConfiguration` after observing local
+LSN 0 and remote LSN 1. Replica 30 has answered `GetLSN` but has no swap.
+Both are Secondaries at `0x2_0000_0003` with zero Primary callbacks, no
+queued FM replies and the original three-member admission in history.
+Replica 30 rejected takeover with `stale completed configuration`; the
+other route closed and the parent blocked without committing a winner.
+
+This is not a stable inventory. The [RA](../../fube/crates/libs/fube-ra/src/swap.rs)
+reverts current roles to previous roles on the recommending Node. The
+queried Node still has the previous roster, including the old Primary.
+Even if Kuberic recognized both views, fube's [logical inventory gate](../../fube/crates/libs/fube-node/src/control/controlled/logical.rs)
+uses [continuation checks](../../fube/crates/libs/fube-node/src/control/controlled/bindings.rs)
+that reject `ChangeConfiguration`. `GenerationUpdate` and activation both
+require that gate. Do not bypass it or turn either view into a completed swap.
+
+**Proposed upstream boundary:** permit a drained, terminal failover
+recommendation in logical inventory and activation only. Retain the exact
+intent, recommendation and progress. Keep unfinished exchanges, held or
+uncertain results, ordinary rebind and replacement gates unchanged. Test
+both survivor arrival orders, stale grants, pending replies and a changed
+peer, then deliver the higher-epoch request to the selected survivor.
+Kuberic must separately verify the original exit, accepted candidate,
+recommendation, matching peer query and both first-round inventories.
+Only the new candidate's native election and final reply can complete the
+promotion. No new wire action, Kubernetes dependency or Pod storage is needed.
 
 ### Missing promotion peer replies
 
