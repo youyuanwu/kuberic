@@ -3,8 +3,8 @@
 **KubericSets use logical FM routing.** Coordinate recovery across the surviving Pods without waiting for a
 terminated peer or persisting Reconfiguration Agent (RA) state on a Pod.
 
-**Status:** Kuberic pins `fe112dc` ([youyuanwu/fube#145](https://github.com/youyuanwu/fube/pull/145),
-R26), retaining the R10 [peer-exit contract](#r10-recovery-contract).
+**Status:** Kuberic pins `06851f3` ([youyuanwu/fube#147](https://github.com/youyuanwu/fube/pull/147),
+R27), retaining the R10 [peer-exit contract](#r10-recovery-contract).
 Deployed Pods use the [logical owner](../../kuberic-node/src/logical.rs).
 FM takeover still requires the [restart flags](../../kuberic-operator/README.md#logical-fm-routing).
 Standalone Nodes use [`ControlledNode`](fube-node-api.md).
@@ -19,6 +19,7 @@ Standalone Nodes use [`ControlledNode`](fube-node-api.md).
 | [R10 replay after peer exit][exited] admits one fenced loss for a completed volatile 3/2 configuration. | Kuberic verifies physical exit and committed loss. An absent link alone is insufficient. |
 | [R10 process tests][cases] cover termination, recovery, replacement and another FM route loss. | The two embedded survivors use a test FM ledger. Kuberic separately exercises [real Pods and operator restart](../../kuberic-kind-tests/README.md#logical-fm-recovery). |
 | [R26 distinguishes the first removal from a retry](../../fube/docs/cluster/ExternalRaDispatch.md#r26-idempotent-removal-across-fm-handover). | [Retirement takeover](failed-idle-retirement.md#unsent-removal-reply) can supersede one held Dropped result with the exact retry echo. The FM must accept removal before reassignment. |
+| [R27 permits logical handover after a drained redirect](../../fube/docs/cluster/ExternalRaDispatch.md#r27-drained-redirect-handover). | [Undispatched redirect recovery](redirect-handover.md) verifies both first-round histories. Only the selected candidate's new election can complete the promotion. |
 
 Keep these contracts. Do not add a second router, a host queue-discard
 operation or a persistent outbox. See [Kuberic integration](#kuberic-integration).
@@ -114,8 +115,9 @@ keeps native framing unchanged without opening another port.
    and returns the challenge with its independently derived grant: parent
    UID, holder, FM identity and generation, deployment, partition, Pod UIDs,
    placements, local slot and exact recovery intent. All must match before
-   **any** `GenerationUpdate`. A missing Primary no longer leaves the other
-   participants on a newer generation.
+   **any** `GenerationUpdate`. For a redirect, the v2 readiness response
+   also carries [bounded, volatile election evidence](../../kuberic-fm/src/redirect.rs).
+   Mixed first-round and completed-swap responses cannot release inventory.
 2. The FM validates and acknowledges each correlated LFUM. A fresh challenge
    on the same connection requires an [observed upload completion](../../kuberic-node/src/dispatch.rs),
    the matching active source and send/receive generations, no pending

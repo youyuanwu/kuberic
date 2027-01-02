@@ -173,14 +173,14 @@ epoch, service, full membership, current incarnations, roles and endpoints.
 Only one live Ready Secondary may have initialized LSNs in that report.
 
 FM retains PC and the data-loss epoch, advances the Primary configuration epoch
-and sends a fresh `DoReconfiguration` to the recommended Secondary with unknown
-LSNs. That candidate must perform its own native progress/reconfiguration work.
+and sends a fresh `DoReconfiguration` with only the recommended Secondary's
+LSN range. That candidate must perform its own native progress/reconfiguration work.
 Neither the recommendation nor its legacy `ChangeConfigurationReply` publishes
 a Primary or completes the operation. The pinned fube adapter explicitly
 rejects/logs the deprecated reply; it is not a progress barrier.
 
-Exact accepted reports replay their retained reply without advancing epoch or
-resetting the current timeout. Superseded successful completions and endpoint
+Delayed copies of an accepted recommendation get no further reply and do not
+advance the epoch or reset the timeout. Superseded successful completions and endpoint
 notifications cannot finish a newer round. Redirection is bounded by the fixed
 original node count per failover, with separately bounded exact history; neither
 bound limits the number of completed repair/failover cycles. Changed/foreign
@@ -194,10 +194,9 @@ candidate's RA instead observes LSNs 0 and 1 and recommends the survivor
 with the acknowledged write. The operator commits the redirect before
 dispatch; the first candidate catches up and can lead after another failure.
 The [promotion restart options](kuberic-operator/README.md#restart-before-the-promotion-status-commit)
-cover dispatch of an untouched first nomination and completion of an
-in-progress redirected swap, including replay before or after the two-voter
-status write. An [undispatched redirect](docs/replica-manager/reconfiguration.md#undispatched-redirect)
-still blocks recovery.
+cover an untouched first nomination, a [committed redirect awaiting dispatch](docs/replica-manager/reconfiguration.md#undispatched-redirect)
+and completion of an in-progress redirected swap, including replay before or
+after the two-voter status write.
 
 ### Replica restoration
 

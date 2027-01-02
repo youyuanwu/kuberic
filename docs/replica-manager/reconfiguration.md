@@ -199,8 +199,9 @@ checks the [original swap intent](../../fube/crates/libs/fube-ra/src/swap.rs).
 That request contains the **failed** Primary's old service endpoint and no
 service endpoint for the candidate. The promoted endpoint belongs to the
 **result** and must agree across both inventories and the native reply.
-Only the reply supplies progress omitted by LFUM. No progress is persisted
-and no GetLSN round is repeated. The same candidate and epoch must match
+Both LFUM and the ordinary failover reply omit progress. The promoted
+Node checks its retained election samples separately. No progress is
+persisted and no GetLSN round is repeated. The same candidate and epoch must match
 the [accepted loss](#pending-primary-promotion) before the status write
 and the two-voter configuration after it. The latter check also applies
 when the successor rereads its own commit before releasing the FM.
@@ -274,7 +275,7 @@ at C and T cannot authorize dispatch. Rebuild the original loss request
 and require its projection to equal the accepted loss. Resume
 `Reconfiguring` through the normal native proposal barrier. This starts
 the first `GetLSN` exchange; neither inventory is a promotion result.
-This path cannot dispatch an [undispatched redirect](#undispatched-redirect).
+An [undispatched redirect](#undispatched-redirect) needs different evidence.
 
 The candidate is a constraint on the result, not proof of election. For
 **completed swap replay**, both survivors must retain a completed native
@@ -283,8 +284,10 @@ The candidate must also retain successful local and remote progress for
 those exact voter incarnations. The FM does not compare LSNs to select a
 winner or send `GetLSN`. Both inventories must agree on the promoted
 endpoint. Reconstruct the request with the **failed** Primary's endpoints
-and no service endpoint on the candidate. Only an exact replay of that
-swap returning the two voters, new endpoint and initialized native progress
+and no service endpoint on the candidate. For a redirect, restore the
+selected LSN range from the candidate's retained request, not its later
+election samples. Only an exact replay of that
+swap returning the two voters and new endpoint after local progress validation
 allows the successor to commit T. The old Primary, three voters and pending
 intent remain unchanged until that single status write.
 
@@ -303,11 +306,18 @@ completes.
 
 ### Undispatched redirect
 
-**Blocked on fube R26.** After the parent commits a redirect but before
-the selected survivor starts its swap, the recommending RA is still at
-`ChangeConfiguration`. It cannot pass [logical inventory readiness](../../fube/crates/libs/fube-node/src/control/controlled/logical.rs).
-Neither survivor can prove a completed promotion. Keep routing disabled
-and retain the failed pair.
+Fube R27 permits [logical inventory readiness](../../fube/docs/cluster/ExternalRaDispatch.md#r27-drained-redirect-handover)
+after a drained `ChangeConfiguration`. Both survivors remain Secondaries.
+The [readiness exchange](redirect-handover.md#kuberic-integration) compares
+the selected range and deactivation history from the first candidate's
+recommendation and the other survivor's answered query. The reverted
+candidate reports the old Primary Dropped/down; the queried peer retains
+the old roster. Check each view before comparing the original admission.
+
+After both upload confirmations, resume the accepted second request through
+the normal proposal barrier. Keep routing disabled and retain the failed
+pair until the selected candidate completes its own election. A queued
+recommendation, conflicting history or missing accepted redirect blocks recovery.
 
 ### Missing promotion peer replies
 

@@ -8,6 +8,7 @@ mod operations;
 mod pair;
 mod readiness;
 mod recovery;
+mod redirect;
 mod runtime;
 mod state;
 

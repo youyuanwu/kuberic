@@ -231,12 +231,15 @@ fn applied_add_removal(
     (expected == *after).then_some(())
 }
 
-pub(super) fn success(body: &Configuration) -> ConfigurationReply {
-    ConfigurationReply {
+pub(super) fn success(state: &ra::EntityState, body: &Configuration) -> Option<ConfigurationReply> {
+    if let Some(swap) = state.swap.as_ref().filter(|s| s.body.unit == body.unit) {
+        return state.completed_swap_reply().filter(|_| swap.body == *body);
+    }
+    Some(ConfigurationReply {
         unit: body.unit.clone(),
         replicas: body.replicas.clone(),
         error: 0,
-    }
+    })
 }
 
 #[test]
@@ -916,9 +919,16 @@ impl Host {
                     let scope = round.grant.recovery_scope(&round.recovery)?;
                     let local = self.config.node.clone();
                     let check = round.grant.read();
+                    let snapshot = node.snapshot();
+                    if round.recovery.redirected() {
+                        round.inventory = Some(snapshot.clone());
+                    }
                     round.exchange = Exchange::Inventory(
                         async move {
-                            let mut channel = scope.connect(&local).await.map_err(err)?;
+                            let mut channel = scope
+                                .connect_inventory(&local, &snapshot)
+                                .await
+                                .map_err(err)?;
                             channel.inventory(check).await.map_err(err)?;
                             Ok(channel)
                         }
@@ -1016,7 +1026,14 @@ impl Host {
         }
         let state = snapshot.committed.ok_or("missing stable replica")?;
         let baseline = recovery.promotion_baseline(state.body.unit.current.configuration);
-        let epoch = baseline.unwrap_or(&recovery.expected).configuration_epoch;
+        let redirect = recovery
+            .redirect_baseline(state.body.unit.current.configuration)
+            .is_some();
+        let epoch = if redirect {
+            recovery.expected.configuration_epoch - 0x1_0000_0001
+        } else {
+            baseline.unwrap_or(&recovery.expected).configuration_epoch
+        };
         let removed = if recovery.launch_pending {
             recovery.build_peer()
         } else {
@@ -1038,21 +1055,23 @@ impl Host {
             {
                 return Err("build recovery requires the original opened Idle".into());
             }
-        } else if baseline.is_some() {
-            let request = retained_request(&state)?;
+        } else if baseline.is_some() || redirect {
             let failed = removed.ok_or("missing original Primary")?;
             if state.fm_primary
                 || state.body.replica.current_role != NativeReplicaRole::Secondary
-                || state.swap.is_some()
-                || state.progress_query.is_some()
-                || request.replicas.0.len() != 3
+                || !state.peer_opened_lifetime()
+                || state.peer_terminal_report()
+                || (!redirect
+                    && (state.swap.is_some()
+                        || state.progress_query.is_some()
+                        || retained_request(&state)?.replicas.0.len() != 3))
                 || !self
                     .peers
                     .iter()
                     .any(|p| p.placement == *failed && matches!(p.binding, Binding::Closed(_)))
                 || node.pending_fm_replies().next().is_some()
             {
-                return Err("first promotion requires the untouched survivor pair".into());
+                return Err("undispatched promotion requires both drained Secondaries".into());
             }
         } else {
             let request = retained_request(&state)?;

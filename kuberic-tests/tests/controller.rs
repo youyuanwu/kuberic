@@ -674,15 +674,12 @@ async fn scripted_candidate_redirection_routes_only_final_native_primary_and_com
         Owner::Fm,
     )
     .unwrap();
-    let acknowledgement = fixture.deliver(original.node, &report).await.unwrap();
+    assert!(fixture.deliver(original.node, &report).await.is_some());
     fixture.drive().await;
     assert_disabled(&fixture).await;
     let redirected = fixture.command().await;
     assert_eq!(redirected.node, 2);
-    kuberic_tests::fm::assert_message_eq(
-        &fixture.deliver(original.node, &report).await.unwrap(),
-        &acknowledgement,
-    );
+    assert!(fixture.deliver(original.node, &report).await.is_none());
     fixture
         .fm
         .deliver(

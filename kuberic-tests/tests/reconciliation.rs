@@ -471,11 +471,42 @@ fn redirected_promotion_replays_the_committed_second_round_only() {
         .replicas
         .0;
     members.reverse();
-    assert_eq!(recovery.replay(&config, &members).unwrap(), request);
+    assert!(recovery.replay(&config, &members).is_err());
+    assert_eq!(
+        recovery
+            .replay_redirect(&config, &members, &request.configuration)
+            .unwrap(),
+        request
+    );
+    let mut missing = request.configuration.clone();
+    for replica in &mut missing.replicas.0 {
+        (replica.first_lsn, replica.last_lsn) = (-1, -1);
+    }
+    assert!(recovery
+        .replay_redirect(&config, &members, &missing)
+        .is_err());
+    let mut changed_exit = recovery.clone();
+    changed_exit.removed.as_mut().unwrap().service_endpoint = Some("another-primary".into());
+    assert!(changed_exit
+        .replay_redirect(&config, &members, &request.configuration)
+        .is_err());
+    let mut extra_sample = request.configuration.clone();
+    let secondary = extra_sample
+        .replicas
+        .0
+        .iter_mut()
+        .find(|r| r.current_role == NativeReplicaRole::Secondary)
+        .unwrap();
+    (secondary.first_lsn, secondary.last_lsn) = (0, 0);
+    assert!(recovery
+        .replay_redirect(&config, &members, &extra_sample)
+        .is_err());
     let stale = decode_do_reconfiguration_reply(&completion(&first.message))
         .unwrap()
         .0;
-    assert!(recovery.replay(&config, &stale.replicas.0).is_err());
+    assert!(recovery
+        .replay_redirect(&config, &stale.replicas.0, &request.configuration)
+        .is_err());
     let mut skipped = recovery.clone();
     skipped.expected.configuration_epoch += 0x1_0000_0001;
     skipped.pending_removal.as_mut().unwrap().accepted = Some(kuberic_fm::AcceptedIntent::Loss {
@@ -484,7 +515,12 @@ fn redirected_promotion_replays_the_committed_second_round_only() {
     });
     assert!(skipped.validate(&config).is_err());
     recovery.pending_removal = None;
-    assert_eq!(recovery.replay(&config, &members).unwrap(), request);
+    assert_eq!(
+        recovery
+            .replay_redirect(&config, &members, &request.configuration)
+            .unwrap(),
+        request
+    );
     recovery
         .expected
         .primary_node_id
@@ -1926,11 +1962,7 @@ fn candidate_change_planning_and_competing_reports_preserve_exact_issued_work() 
         .unwrap()
         .is_none());
     let message = change_configuration_message(&report, Owner::Fm).unwrap();
-    let ack = state.observe(original.node, &message).unwrap().unwrap();
-    assert_eq!(
-        decode_change_configuration_reply(&ack).unwrap().0.unit,
-        next.configuration.unit
-    );
+    assert!(state.observe(original.node, &message).unwrap().is_none());
     assert_eq!(
         state.reconcile(Duration::from_millis(200)).unwrap(),
         vec![redirected.clone()]
@@ -1945,10 +1977,7 @@ fn candidate_change_planning_and_competing_reports_preserve_exact_issued_work() 
         .unwrap();
     let restoring = state.status();
     state.accept_candidate_change(proposal).unwrap();
-    assert_message_eq(
-        &state.observe(original.node, &message).unwrap().unwrap(),
-        &ack,
-    );
+    assert!(state.observe(original.node, &message).unwrap().is_none());
     assert_eq!(state.status(), restoring);
     assert_eq!(
         state.reconcile(Duration::from_millis(300)).unwrap(),
@@ -2062,7 +2091,6 @@ fn candidate_redirection_retains_pc_and_requires_new_candidate_completion_before
             .unwrap();
         assert_eq!(state.status(), unchanged);
         assert!(state.reconcile(Duration::ZERO).unwrap().is_empty());
-        state.accept_candidate_change(proposal.clone()).unwrap();
         let report = change_configuration_message(&recommendation, Owner::Fm).unwrap();
         let ack = state.observe(initial.node, &report).unwrap().unwrap();
         let (ack_body, generation) = decode_change_configuration_reply(&ack).unwrap();
@@ -2104,12 +2132,11 @@ fn candidate_redirection_retains_pc_and_requires_new_candidate_completion_before
             }
             if expected.node == config.nodes[selected].identity.native().unwrap() {
                 expected.current_role = NativeReplicaRole::Primary;
+                (expected.first_lsn, expected.last_lsn) = (1, 9);
             }
             assert_eq!(replica, &expected);
-            assert_eq!((replica.first_lsn, replica.last_lsn), (-1, -1));
         }
-        let replay = state.observe(initial.node, &report).unwrap().unwrap();
-        assert_message_eq(&replay, &ack);
+        assert!(state.observe(initial.node, &report).unwrap().is_none());
         let unchanged = state.status();
         assert!(state
             .accept_app_host_loss_completion(stale_completion)
@@ -2212,7 +2239,7 @@ fn candidate_redirection_retains_pc_and_requires_new_candidate_completion_before
 #[test]
 fn candidate_change_rejects_changed_authority_and_ambiguous_or_ineligible_progress() {
     let config = config();
-    for fault in 0..18 {
+    for fault in 0..19 {
         let mut state = State::new(config.clone()).unwrap();
         bootstrap(&mut state, &config);
         let command = start_failover(&mut state, &config);
@@ -2254,6 +2281,7 @@ fn candidate_change_rejects_changed_authority_and_ambiguous_or_ineligible_progre
                 report.replicas.0[0].last_lsn = 99;
             }
             16 => report.replicas.0[0].first_lsn = 1,
+            17 => report.replicas.0[selected].previous_role = NativeReplicaRole::Secondary,
             _ => owner = Owner::Fmm,
         }
         let unchanged = state.status();
@@ -2382,8 +2410,8 @@ fn candidate_redirection_duplicates_preserve_deadlines_and_new_rounds_are_bounde
             let proposal = proposal.unwrap().unwrap();
             state.accept_candidate_change(proposal.clone()).unwrap();
             let next = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
-            let ack = result.unwrap().unwrap();
-            assert_message_eq(&state.observe(source, &report).unwrap().unwrap(), &ack);
+            assert!(result.unwrap().is_some());
+            assert!(state.observe(source, &report).unwrap().is_none());
             command = next;
             if !exhaust {
                 retained = Some((source, report, proposal));

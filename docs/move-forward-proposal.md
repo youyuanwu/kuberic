@@ -232,11 +232,12 @@ Native candidate redirection uses `State::propose_candidate_change` and
 `State::accept_candidate_change`. Planning validates an issued failover's
 exact original-channel recommendation without allocating another epoch,
 consuming its redirection budget or resetting retries. Acceptance revalidates
-FM authority and frozen intent, then retains the exact request/acknowledgement
-for replay. The native observation path encodes its ACK before acceptance;
+FM authority and frozen intent, then retains the decision to recognize
+stale reports without another reply. The native observation path encodes
+the initial ACK before acceptance;
 acceptance also validates outbound encoding before mutation. RA remains the
-candidate/history authority. Genuine unequal-history native qualification
-remains deferred; this seam preserves the existing scripted handler coverage.
+candidate/history authority. The [unequal-progress KinD journey](../kuberic-kind-tests/README.md#unequal-progress-at-getlsn)
+also exercises restart before dispatch of the accepted redirect.
 
 Bootstrap and repair admission use `State::propose_admission` and
 `State::accept_admission`, with the same authority fence. Proposals require

@@ -747,11 +747,12 @@ impl State {
         Ok(recovered)
     }
 
-    pub(crate) fn restore_first_promotion(
+    pub(crate) fn restore_promotion(
         &self,
         recovery: &crate::Recovery,
         descriptions: Vec<Option<NodeDescription>>,
         baseline: ConfigurationReply,
+        redirect: Option<(i64, i64)>,
     ) -> Result<Self> {
         let mut recovered = self.restore_nodes(recovery, descriptions)?;
         let removed = recovery
@@ -777,9 +778,30 @@ impl State {
         recovered.configured = Some(baseline);
         recovered.configuration = Some(request);
         recovered.reconfiguration = Some(transition);
+        if let Some((first, last)) = redirect {
+            let Reconfiguration::Failover(node) = transition else {
+                bail!("redirect requires a Primary loss");
+            };
+            let mut report = recovered
+                .configuration
+                .as_ref()
+                .unwrap()
+                .configuration
+                .clone();
+            for replica in &mut report.replicas.0 {
+                replica.previous_role = NativeReplicaRole::None;
+                if replica.current_role == NativeReplicaRole::Secondary {
+                    (replica.first_lsn, replica.last_lsn) = (first, last);
+                }
+            }
+            let proposal = recovered.candidate_change(node, &report)?;
+            // The successor has not dispatched E2. Let propose_operation
+            // start its deadline only after the parent grants permission.
+            recovered.install_candidate_change(proposal);
+        }
         ensure!(
             recovery.pending_removal.as_deref() == Some(&recovered.authority_projection()),
-            "first promotion changed the accepted loss"
+            "promotion changed the accepted loss"
         );
         Ok(recovered)
     }
@@ -796,10 +818,7 @@ impl State {
         let Report::DoReconfigurationReply(reply) = evidence.report.as_ref() else {
             bail!("missing configuration replay");
         };
-        let crate::recovery::Replay {
-            request,
-            mut expected,
-        } = replay;
+        let crate::recovery::Replay { request, expected } = replay;
         if let Some(removed) = &recovery.removed {
             let node = recovered
                 .node_up
@@ -817,18 +836,8 @@ impl State {
             });
             recovered.disconnected[node] = true;
         }
-        if recovery.primary_removed() {
-            // LFUM omits progress. Only the retained final failover reply
-            // supplies it; never use these samples to select a Primary.
-            for (stable, actual) in expected.replicas.0.iter_mut().zip(&reply.replicas.0) {
-                ensure!(
-                    actual.first_lsn >= 0 && actual.last_lsn >= 0,
-                    "failover replay omitted native progress"
-                );
-                stable.first_lsn = actual.first_lsn;
-                stable.last_lsn = actual.last_lsn;
-            }
-        }
+        // The candidate verifies its retained election samples. Both LFUM
+        // and the ordinary failover reply omit them on the wire.
         ensure!(
             evidence.frame.node == recovered.primary && reply == &expected,
             "replayed configuration differs from stable inventory"
@@ -1912,17 +1921,11 @@ impl State {
                 }))
             }
             Report::ChangeConfiguration(body) => {
-                let reply = if let Some(proposal) = self.propose_candidate_change(node, body)? {
-                    let reply = proposal.reply.clone();
+                self.propose_candidate_change(node, body)?.map(|proposal| {
+                    let reply = Command::ChangeConfigurationReply(proposal.reply.clone());
                     decision = ObservationDecision::CandidateChange(Box::new(proposal));
                     reply
-                } else {
-                    self.retained_candidate_change(node, body)
-                        .context("missing retained candidate acknowledgement")?
-                        .reply
-                        .clone()
-                };
-                Some(Command::ChangeConfigurationReply(reply))
+                })
             }
             Report::DoReconfigurationReply(reply) => {
                 let retired = self.candidate_changes.iter().any(|change| {
@@ -2083,6 +2086,14 @@ impl State {
                 && pending.sent.is_some(),
             "candidate change came from the wrong original channel or operation"
         );
+        self.candidate_change(node, report).map(Some)
+    }
+
+    fn candidate_change(
+        &self,
+        node: usize,
+        report: &Configuration,
+    ) -> Result<CandidateChangeProposal> {
         let request = self
             .configuration
             .as_ref()
@@ -2099,11 +2110,14 @@ impl State {
             let actual = matching
                 .next()
                 .context("candidate change omitted an original member")?;
-            let mut normalized = actual.clone();
-            normalized.first_lsn = expected.first_lsn;
-            normalized.last_lsn = expected.last_lsn;
+            // ChangeConfiguration reports current roles only. The frozen
+            // request, not the recommendation, owns the previous roles.
+            let mut projected = expected.clone();
+            projected.previous_role = NativeReplicaRole::None;
+            projected.first_lsn = actual.first_lsn;
+            projected.last_lsn = actual.last_lsn;
             ensure!(
-                matching.next().is_none() && normalized == *expected,
+                matching.next().is_none() && projected == *actual,
                 "candidate change altered replica identity, roles, state or endpoints"
             );
             if actual.last_lsn >= 0 {
@@ -2115,13 +2129,19 @@ impl State {
                         && actual.state == NativeReplicaState::Ready,
                     "candidate change must recommend exactly one live Ready Secondary"
                 );
-                selected = self.config.nodes.iter().position(|placement| {
-                    placement
-                        .identity
-                        .native()
-                        .expect("validated node identity")
-                        == actual.node
-                });
+                let index = self
+                    .config
+                    .nodes
+                    .iter()
+                    .position(|placement| {
+                        placement
+                            .identity
+                            .native()
+                            .expect("validated node identity")
+                            == actual.node
+                    })
+                    .context("unknown recommended Secondary")?;
+                selected = Some((index, actual));
             } else {
                 ensure!(
                     actual.first_lsn == -1 && actual.last_lsn == -1,
@@ -2129,7 +2149,8 @@ impl State {
                 );
             }
         }
-        let selected = selected.context("candidate change omitted its selected Secondary")?;
+        let (selected, sample) =
+            selected.context("candidate change omitted its selected Secondary")?;
         ensure!(
             self.candidate_changes
                 .iter()
@@ -2149,25 +2170,22 @@ impl State {
             .configuration
             .checked_add(0x1_0000_0001)
             .context("candidate redirection epoch overflow")?;
-        let selected_node = self.config.nodes[selected]
-            .identity
-            .native()
-            .map_err(anyhow::Error::msg)?;
         for replica in &mut next.configuration.replicas.0 {
             if replica.current_role == NativeReplicaRole::Primary {
                 replica.current_role = NativeReplicaRole::Secondary;
             }
-            if replica.node == selected_node {
+            if replica.node == sample.node {
                 replica.current_role = NativeReplicaRole::Primary;
+                (replica.first_lsn, replica.last_lsn) = (sample.first_lsn, sample.last_lsn);
+            } else {
+                (replica.first_lsn, replica.last_lsn) = (-1, -1);
             }
-            replica.first_lsn = -1;
-            replica.last_lsn = -1;
         }
         let reply = FailoverUnitReply {
             unit: next.configuration.unit.clone(),
             error: 0,
         };
-        Ok(Some(CandidateChangeProposal {
+        Ok(CandidateChangeProposal {
             authority: self.proposal_authority()?,
             node,
             report: report.clone(),
@@ -2175,7 +2193,7 @@ impl State {
             configuration: next,
             target: selected,
             reply,
-        }))
+        })
     }
 
     /// Accepts current intent or an exact retained decision without restarting its work.
@@ -2205,14 +2223,19 @@ impl State {
             self.config.generation()?,
             Command::DoReconfiguration(proposal.configuration.clone()),
         )?;
-        self.configuration = Some(proposal.configuration);
-        self.reconfiguration = Some(Reconfiguration::Failover(proposal.target));
         self.pending = Some(Pending {
             operation: Operation::Configure,
             outbound,
             started: self.now,
             sent: None,
         });
+        self.install_candidate_change(proposal);
+        Ok(())
+    }
+
+    fn install_candidate_change(&mut self, proposal: CandidateChangeProposal) {
+        self.configuration = Some(proposal.configuration);
+        self.reconfiguration = Some(Reconfiguration::Failover(proposal.target));
         if self.candidate_changes.len() == REPLAY_HISTORY {
             self.candidate_changes.pop_front();
         }
@@ -2222,7 +2245,6 @@ impl State {
             request: proposal.request,
             reply: proposal.reply,
         });
-        Ok(())
     }
 
     fn loss_completion_matches(reply: &ConfigurationReply, request: &Configuration) -> bool {

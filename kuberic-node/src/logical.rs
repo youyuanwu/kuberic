@@ -185,6 +185,7 @@ pub(super) fn prepare_replay(
     };
     let membership = recovery
         .promotion_baseline(state.body.unit.current.configuration)
+        .or_else(|| recovery.redirect_baseline(state.body.unit.current.configuration))
         .unwrap_or(&recovery.expected);
     let primary = config.node.identity.id == membership.primary_node_id;
     if primary != state.fm_primary
@@ -289,7 +290,9 @@ pub(super) fn prepare_replay(
                     .configuration
                     .as_ref()
                     .ok_or("missing stable configuration")?;
-                if !reply.matches_reconfiguration(&handover::success(stable)) {
+                if !handover::success(&state, stable)
+                    .is_some_and(|expected| reply.matches_reconfiguration(&expected))
+                {
                     return Err("held result differs from completed configuration".into());
                 }
             }

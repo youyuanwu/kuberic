@@ -5,12 +5,15 @@
 **Configured runtime: `ControlledNode` is the sole dispatcher after attachment.**
 The [logical profile](fm-handover.md#connection-lifecycle) instead attaches
 `LogicalNode` at startup and uses its read-only control view.
-The current pin is `fe112dc120389c852dcbf933dbca24f8adba6100`
-([youyuanwu/fube#145](https://github.com/youyuanwu/fube/pull/145)). The
+The current pin is `06851f321004515c24b3e7b7f24747b14850f8ab`
+([youyuanwu/fube#147](https://github.com/youyuanwu/fube/pull/147)). The
 [downstream acceptance gate](#downstream-acceptance-gate) applies to both
 fixed Nodes and disposable pairs.
 
 ## What the new pin covers
+
+R27 supports [logical handover after a drained recommendation](../../fube/docs/cluster/ExternalRaDispatch.md#r27-drained-redirect-handover).
+Kuberic restores the accepted redirect using [both survivors' evidence](redirect-handover.md#kuberic-integration).
 
 R26 extends [failed repair Idle retirement](failed-idle-retirement.md#fube-r12)
 with [idempotent removal across FM handover](../../fube/docs/cluster/ExternalRaDispatch.md#r26-idempotent-removal-across-fm-handover).

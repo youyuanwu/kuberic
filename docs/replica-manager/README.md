@@ -61,6 +61,7 @@ adds real-cluster qualification for behavior the local fixtures cannot prove.
 | How will the Kuberic Node drive native dispatch? | [API and migration guide](fube-node-api.md) |
 | Which fube APIs are available and what remains to qualify? | [Compatibility audit and migration gates](fube-node-compatibility.md) |
 | What does logical FM recovery still need after a Pod exits? | [R10 recovery contract and Kuberic integration](fm-handover.md) |
+| What if the FM commits a redirect but dies before dispatch? | [R27 logical FM handover](redirect-handover.md) |
 | Can a failed replacement be replaced before admission? | [Failed Idle retirement and reallocation](failed-idle-retirement.md) |
 | Can a new RA reconstruct its state from the CRD? | [RA field inventory, cold start and replacement](reconstruction.md) |
 | What if the FM or coordinating RA dies during a transition? | [Reconfiguration and recovery](reconfiguration.md) |

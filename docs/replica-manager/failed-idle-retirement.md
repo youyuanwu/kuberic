@@ -2,7 +2,7 @@
 
 **Automatic for KubericSets under the original live operator.** See
 [logical FM routing](../../kuberic-operator/README.md#logical-fm-routing).
-Kuberic pins [fube R26](#fube-r26) for idempotent removal retries.
+Kuberic uses the idempotent removal retries introduced in [fube R26](#fube-r26).
 [FM restart during retirement](#fm-restart-during-retirement) is opt-in.
 It covers a drained route, one [unsent Add reply](#unsent-add-reply)
 or one [unsent removal reply](#unsent-removal-reply).
