@@ -3,7 +3,10 @@ use anyhow::{ensure, Context, Result};
 use fube_node::control::wire::{self, Link, NodeClient, NodeRequest};
 use fube_ra::protocol::*;
 use fubst::serde::ObjectArray;
-use tokio::net::TcpListener;
+use tokio::{
+    net::TcpListener,
+    time::{Duration, Instant},
+};
 
 use crate::{
     operations::{Command, Delivery, Evidence},
@@ -27,20 +30,23 @@ pub struct IdleRetirement {
 }
 
 impl IdleRetirement {
-    /// Before the first Remove, only the Primary can still report the dead
-    /// Idle. Its Ready descriptor must agree with any accepted Add reply.
-    pub fn unremoved_idle(&self, service: &Service, ready: &Replica) -> bool {
+    /// Only the Primary can report the opened Idle. An accepted Add rules
+    /// out unfinished copy and fixes the Ready endpoint.
+    pub fn unremoved_idle(&self, service: &Service, opened: &Replica) -> bool {
         let Some(repair) = &self.before.repair else {
             return false;
         };
         if self.vacated
             || self.before.accepted.is_some()
             || repair.idle_removed != Some(false)
-            || ready.replication_endpoint.is_empty()
-            || repair
-                .idle_ready_endpoint
-                .as_ref()
-                .is_some_and(|e| *e != ready.replication_endpoint)
+            || opened.replication_endpoint.is_empty()
+            || !matches!(
+                opened.state,
+                NativeReplicaState::InBuild | NativeReplicaState::Ready
+            )
+            || repair.idle_ready_endpoint.as_ref().is_some_and(|e| {
+                opened.state != NativeReplicaState::Ready || *e != opened.replication_endpoint
+            })
         {
             return false;
         }
@@ -48,11 +54,11 @@ impl IdleRetirement {
         else {
             return false;
         };
-        expected.state = NativeReplicaState::Ready;
+        expected.state = opened.state;
         expected
             .replication_endpoint
-            .clone_from(&ready.replication_endpoint);
-        *ready == expected
+            .clone_from(&opened.replication_endpoint);
+        *opened == expected
     }
 
     /// A.3's identity may have committed before its Pod binding.
@@ -1003,11 +1009,13 @@ impl Recovery {
             .map(|_| self.build_replay(config, &inventories))
             .transpose()?;
         let mut retiring = None;
+        let mut opened_idle = None;
         let delivery = if self.retiring_idle().is_some() {
             let (_, node, voters) = self.repair_voters(config, &inventories, false)?;
-            // The consumption barrier includes authorization of any held result.
-            // Send one Remove here, whether it is a first dispatch or a replay.
-            let completed = inventories[primary_index].len() == voters.replicas.0.len();
+            opened_idle = inventories[primary_index]
+                .iter()
+                .find(|r| r.current_role == NativeReplicaRole::Idle);
+            let completed = opened_idle.is_none();
             let (restored, request) =
                 state.restore_retiring_idle(self, descriptions.clone(), node, voters, completed)?;
             retiring = Some(restored);
@@ -1029,26 +1037,40 @@ impl Recovery {
                 Command::DoReconfiguration(request.clone()),
             )?
         };
-        delivery.send(primary, None).await?;
-        let incoming = primary
-            .receive(wire::deadline())
-            .await
-            .map_err(anyhow::Error::msg)?
-            .context("native replay deadline")?;
+        // Removing a copying Idle can cancel the stream without a reply.
+        // Retry only this frozen request within the overall recovery deadline.
+        let copying = opened_idle.is_some_and(|r| r.state == NativeReplicaState::InBuild);
+        let deadline = Instant::now() + Duration::from_millis(config.operation_timeout_ms);
+        let incoming = loop {
+            ensure!(
+                links.iter().flatten().all(Link::is_live),
+                "lost a survivor before dispatch"
+            );
+            delivery.clone().send(primary, None).await?;
+            let until = if copying {
+                deadline.min(Instant::now() + Duration::from_millis(config.retry_interval_ms))
+            } else {
+                wire::deadline()
+            };
+            if let Some(incoming) = primary.receive(until).await.map_err(anyhow::Error::msg)? {
+                break incoming;
+            }
+            ensure!(
+                copying && Instant::now() < deadline,
+                "native replay deadline"
+            );
+        };
         ensure!(
             incoming.reply.is_none() && links.iter().flatten().all(Link::is_live),
             "lost a survivor before replay"
         );
         let (evidence, _) = Evidence::receive(primary_index, primary, incoming).await?;
         if let Some(mut restored) = retiring {
-            if let Some(ready) = inventories[primary_index]
-                .iter()
-                .find(|r| r.current_role == NativeReplicaRole::Idle)
-            {
+            if let Some(opened) = opened_idle {
                 ensure!(
                     matches!(evidence.report.as_ref(), crate::operations::Report::RemoveReplicaReply(reply)
-                    if crate::matches_idle_removal(&self.unit(config)?, ready, reply)),
-                    "removal reply changed the Ready Idle reported by the Primary"
+                    if crate::matches_idle_removal(&self.unit(config)?, opened, reply)),
+                    "removal reply changed the opened Idle reported by the Primary"
                 );
             }
             restored.accept_idle_replay(&evidence)?;

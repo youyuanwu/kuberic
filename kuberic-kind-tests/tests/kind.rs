@@ -50,6 +50,32 @@ fn healthy_fm_restart_after_failed_idle_readmission() {
 
 #[test]
 #[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn before_idle_remove_fm_restart_during_copy_under_original_primary() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RetryIdle {
+            cut: IdleCut::Copy,
+            promoted: false,
+            restart: IdleRestart::BeforeRemove,
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn before_idle_remove_fm_restart_during_copy_after_promotion() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RetryIdle {
+            cut: IdleCut::Copy,
+            promoted: true,
+            restart: IdleRestart::BeforeRemove,
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
 fn before_idle_remove_fm_restart_after_ready_build() {
     Cluster::from_env()
         .unwrap()

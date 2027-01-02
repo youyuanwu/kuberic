@@ -249,16 +249,17 @@ interruption of later repairs, switchover and teardown remain unsupported.
 ### Remaining recovery blockers
 
 [Failed Idle takeover](failed-idle-retirement.md#fm-restart-during-retirement)
-covers the first dispatch against a successful Ready build and completed
-native removal through cleanup and vacancy, including a reserved but
+covers the first Remove against an opened, copying or Ready Idle and
+completed native removal through cleanup and vacancy, including a reserved but
 unbound A.3. Once A.3 is bound, the build and admission gates above apply.
 
 [Fube R26](failed-idle-retirement.md#fube-r26) supports idempotent
 removal and grants replay for an unsent result after verified Idle exit.
 Kuberic accepts a matching retry echo on a drained route or after
 [one held removal result](failed-idle-retirement.md#unsent-removal-reply).
-An unfinished copy or a pending or failed RAP removal at inventory
-time still blocks retirement takeover.
+A [pending or failed RAP removal](failed-idle-retirement.md#pending-removal-at-takeover)
+at inventory time still blocks retirement takeover. Align the original
+FM's down descriptor with fube before adding recovery for `InDrop`.
 
 [The R10 recovery contract](fm-handover.md#r10-recovery-contract) provides typed bindings,
 membership-aware replay, fenced replacement and attach-first startup.

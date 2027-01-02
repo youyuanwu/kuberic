@@ -146,8 +146,10 @@ The Kubernetes journeys use disposable pairs and logical routing throughout.
   acknowledged data across generation negotiation and require a new Service
   write. The A.3 case then promotes the rebuilt member in another repair.
 - [x] **FM restart before Idle removal:** [KinD](../../kuberic-kind-tests/README.md#restart-during-idle-retirement)
-  holds dispatch after the retirement commit. Require the original Ready
-  build, no previous removal and a successful successor-generation reply.
+  holds dispatch after the retirement commit. Require no previous removal
+  and a successful successor-generation reply. Exercise a Ready build and
+  an unfinished copy under both Primary histories. Only the successor can
+  cancel the held stream, and cancellation must not count as removal.
 - [x] **R26 removal replies:** [FM reconciliation](../../kuberic-tests/tests/reconciliation.rs)
   rejects an echo before retry and a changed replica instance. After retry,
   accept the Dropped result or the exact request echo. Late replies for

@@ -633,6 +633,14 @@ fn failed_idle_requires_exit_and_exact_primary_removal_before_one_new_assignment
             let retirement = recovery.retiring_idle().unwrap();
             let service = config.service.native();
             assert!(retirement.unremoved_idle(&service, &reply.replica));
+            let mut copying = reply.replica.clone();
+            copying.state = NativeReplicaState::InBuild;
+            assert_eq!(
+                retirement.unremoved_idle(&service, &copying),
+                cut != "ready"
+            );
+            copying.replication_endpoint.clear();
+            assert!(!retirement.unremoved_idle(&service, &copying));
             let mut stale = reply.replica.clone();
             stale.node.instance -= 1;
             assert!(!retirement.unremoved_idle(&service, &stale));

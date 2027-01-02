@@ -244,13 +244,17 @@ does not let the successor skip replay.
    except for the single successful removal result described below.
    If B retains a successful removal, require the exact original request
    and no Idle in either inventory. If removal never started, require
-   `idleRemoved: false`, the exact completed build, no native removal record
-   and A.2 as a Ready Idle only in B's inventory. It is not a third voter.
+   `idleRemoved: false`, no native removal record and the exact opened
+   A.2 only in B's inventory. It is not a third voter. A completed build
+   reports Ready. [Unfinished copy][copy-handover] reports InBuild with
+   the endpoint from Open, and is ineligible if FM already accepted Ready.
 3. Send the frozen InBuild or Ready request at B. This is a first dispatch
-   or an exact duplicate, never a retry of a pending or failed RAP call.
-   For first dispatch, match the Dropped reply against the Ready endpoint
-   even if the old FM had not accepted the Add reply. For a completed
-   removal, verify the Primary's original FM and RAP operations and
+   or an exact duplicate. If copy was still running at takeover, the first
+   Remove can cancel the stream without replying. Retry the frozen request
+   at the FM retry interval within the same recovery deadline. Neither
+   cancellation nor timeout counts as removal. Match the Dropped reply
+   against the opened endpoint even if the old FM had not accepted Add.
+   For a completed removal, verify the Primary's original FM and RAP operations and
    opened endpoint separately from the new generation's request echo.
    Commit `idleRemoved: true` and return to `Restoring` before releasing
    A.2 or resuming interrupted cleanup. Commit vacancy only after both
@@ -288,6 +292,16 @@ local write substitutes for FM acceptance and the `idleRemoved` commit.
 A lost status write after delivery leaves the original route drained.
 The FM sends the same retry, but there is no held action to supersede.
 
+### Pending removal at takeover
+
+Do not confuse a copying Idle **before** the first Remove with one already
+in `InDrop`. Fube's [pending-removal inventory][in-drop] requires the
+original FM request to mark the Idle Dropped and down. Kuberic currently
+freezes the InBuild or Ready request instead. The successor cannot change
+that request after dispatch. A removal that is still pending or failed
+at inventory time remains unsupported; its absence of a success reply is
+not evidence of removal.
+
 ## Acceptance gates
 
 | Layer | Required result |
@@ -297,6 +311,8 @@ The FM sends the same retry, but there is no held action to supersede.
 | fube processes | For both Primary histories, interrupt copy, hold a successful build reply, and lose an accepted Ready Idle before admission. Exercise cancellation then retry, and a lost Remove reply. Require unchanged B/C processes and E, one successful A.3 copy and one E+1 admission. Keep the existing [link-loss refusal][refusal]. |
 | Kuberic local and KinD | Race EOF, verified exit, admission and conflicting/lost status writes. No exit proof or no native removal means no A.3. Verify fresh UIDs, retained survivor identities, acknowledged data and continuing writes after promoting A.3, then finalizer-driven teardown. Keep [refusal cases][kind] as test-only controls. |
 
+[copy-handover]: ../../fube/docs/cluster/ExternalRaDispatch.md#r22-fm-takeover-during-unfinished-repair-copy
+[in-drop]: ../../fube/docs/cluster/ExternalRaDispatch.md#r23-fm-retry-of-a-pending-idle-removal
 [lifecycle]: https://learn.microsoft.com/en-us/azure/service-fabric/service-fabric-concepts-replica-lifecycle#replicas-of-stateful-services
 [snapshot]: https://github.com/microsoft/service-fabric/commit/3cccfcae4eac60f990e5fb31152d8aa93930619d
 [down]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/fm/FailoverUnit.cpp#L1274-L1346

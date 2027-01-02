@@ -544,6 +544,14 @@ impl Cluster {
         let mut restart = None;
         let mut recovered = false;
         let unsent_removal = scenario.retirement_restart() == Some(IdleRestart::UnsentRemoval);
+        let copying_at_restart = matches!(
+            scenario,
+            Scenario::RetryIdle {
+                cut: IdleCut::Copy,
+                restart: IdleRestart::BeforeRemove,
+                ..
+            }
+        );
         loop {
             let job: Value = serde_json::from_str(
                 &self.kubectl(&["-n", namespace, "get", "job", "driver", "-o", "json"])?,
@@ -662,24 +670,10 @@ impl Cluster {
                                     && crash["pod_uid"] == cohort.bindings[victim].pod_uid,
                                 "missed the bound replacement: {crash}"
                             );
-                            // Do not turn the injected Idle loss into a second
-                            // failure by timing out the Primary's copy callback.
-                            let until = Instant::now() + Duration::from_secs(5);
-                            if copy {
-                                loop {
-                                    let current = self
-                                        .copy_barrier(namespace, &cohort, primary, false, false)?;
-                                    if current["retired"] == "cancelled" {
-                                        break;
-                                    }
-                                    ensure!(
-                                        Instant::now() < until,
-                                        "copy did not retire after Idle loss: {current}"
-                                    );
-                                    std::thread::sleep(Duration::from_millis(20));
-                                }
+                            if copy && !copying_at_restart {
+                                self.wait_copy_cancelled(namespace, &cohort, primary, 1)?;
                             }
-                            copy_released = true;
+                            copy_released = !copying_at_restart;
                             idle_crashed = true;
                         } else if event["event"] == "activation_bound" && !copy_released {
                             let (fresh, primary) =
@@ -921,7 +915,10 @@ impl Cluster {
                             let cmd =
                                 ["-n", namespace, "exec", "deployment/kuberic-operator", "--"];
                             self.kubectl(&[&cmd[..], &["/bin/kill", "-KILL", &pid]].concat())?;
-                            if release_during_negotiation {
+                            if copying_at_restart {
+                                self.wait_copy_cancelled(namespace, &cohort, removal_primary, 2)?;
+                                copy_released = true;
+                            } else if release_during_negotiation {
                                 let report = self.repair_barrier(
                                     namespace,
                                     &cohort,
@@ -1408,6 +1405,13 @@ impl Cluster {
                 && index == usize::from(scenario.secondary_first())
             {
                 let idle = &cohort.bindings[1 - index].pair.replica;
+                let copying = matches!(
+                    scenario,
+                    Scenario::RetryIdle {
+                        cut: IdleCut::Copy,
+                        ..
+                    }
+                );
                 ensure!(
                     status["fm_quiescent"] == true
                         && status["remote_builds"]
@@ -1415,11 +1419,15 @@ impl Cluster {
                             .is_some_and(|builds| builds.iter().any(|b| b["replica_id"]
                                 == idle.replica_id
                                 && b["replica_instance"] == idle.replica_instance
-                                && b["result"] == 0
-                                && b["ready"] == true
+                                && (if copying {
+                                    b["result"].is_null()
+                                } else {
+                                    b["result"] == 0
+                                })
+                                && b["ready"] == !copying
                                 && b["removal_started"] == false
                                 && b["queued_replies"] == 0)),
-                    "missed the unremoved Ready Idle: {status}"
+                    "missed the unremoved repair Idle: {status}"
                 );
             }
             if scenario.retirement_restart() == Some(IdleRestart::UnsentRemoval) {
@@ -2117,6 +2125,42 @@ impl Cluster {
         release: bool,
     ) -> Result<Value> {
         self.repair_barrier(namespace, cohort, index, hold, release, Barrier::Copy)
+    }
+
+    fn wait_copy_cancelled(
+        &self,
+        namespace: &str,
+        cohort: &kuberic_operator::FrozenCohort,
+        primary: usize,
+        generation: u64,
+    ) -> Result<()> {
+        let idle = &cohort.bindings[1 - primary].pair.replica;
+        let until = Instant::now() + Duration::from_secs(8);
+        loop {
+            let report = self.copy_barrier(namespace, cohort, primary, false, false)?;
+            let status = &report["status"];
+            // The callback marker can precede the next Node status snapshot.
+            if report["retired"] == "cancelled"
+                && status["logical_route"] == "Active"
+                && status["fm_instance"] == generation
+                && status["generations"]["send"] == generation
+                && status["generations"]["receive"] == generation
+                && status["remote_builds"].as_array().is_some_and(|builds| {
+                    builds.iter().any(|b| {
+                        b["replica_id"] == idle.replica_id
+                            && b["replica_instance"] == idle.replica_instance
+                            && b["removal_started"] == true
+                    })
+                })
+            {
+                return Ok(());
+            }
+            ensure!(
+                Instant::now() < until && report["retired"] != "completed",
+                "missing generation {generation} copy cancellation: {report}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     fn repair_barrier(

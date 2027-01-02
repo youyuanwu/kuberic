@@ -69,8 +69,9 @@ deletion. Only observing both resources absent permits the separate
 Only then can the FM allocate the next identity and bind new resource
 UIDs. A.1 and A.2 evidence stays until A.3 admission commits. The
 [retirement takeover](failed-idle-retirement.md#fm-restart-during-retirement)
-requires either an untouched Ready Idle and the retained A.2 Pod or the
-Primary's completed native removal. A deleting or missing Pod also requires
+requires either an opened Idle (copying or Ready) with no removal started
+and the retained A.2 Pod, or the Primary's completed native removal.
+A deleting or missing Pod also requires
 committed exit, removal and cleanup intent. A missing Pod
 alone never proves cleanup. A.3's replica identity may already be reserved
 while the binding still describes A.2.

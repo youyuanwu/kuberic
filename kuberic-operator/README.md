@@ -207,9 +207,10 @@ successor rechecks A.2's recorded physical exit and both live voters.
 The Primary must prove one of two cases:
 
 - **Removal not started:** retirement is committed with `idleRemoved: false`.
-  The Primary retains the exact successful build, reports A.2 as a Ready
-  Idle, has no removal record and has drained its FM route. The successor
-  sends the first `RemoveReplica`.
+  The Primary reports the exact opened A.2 as Ready or still copying,
+  has no removal record and has drained its FM route. The successor sends
+  the first `RemoveReplica`. If that only cancels copy, the FM retries
+  within the recovery deadline. Cancellation never authorizes cleanup.
 - **Removal completed:** the Primary verifies the original FM and RAP
   operations and the opened endpoint. The successor retries the frozen
   request, whether or not `idleRemoved: true` committed. An absent Idle
