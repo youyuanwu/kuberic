@@ -265,8 +265,20 @@ the other survivor at `0x3_0000_0004`. Both rounds retain the same previous
 configuration. Reject an epoch/candidate mismatch or another redirect.
 Never infer a redirect from LFUM or reconstruct it from LSNs.
 
-The candidate is a constraint on the result, not proof of election. Both
-survivors must retain a completed native failover and deactivation at T.
+**Before first dispatch**, both survivors can still be Ready Secondaries
+at C. Each must retain the completed three-member admission, no swap or
+progress query, no pending FM result and the joined failed peer binding.
+Require both LFUMs to agree on C, including the old Primary's endpoints,
+and compare those endpoints with the retained exit record. A mixed vote
+at C and T cannot authorize dispatch. Rebuild the original loss request
+and require its projection to equal the accepted loss. Resume
+`Reconfiguring` through the normal native proposal barrier. This starts
+the first `GetLSN` exchange; neither inventory is a promotion result.
+This path cannot dispatch an [undispatched redirect](#undispatched-redirect).
+
+The candidate is a constraint on the result, not proof of election. For
+**completed swap replay**, both survivors must retain a completed native
+failover and deactivation at T.
 The candidate must also retain successful local and remote progress for
 those exact voter incarnations. The FM does not compare LSNs to select a
 winner or send `GetLSN`. Both inventories must agree on the promoted
@@ -287,8 +299,15 @@ applies to the second round. The first candidate is now the responding
 Secondary. Its earlier recommendation cannot stand in for the second
 candidate's progress exchange. The survivors may finish the original
 exchange while negotiating, but cannot upload until the redirected swap
-completes. Restart before the redirected request is dispatched is not
-covered: a committed nomination alone is not a completed swap.
+completes.
+
+### Undispatched redirect
+
+**Blocked on fube R26.** After the parent commits a redirect but before
+the selected survivor starts its swap, the recommending RA is still at
+`ChangeConfiguration`. It cannot pass [logical inventory readiness](../../fube/crates/libs/fube-node/src/control/controlled/logical.rs).
+Neither survivor can prove a completed promotion. Keep routing disabled
+and retain the failed pair.
 
 ### Missing promotion peer replies
 

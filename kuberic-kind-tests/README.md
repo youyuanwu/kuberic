@@ -263,6 +263,13 @@ take over after a subsequent Primary crash.
 
 ## Restart during the promotion status commit
 
+`first_promotion_fm_restart` holds the initial loss after the candidate
+and epoch commit, before `DoReconfiguration`. Both survivors must still
+be Secondaries with no `GetLSN`, swap or Primary callback. The successor
+must dispatch the accepted nomination, not replay a result. Require a
+native election, one Primary callback, one replacement copy, subsequent
+promotion of the rebuilt member and continued writes.
+
 `pending_promotion_fm_restart` rejects the original operator's first
 two-voter status write after Primary loss. Both survivors must have
 completed the native swap while the parent still names the failed Primary.

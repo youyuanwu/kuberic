@@ -1142,6 +1142,24 @@ pub(crate) fn native_work_plan(observation: &Observation) -> Result<Option<Plan>
     }
     let canonical = authority.projection();
     #[cfg(feature = "kind-faults")]
+    if std::env::var_os("KUBERIC_TEST_HOLD_FIRST_PROMOTION").is_some()
+        && canonical == proposal.after()
+        && matches!(
+            proposal.pair_event(),
+            Some(kuberic_fm::PairEvent::Terminated(_))
+        )
+        && matches!(
+            canonical.accepted,
+            Some(kuberic_fm::AcceptedIntent::Loss {
+                configuration_epoch: 0x2_0000_0003,
+                candidate_node_id: Some(_),
+            })
+        )
+    {
+        eprintln!("holding first promotion before dispatch");
+        return Ok(Some(Plan::Wait));
+    }
+    #[cfg(feature = "kind-faults")]
     if std::env::var_os("KUBERIC_TEST_HOLD_REDIRECT").is_some()
         && canonical == proposal.after()
         && matches!(

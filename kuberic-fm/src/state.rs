@@ -747,6 +747,43 @@ impl State {
         Ok(recovered)
     }
 
+    pub(crate) fn restore_first_promotion(
+        &self,
+        recovery: &crate::Recovery,
+        descriptions: Vec<Option<NodeDescription>>,
+        baseline: ConfigurationReply,
+    ) -> Result<Self> {
+        let mut recovered = self.restore_nodes(recovery, descriptions)?;
+        let removed = recovery
+            .removed
+            .as_ref()
+            .context("missing failed Primary")?;
+        let original = self.config.primary_index()?;
+        recovered.primary = original;
+        let (request, transition) = recovered.loss_configuration(original, &baseline)?;
+        ensure!(
+            crate::RemovedPair::from_request(&removed.termination, &request).as_ref()
+                == Some(removed),
+            "original inventory changed the failed Primary endpoints"
+        );
+        recovered.pair_loss = Some(PairLoss {
+            node: original,
+            unit: baseline.unit.clone(),
+            report: None,
+            termination: Some(removed.termination.clone()),
+            reserved: None,
+        });
+        recovered.disconnected[original] = true;
+        recovered.configured = Some(baseline);
+        recovered.configuration = Some(request);
+        recovered.reconfiguration = Some(transition);
+        ensure!(
+            recovery.pending_removal.as_deref() == Some(&recovered.authority_projection()),
+            "first promotion changed the accepted loss"
+        );
+        Ok(recovered)
+    }
+
     pub(crate) fn restored_configuration(
         &self,
         recovery: &crate::Recovery,

@@ -194,8 +194,10 @@ candidate's RA instead observes LSNs 0 and 1 and recommends the survivor
 with the acknowledged write. The operator commits the redirect before
 dispatch; the first candidate catches up and can lead after another failure.
 The [promotion restart options](kuberic-operator/README.md#restart-before-the-promotion-status-commit)
-let the survivors finish an in-progress redirected swap and replay the
-result before or after the two-voter status write.
+cover dispatch of an untouched first nomination and completion of an
+in-progress redirected swap, including replay before or after the two-voter
+status write. An [undispatched redirect](docs/replica-manager/reconfiguration.md#undispatched-redirect)
+still blocks recovery.
 
 ### Replica restoration
 

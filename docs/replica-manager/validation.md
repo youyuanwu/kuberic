@@ -200,6 +200,12 @@ The Kubernetes journeys use disposable pairs and logical routing throughout.
   and accepted three-voter loss until both survivors prove removal. Require
   the successor's exact two-voter commit before replacement, unchanged
   Primary routing after repair and later promotion of the rebuilt member.
+- [x] **Before the first promotion request:** [KinD](../../kuberic-kind-tests/README.md#restart-during-the-promotion-status-commit)
+  holds the accepted loss before dispatch. Require two untouched Secondaries,
+  no election traffic until takeover, one promotion and no logical replay.
+  [Wire tests](../../kuberic-tests/tests/wire.rs) require dispatch permission
+  and reject even matching inventories that change the failed endpoint.
+- [ ] **Undispatched redirect:** [blocked on fube R26](reconfiguration.md#undispatched-redirect).
 - [x] **Primary promotion before status commit:** [KinD](../../kuberic-kind-tests/README.md#restart-during-the-promotion-status-commit)
   rejects the original owner's two-voter write after a completed swap.
   Exercise both the first candidate and the redirected winner after

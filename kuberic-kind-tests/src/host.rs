@@ -804,6 +804,8 @@ impl Cluster {
                                 Some("holding fresh replacement")
                             } else if scenario.first_build() {
                                 Some("holding first repair AddReplica before dispatch")
+                            } else if scenario == Scenario::FirstPromotionFmRestart {
+                                Some("holding first promotion before dispatch")
                             } else if scenario.holds_repair_commit() {
                                 Some("kuberic admission commit held")
                             } else {
@@ -1567,16 +1569,26 @@ impl Cluster {
                     "unexpected InDrop evidence at slot {index}: {status}"
                 );
             }
-            if let Some(barrier) = scenario.promotion_barrier() {
+            let first_dispatch = scenario == Scenario::FirstPromotionFmRestart;
+            let barrier = scenario.promotion_barrier();
+            if first_dispatch || barrier.is_some() {
                 let winner = scenario.promotion_winner();
                 let candidate = index == winner;
+                let awaiting_election =
+                    first_dispatch || barrier == Some(Barrier::PeerReply(PeerCut::Election));
                 let remote_lsn = i64::from(!scenario.unequal_progress());
                 // A candidate waiting for a held GetLSNReply can retry the
                 // same query. Count only deliveries not matched by the RA.
                 let mut queries = status["get_lsn_submissions"]
                     .as_u64()
                     .context("missing election query count")?;
-                if !candidate && barrier == Barrier::PeerReply(PeerCut::Election) {
+                if first_dispatch {
+                    ensure!(
+                        (queries > 0) == (!candidate && generation == 2),
+                        "unexpected election traffic before or after first dispatch: {status}"
+                    );
+                    queries = 0;
+                } else if !candidate && awaiting_election {
                     let retries = status["get_lsn_retries"]
                         .as_u64()
                         .context("missing election retry count")?;
@@ -1597,14 +1609,11 @@ impl Cluster {
                     queries
                 ]));
                 ensure!(
-                    status["logical_replays"] == u64::from(candidate && generation == 2)
+                    status["logical_replays"]
+                        == u64::from(!first_dispatch && candidate && generation == 2)
                         && status["build_callbacks"] == u64::from(candidate && generation == 2)
                         && status["primary_callbacks"]
-                            == u64::from(
-                                candidate
-                                    && (generation == 2
-                                        || barrier != Barrier::PeerReply(PeerCut::Election))
-                            ),
+                            == u64::from(candidate && (generation == 2 || !awaiting_election)),
                     "unexpected promotion replay or replacement copy: {status}"
                 );
                 if generation == 2 {
@@ -1648,9 +1657,27 @@ impl Cluster {
                         && status["peers_connected"] == 1
                         && status["get_lsn_submissions"].is_u64()
                         && status["activate_submissions"].is_u64()
-                        && status["replica_epoch"]["configuration"] == scenario.promotion_epoch(),
+                        && status["replica_epoch"]["configuration"]
+                            == if first_dispatch {
+                                0x1_0000_0002_i64
+                            } else {
+                                scenario.promotion_epoch()
+                            },
                     "unexpected promotion session at slot {index}: {status}"
                 );
+                if first_dispatch {
+                    ensure!(
+                        status["replica_role"] == 3
+                            && status["service_endpoint"] == ""
+                            && status["primary_swap_stage"].is_null()
+                            && status["local_configuration_complete"] == true
+                            && status["configuration_members"] == 3
+                            && status["control_pending"]["fm_replies"] == 0,
+                        "promotion already dispatched at slot {index}: {status}"
+                    );
+                    continue;
+                }
+                let barrier = barrier.context("missing promotion barrier")?;
                 if let Barrier::PeerReply(cut) = barrier {
                     let reply = &status["held_peer_reply"];
                     let progress = &status["failover_progress"];
@@ -2574,6 +2601,12 @@ fn scenario_resources(
             .find(|item| item["kind"] == "Deployment")
             .context("missing operator")?;
         if scenario.repairs_pair() {
+            if scenario == Scenario::FirstPromotionFmRestart {
+                deployment["spec"]["template"]["spec"]["containers"][0]["env"]
+                    .as_array_mut()
+                    .context("operator environment")?
+                    .push(json!({"name":"KUBERIC_TEST_HOLD_FIRST_PROMOTION","value":"1"}));
+            }
             if scenario.unequal_progress() {
                 deployment["spec"]["template"]["spec"]["containers"][0]["env"]
                     .as_array_mut()
@@ -2629,7 +2662,7 @@ fn scenario_resources(
                 || scenario.activation_slots().is_some()
                 || scenario.recovers_build()
                 || scenario.lost_configuration().is_some()
-                || scenario.promotion_barrier().is_some()
+                || scenario.pending_removal()
             {
                 json!([
                     "run",
@@ -2645,6 +2678,7 @@ fn scenario_resources(
                         Scenario::PendingRemovalFmRestart =>
                             "--experimental-pending-removal-restart",
                         Scenario::PendingPromotionFmRestart
+                        | Scenario::FirstPromotionFmRestart
                         | Scenario::RedirectedPromotionFmRestart =>
                             "--experimental-pending-promotion-restart",
                         _ if scenario.promotion_barrier().is_some() =>

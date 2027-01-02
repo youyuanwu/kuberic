@@ -705,6 +705,15 @@ fn redirected_promotion_fm_restart_replays_the_selected_winner_without_another_e
 
 #[test]
 #[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn first_promotion_fm_restart_dispatches_the_committed_nomination() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::FirstPromotionFmRestart)
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
 fn pending_promotion_fm_restart_commits_the_original_winner_without_another_election() {
     Cluster::from_env()
         .unwrap()

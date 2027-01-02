@@ -134,7 +134,13 @@ flags. The parent must still name the failed Primary, all three original
 voters and the exact nominated candidate in the accepted loss. The retained
 loss must include both old Primary endpoints and the original crash evidence.
 
-The successor requires a [completed native promotion](../docs/replica-manager/reconfiguration.md#pending-primary-promotion)
+If both survivors still have the original three-member configuration
+and neither started the first election, the successor can dispatch the
+accepted first nomination. It checks both inventories against the retained
+loss before allowing native `GetLSN`. This does not cover a
+[redirect awaiting dispatch](../docs/replica-manager/reconfiguration.md#undispatched-redirect).
+
+Otherwise the successor requires a [completed native promotion](../docs/replica-manager/reconfiguration.md#pending-primary-promotion)
 with matching inventories, election progress and an exact replay from that
 candidate. It accepts the first candidate or the other survivor after
 one committed redirect at the next Primary epoch. It does not rerun the

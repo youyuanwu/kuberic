@@ -183,7 +183,10 @@ pub(super) fn prepare_replay(
             Err("missing replay state".into())
         };
     };
-    let primary = config.node.identity.id == recovery.expected.primary_node_id;
+    let membership = recovery
+        .promotion_baseline(state.body.unit.current.configuration)
+        .unwrap_or(&recovery.expected);
+    let primary = config.node.identity.id == membership.primary_node_id;
     if primary != state.fm_primary
         || primary != (state.body.replica.current_role == NativeReplicaRole::Primary)
     {

@@ -295,6 +295,16 @@ impl Recovery {
             .is_some_and(|r| r.service_endpoint.is_some())
     }
 
+    /// Only the first nomination can still have two untouched Secondaries
+    /// at the last committed epoch. A redirect needs first-round evidence.
+    pub fn promotion_baseline(&self, epoch: i64) -> Option<&CompletedConfiguration> {
+        let before = self.pending_removal.as_ref()?.completed.as_ref()?;
+        (self.primary_removed()
+            && epoch == before.configuration_epoch
+            && epoch.checked_add(0x1_0000_0001) == Some(self.expected.configuration_epoch))
+        .then_some(before)
+    }
+
     pub fn validate(&self, config: &Config) -> Result<()> {
         self.layout(config).map(|_| ())
     }
@@ -969,9 +979,19 @@ impl Recovery {
                 .prepare_lfum_upload(link)
                 .await
                 .map_err(anyhow::Error::msg)?;
-            inventories[index] = self.inventory(config, index, &body)?;
+            let baseline = body.units.0.first().and_then(|info| {
+                self.promotion_baseline(info.unit.current.configuration)
+                    .map(|completed| Self {
+                        expected: completed.clone(),
+                        removed: None,
+                        pending_removal: None,
+                        ..self.clone()
+                    })
+            });
+            let view = baseline.as_ref().unwrap_or(self);
+            inventories[index] = view.inventory(config, index, &body)?;
             if self.repair_assignment().is_none() {
-                let request = self.reconstruct(config, &inventories[index])?;
+                let request = view.reconstruct(config, &inventories[index])?;
                 ensure!(
                     replay.as_ref().is_none_or(|old| old == &request),
                     "survivor LFUM views disagree"
@@ -994,6 +1014,12 @@ impl Recovery {
             "lost a participant before replay"
         );
         let primary = links[primary_index].as_ref().context("missing Primary")?;
+        if let Some(original) = replay.as_ref().filter(|r| {
+            self.promotion_baseline(r.expected.unit.current.configuration)
+                .is_some()
+        }) {
+            return state.restore_first_promotion(self, descriptions, original.expected.clone());
+        }
         if self.first_build_target().is_some()
             && replacement.is_some_and(|index| inventories[index].is_empty())
         {

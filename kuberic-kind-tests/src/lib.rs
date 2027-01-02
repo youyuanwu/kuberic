@@ -164,6 +164,7 @@ pub enum Scenario {
     },
     PendingRemovalFmRestart,
     PendingPromotionFmRestart,
+    FirstPromotionFmRestart,
     ActivePromotionFmRestart,
     CatchupFmRestart(CatchupCut),
     PeerPromotionFmRestart(PeerCut),
@@ -426,6 +427,7 @@ impl Scenario {
                 self,
                 Self::PendingRemovalFmRestart
                     | Self::PendingPromotionFmRestart
+                    | Self::FirstPromotionFmRestart
                     | Self::RedirectedPromotionFmRestart
             )
     }
@@ -454,6 +456,7 @@ impl Scenario {
             Self::RemovedPrimaryFmRestart
             | Self::RedirectedRemovalFmRestart
             | Self::PendingVoterVacancyFmRestart
+            | Self::FirstPromotionFmRestart
             | Self::PendingPromotionFmRestart
             | Self::RedirectedPromotionFmRestart => Some(1),
             _ => None,
@@ -618,6 +621,7 @@ impl Scenario {
             }
             Self::PendingRemovalFmRestart => "pending-removal-fm-restart",
             Self::PendingPromotionFmRestart => "pending-promotion-fm-restart",
+            Self::FirstPromotionFmRestart => "first-promotion-fm-restart",
             Self::ActivePromotionFmRestart => "active-promotion-fm-restart",
             Self::CatchupFmRestart(CatchupCut::Install) => "catchup-install-fm-restart",
             Self::CatchupFmRestart(CatchupCut::Quorum) => "catchup-quorum-fm-restart",

@@ -1015,7 +1015,8 @@ impl Host {
             return Ok(Replay::Build);
         }
         let state = snapshot.committed.ok_or("missing stable replica")?;
-        let epoch = recovery.expected.configuration_epoch;
+        let baseline = recovery.promotion_baseline(state.body.unit.current.configuration);
+        let epoch = baseline.unwrap_or(&recovery.expected).configuration_epoch;
         let removed = if recovery.launch_pending {
             recovery.build_peer()
         } else {
@@ -1036,6 +1037,22 @@ impl Host {
                 || state.swap.is_some()
             {
                 return Err("build recovery requires the original opened Idle".into());
+            }
+        } else if baseline.is_some() {
+            let request = retained_request(&state)?;
+            let failed = removed.ok_or("missing original Primary")?;
+            if state.fm_primary
+                || state.body.replica.current_role != NativeReplicaRole::Secondary
+                || state.swap.is_some()
+                || state.progress_query.is_some()
+                || request.replicas.0.len() != 3
+                || !self
+                    .peers
+                    .iter()
+                    .any(|p| p.placement == *failed && matches!(p.binding, Binding::Closed(_)))
+                || node.pending_fm_replies().next().is_some()
+            {
+                return Err("first promotion requires the untouched survivor pair".into());
             }
         } else {
             let request = retained_request(&state)?;
