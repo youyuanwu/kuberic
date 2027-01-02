@@ -654,15 +654,31 @@ fn failed_idle_requires_exit_and_exact_primary_removal_before_one_new_assignment
             let mut already_removed = retirement.clone();
             already_removed.before.repair.as_mut().unwrap().idle_removed = Some(true);
             assert!(!already_removed.unremoved_idle(&service, &reply.replica));
-            assert_eq!(
-                request.replica,
-                if cut == "ready" {
-                    reply.replica.clone()
-                } else {
-                    decode_add_replica(&build.message).unwrap().0.replica
-                }
-            );
+            let mut expected = decode_add_replica(&build.message).unwrap().0.replica;
+            expected.current_role = NativeReplicaRole::None;
+            expected.state = NativeReplicaState::Dropped;
+            expected.up = false;
+            if cut == "ready" {
+                expected
+                    .replication_endpoint
+                    .clone_from(&reply.replica.replication_endpoint);
+            }
+            assert_eq!(request.replica, expected);
             reply.replica.state = NativeReplicaState::Dropped;
+            let mut in_drop = reply.replica.clone();
+            assert!(!retirement.unremoved_idle(&service, &in_drop));
+            in_drop.up = false;
+            assert!(retirement.unremoved_idle(&service, &in_drop));
+            assert!(!already_removed.unremoved_idle(&service, &in_drop));
+            assert!(!retirement.unremoved_idle(&service, &request.replica));
+            let mut report = reply.clone();
+            report.replica = in_drop;
+            assert!(state
+                .propose_observation(
+                    build.node,
+                    &remove_replica_reply_message(&report, Owner::Fm).unwrap()
+                )
+                .is_err());
             let result = remove_replica_reply_message(&reply, Owner::Fm).unwrap();
             assert!(state.propose_observation(2, &result).is_err());
             for change in 0..5 {

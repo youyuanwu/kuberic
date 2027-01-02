@@ -544,6 +544,14 @@ impl Cluster {
         let mut restart = None;
         let mut recovered = false;
         let unsent_removal = scenario.retirement_restart() == Some(IdleRestart::UnsentRemoval);
+        let fail_removal = matches!(
+            scenario,
+            Scenario::RetryIdle {
+                cut: IdleCut::Ready,
+                restart: IdleRestart::InDrop,
+                ..
+            }
+        );
         let copying_at_restart = matches!(
             scenario,
             Scenario::RetryIdle {
@@ -628,7 +636,7 @@ impl Cluster {
                                     continue;
                                 }
                             }
-                            if unsent_removal {
+                            if unsent_removal || fail_removal {
                                 self.repair_barrier(
                                     namespace,
                                     &cohort,
@@ -876,7 +884,7 @@ impl Cluster {
                                 check_copy_build(&cohort, &report)?;
                             }
                             let removal_primary = usize::from(scenario.secondary_first());
-                            if unsent_removal {
+                            if unsent_removal || fail_removal {
                                 let report = self.repair_barrier(
                                     namespace,
                                     &cohort,
@@ -892,6 +900,16 @@ impl Cluster {
                                     report["status"]["control_pending"]["fm_replies"] == 0,
                                     "removal already replied: {report}"
                                 );
+                                if fail_removal {
+                                    self.repair_barrier(
+                                        namespace,
+                                        &cohort,
+                                        removal_primary,
+                                        false,
+                                        true,
+                                        Barrier::FailIdleRemoval,
+                                    )?;
+                                }
                             }
                             let held_reply = lost_build
                                 || scenario.lost_configuration().is_some()
@@ -1117,6 +1135,7 @@ impl Cluster {
                     Scenario::LostBuildReplyFmRestart | Scenario::RetryIdle { .. }
                 ) && !copy_released)
                     || ((unsent_removal
+                        || (fail_removal && restart.is_none())
                         || scenario.held_copy_slots().is_some()
                         || scenario.lost_configuration().is_some())
                         && !role_released));
@@ -1438,6 +1457,33 @@ impl Cluster {
                         && status["control_pending"]["uncertain"] == 0
                         && status["control_pending"]["in_flight"] == false,
                     "unexpected held removal replay or delivery at slot {index}: {status}"
+                );
+            }
+            if scenario.retirement_restart() == Some(IdleRestart::InDrop) {
+                let pending = &status["pending_idle_removal"];
+                let primary = usize::from(scenario.secondary_first());
+                let idle = &cohort.bindings[1 - primary].pair.replica;
+                ensure!(
+                    status["logical_replays"] == 0
+                        && status["control_pending"]["fm_replies"] == 0
+                        && if generation == 1 && index == primary {
+                            pending["replica_id"] == idle.replica_id
+                                && pending["replica_instance"] == idle.replica_instance
+                                && if matches!(
+                                    scenario,
+                                    Scenario::RetryIdle {
+                                        cut: IdleCut::Copy,
+                                        ..
+                                    }
+                                ) {
+                                    pending["result"].is_null()
+                                } else {
+                                    pending["result"].as_i64().is_some_and(|r| r != 0)
+                                }
+                        } else {
+                            pending.is_null()
+                        },
+                    "unexpected InDrop evidence at slot {index}: {status}"
                 );
             }
             if let Some(barrier) = scenario.promotion_barrier() {
@@ -2199,6 +2245,7 @@ impl Cluster {
         match barrier {
             Barrier::Copy => {}
             Barrier::IdleRemoval => arguments.push("--idle-removal"),
+            Barrier::FailIdleRemoval => arguments.extend(["--idle-removal", "--fail-removal"]),
             Barrier::BuildReplay => arguments.push("--build-replay"),
             Barrier::NegotiatingCopy => arguments.extend(["--build-replay", "--during-copy"]),
             Barrier::ConfigurationReplay(cut) => {

@@ -58,6 +58,8 @@ enum Operation {
     CopyBarrier {
         #[arg(long, conflicts_with_all = ["activation", "promotion", "build_replay", "configuration_replay", "catchup", "peer_reply"])]
         idle_removal: bool,
+        #[arg(long, requires_all = ["idle_removal", "release"])]
+        fail_removal: bool,
         #[arg(long, value_enum, conflicts_with_all = ["activation", "promotion", "build_replay", "configuration_replay", "catchup"])]
         peer_reply: Option<PeerCut>,
         #[arg(long, value_enum, conflicts_with_all = ["activation", "promotion", "build_replay", "configuration_replay"])]
@@ -137,6 +139,7 @@ async fn main() -> Result<()> {
         }
         Operation::CopyBarrier {
             idle_removal,
+            fail_removal,
             peer_reply,
             catchup,
             configuration_replay,
@@ -156,7 +159,9 @@ async fn main() -> Result<()> {
                     node_index,
                     hold,
                     release,
-                    if idle_removal {
+                    if fail_removal {
+                        driver::Barrier::FailIdleRemoval
+                    } else if idle_removal {
                         driver::Barrier::IdleRemoval
                     } else if let Some(cut) = peer_reply {
                         driver::Barrier::PeerReply(cut)

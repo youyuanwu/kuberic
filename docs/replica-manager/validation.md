@@ -152,8 +152,13 @@ The Kubernetes journeys use disposable pairs and logical routing throughout.
   cancel the held stream, and cancellation must not count as removal.
 - [x] **R26 removal replies:** [FM reconciliation](../../kuberic-tests/tests/reconciliation.rs)
   rejects an echo before retry and a changed replica instance. After retry,
-  accept the Dropped result or the exact request echo. Late replies for
-  A.2 must not complete A.3's build.
+  accept the opened Dropped result or the exact role-less, down request
+  echo. A Dropped/down Idle in LFUM is neither reply. Late replies for A.2
+  must not complete A.3's build.
+- [x] **FM restart in InDrop:** [KinD](../../kuberic-kind-tests/README.md#pending-rap-removal)
+  interrupts the original FM after copy cancellation or an injected RAP
+  failure. Require a pending removal with no queued success, a fresh
+  successor retry and removal acceptance before cleanup and promotion.
 - [x] **Production replay of an unsent removal:** [KinD](../../kuberic-kind-tests/README.md#unsent-removal-reply)
   finishes the application callback after disconnect under both Primary
   histories. Require one replay on the Primary without another application

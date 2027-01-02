@@ -394,6 +394,13 @@ impl Host {
             status["fm_quiescent"] = (p.drained && self.held_input() == 0).into();
         }
         if let (Some(node), Some(state)) = (&self.node, state) {
+            #[cfg(feature = "kind-faults")]
+            if let Some(pending) = state.pending_repair_removal() {
+                status["pending_idle_removal"] = serde_json::json!({
+                    "replica_id": pending.replica.id, "replica_instance": pending.replica.instance,
+                    "result": pending.result,
+                });
+            }
             let queued_replies = |body: &Configuration| {
                 let expected = handover::success(body);
                 node.pending_fm_replies()

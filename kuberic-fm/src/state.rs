@@ -31,12 +31,23 @@ pub(crate) fn repair_target(placement: &crate::Placement, service: &Service) -> 
     })
 }
 
+pub(crate) fn dropped_idle(mut replica: Replica) -> Replica {
+    replica.up = false;
+    replica.state = NativeReplicaState::Dropped;
+    replica.current_role = NativeReplicaRole::None;
+    replica
+}
+
+/// RAP removes the opened Idle, not the FM's down, role-less descriptor
+/// or the Primary's Dropped/down InDrop inventory entry.
 pub fn matches_idle_removal(
     unit: &FailoverUnit,
     target: &Replica,
     reply: &RemoveReplicaReply,
 ) -> bool {
     let mut expected = target.clone();
+    expected.up = true;
+    expected.current_role = NativeReplicaRole::Idle;
     expected.state = NativeReplicaState::Dropped;
     if expected.replication_endpoint.is_empty() {
         expected
@@ -1002,7 +1013,7 @@ impl State {
                     .idle_loss
                     .as_ref()
                     .filter(|loss| {
-                        loss.termination.is_some() && loss.target.state == NativeReplicaState::Ready
+                        loss.termination.is_some() && !loss.target.replication_endpoint.is_empty()
                     })
                     .map(|loss| loss.target.replication_endpoint.clone()),
                 node_id: termination.placement.identity.id.clone(),
@@ -3329,11 +3340,13 @@ impl State {
         self.idle_loss = Some(IdleLoss {
             reserved: None,
             original: pair.predecessor.clone(),
-            target: repair
-                .built
-                .as_ref()
-                .map_or(&repair.target, |reply| &reply.replica)
-                .clone(),
+            target: dropped_idle(
+                repair
+                    .built
+                    .as_ref()
+                    .map_or(&repair.target, |reply| &reply.replica)
+                    .clone(),
+            ),
             started: self.now,
             termination: None,
             retried: false,

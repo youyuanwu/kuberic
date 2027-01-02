@@ -458,6 +458,7 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                 let committed = !matches!(
                                     cut,
                                     crate::IdleRestart::BeforeRemove
+                                        | crate::IdleRestart::InDrop
                                         | crate::IdleRestart::UnsentRemoval
                                         | crate::IdleRestart::PendingRemoval
                                 );
@@ -527,7 +528,10 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                     );
                                     retirement_held = true;
                                 }
-                                if cut == crate::IdleRestart::UnsentRemoval {
+                                if matches!(
+                                    cut,
+                                    crate::IdleRestart::InDrop | crate::IdleRestart::UnsentRemoval
+                                ) {
                                     ensure!(
                                         if repair.idle_removed == Some(true) {
                                             native.owner.holder_id != owner.holder_id

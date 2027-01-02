@@ -122,6 +122,7 @@ pub async fn probe_node_authority(
 pub enum Barrier {
     Copy,
     IdleRemoval,
+    FailIdleRemoval,
     BuildReplay,
     NegotiatingCopy,
     ConfigurationReplay(ConfigurationCut),
@@ -229,7 +230,7 @@ pub fn copy_barrier(
         cohort.allocation.spec.service.application_type,
         cohort.allocation.spec.service.application_number,
     ));
-    if barrier == Barrier::IdleRemoval {
+    if matches!(barrier, Barrier::IdleRemoval | Barrier::FailIdleRemoval) {
         ensure!(
             node_index < 2 && status["replica_role"] == 4,
             "expected the surviving Primary"
@@ -249,20 +250,36 @@ pub fn copy_barrier(
         let reached =
             held.exists() && std::fs::read_to_string(&held)? == idle.replica.replica_id.to_string();
         if release {
+            let fail = barrier == Barrier::FailIdleRemoval;
             ensure!(
                 reached
-                    && status["logical_route"] == "Disconnected"
+                    && status["logical_route"] == if fail { "Active" } else { "Disconnected" }
                     && status["generations"]["send"] == 1
                     && status["generations"]["receive"] == 1,
-                "missed the original FM disconnect: {status}"
+                "unexpected original FM route at removal release: {status}"
             );
-            // The FM retry must echo the request without a second RAP callback.
-            std::fs::write(
-                work.join("local-idle-removal-retry.block"),
-                b"unexpected retry",
-            )?;
+            if fail {
+                std::fs::write(work.join("local-idle-removal.fail"), b"fail first removal")?;
+            } else {
+                // The FM retry must echo the request without a second RAP callback.
+                std::fs::write(
+                    work.join("local-idle-removal-retry.block"),
+                    b"unexpected retry",
+                )?;
+            }
             std::fs::remove_file(gate)?;
             std::fs::write(released, b"finish Idle removal")?;
+            if fail {
+                let until = Instant::now() + Duration::from_secs(3);
+                while !status["pending_idle_removal"]["result"]
+                    .as_i64()
+                    .is_some_and(|r| r != 0)
+                {
+                    ensure!(Instant::now() < until, "RAP failure not observed: {status}");
+                    std::thread::sleep(Duration::from_millis(20));
+                    status = inspect_node(cohort, node_index)?;
+                }
+            }
         }
         return Ok(serde_json::json!({
             "event": "copy_barrier", "set_uid": cohort.allocation.resource_uid,
@@ -294,6 +311,7 @@ pub fn copy_barrier(
             Barrier::Activation => ("local-secondary-role", "Secondary"),
             Barrier::Copy
             | Barrier::IdleRemoval
+            | Barrier::FailIdleRemoval
             | Barrier::BuildReplay
             | Barrier::NegotiatingCopy
             | Barrier::PeerReply(_) => {

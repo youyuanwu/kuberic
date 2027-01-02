@@ -105,6 +105,7 @@ impl ConfigurationCut {
 pub enum IdleRestart {
     None,
     BeforeRemove,
+    InDrop,
     UnsentRemoval,
     PendingRemoval,
     Removed,
@@ -174,6 +175,7 @@ impl Scenario {
             Self::RetryIdle {
                 restart:
                     cut @ (IdleRestart::BeforeRemove
+                    | IdleRestart::InDrop
                     | IdleRestart::UnsentRemoval
                     | IdleRestart::PendingRemoval
                     | IdleRestart::Removed
@@ -300,7 +302,10 @@ impl Scenario {
             || self.retirement_restart().is_some_and(|cut| {
                 !matches!(
                     cut,
-                    IdleRestart::Removed | IdleRestart::BeforeRemove | IdleRestart::UnsentRemoval
+                    IdleRestart::Removed
+                        | IdleRestart::BeforeRemove
+                        | IdleRestart::InDrop
+                        | IdleRestart::UnsentRemoval
                 )
             })
             || matches!(
@@ -443,6 +448,10 @@ impl Scenario {
                 restart: IdleRestart::BeforeRemove,
                 ..
             } => "before-idle-remove-fm-restart",
+            Self::RetryIdle {
+                restart: IdleRestart::InDrop,
+                ..
+            } => "in-drop-idle-fm-restart",
             Self::RetryIdle {
                 restart: IdleRestart::UnsentRemoval,
                 ..

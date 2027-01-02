@@ -30,8 +30,8 @@ pub struct IdleRetirement {
 }
 
 impl IdleRetirement {
-    /// Only the Primary can report the opened Idle. An accepted Add rules
-    /// out unfinished copy and fixes the Ready endpoint.
+    /// LFUM keeps the Idle role even when InDrop is reported Dropped/down.
+    /// An accepted Add rules out unfinished copy and fixes the endpoint.
     pub fn unremoved_idle(&self, service: &Service, opened: &Replica) -> bool {
         let Some(repair) = &self.before.repair else {
             return false;
@@ -42,10 +42,12 @@ impl IdleRetirement {
             || opened.replication_endpoint.is_empty()
             || !matches!(
                 opened.state,
-                NativeReplicaState::InBuild | NativeReplicaState::Ready
+                NativeReplicaState::InBuild
+                    | NativeReplicaState::Ready
+                    | NativeReplicaState::Dropped
             )
             || repair.idle_ready_endpoint.as_ref().is_some_and(|e| {
-                opened.state != NativeReplicaState::Ready || *e != opened.replication_endpoint
+                opened.state == NativeReplicaState::InBuild || *e != opened.replication_endpoint
             })
         {
             return false;
@@ -55,6 +57,7 @@ impl IdleRetirement {
             return false;
         };
         expected.state = opened.state;
+        expected.up = opened.state != NativeReplicaState::Dropped;
         expected
             .replication_endpoint
             .clone_from(&opened.replication_endpoint);
@@ -80,13 +83,12 @@ impl IdleRetirement {
         let mut replica = crate::state::repair_target(&self.assignment.replacement, &service)?;
         if let Some(endpoint) = &repair.idle_ready_endpoint {
             ensure!(!endpoint.is_empty(), "empty Ready Idle endpoint");
-            replica.state = NativeReplicaState::Ready;
             replica.replication_endpoint.clone_from(endpoint);
         }
         Ok(RemoveReplica {
             unit,
             service,
-            replica,
+            replica: crate::state::dropped_idle(replica),
         })
     }
 
@@ -1037,9 +1039,14 @@ impl Recovery {
                 Command::DoReconfiguration(request.clone()),
             )?
         };
-        // Removing a copying Idle can cancel the stream without a reply.
-        // Retry only this frozen request within the overall recovery deadline.
-        let copying = opened_idle.is_some_and(|r| r.state == NativeReplicaState::InBuild);
+        // Cancellation and failed RAP removal leave InDrop without an ACK.
+        // Only a fresh RAP success can complete these unfinished operations.
+        let unfinished = opened_idle.is_some_and(|r| {
+            matches!(
+                r.state,
+                NativeReplicaState::InBuild | NativeReplicaState::Dropped
+            )
+        });
         let deadline = Instant::now() + Duration::from_millis(config.operation_timeout_ms);
         let incoming = loop {
             ensure!(
@@ -1047,7 +1054,7 @@ impl Recovery {
                 "lost a survivor before dispatch"
             );
             delivery.clone().send(primary, None).await?;
-            let until = if copying {
+            let until = if unfinished {
                 deadline.min(Instant::now() + Duration::from_millis(config.retry_interval_ms))
             } else {
                 wire::deadline()
@@ -1056,7 +1063,7 @@ impl Recovery {
                 break incoming;
             }
             ensure!(
-                copying && Instant::now() < deadline,
+                unfinished && Instant::now() < deadline,
                 "native replay deadline"
             );
         };

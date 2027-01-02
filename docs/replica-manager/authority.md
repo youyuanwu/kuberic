@@ -61,7 +61,9 @@ If the [bound Idle fails before admission](reconfiguration.md#replacement-loss-d
 The original owner commits it together with `repair.idleRemoved: false`,
 excluding `admitRepair` for A.2. If it already accepted the Ready Idle,
 `repair.idleReadyEndpoint` freezes the endpoint for exact removal replay.
-Otherwise the request uses the original InBuild descriptor. Native removal
+The FM marks the non-member Dropped/down and clears its role. Without
+an accepted Add, the request carries no endpoint even if the Primary
+reports one during handover. Native removal
 acceptance changes `idleRemoved` to `true`. After rechecking A.2's exit,
 the operator commits `failedReplacement.cleanupStarted` before requesting
 deletion. Only observing both resources absent permits the separate
@@ -69,8 +71,8 @@ deletion. Only observing both resources absent permits the separate
 Only then can the FM allocate the next identity and bind new resource
 UIDs. A.1 and A.2 evidence stays until A.3 admission commits. The
 [retirement takeover](failed-idle-retirement.md#fm-restart-during-retirement)
-requires either an opened Idle (copying or Ready) with no removal started
-and the retained A.2 Pod, or the Primary's completed native removal.
+requires the retained A.2 Pod for an opened Idle (copying or Ready) or
+[pending removal](failed-idle-retirement.md#pending-removal-at-takeover).
 A deleting or missing Pod also requires
 committed exit, removal and cleanup intent. A missing Pod
 alone never proves cleanup. A.3's replica identity may already be reserved

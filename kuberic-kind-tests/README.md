@@ -149,6 +149,15 @@ on the Primary only, an empty reply queue and a successor removal commit
 before cleanup. Admit A.3, promote it on the next failure, verify reads
 and writes, and require normal teardown.
 
+### Pending RAP removal
+
+`in_drop_idle_fm_restart` kills the operator after the first `RemoveReplica`
+has cancelled copy under the original Primary or failed in the application
+under a promoted Primary. Verify the exact pending A.2 removal, no queued
+reply and `idleRemoved: false`. The new FM must retry after activation,
+not supersede a held reply. Require the removal commit before cleanup,
+then verify A.3 admission, promotion, continuing writes and teardown.
+
 ### Recoverable retirement boundaries
 
 `before_idle_remove_fm_restart` holds the original operator after the

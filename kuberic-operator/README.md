@@ -204,13 +204,17 @@ These diagnostics are not a recovery store.
 Use `--experimental-idle-retirement-restart` with
 `--experimental-healthy-fm-restart` and the current generated CRD. The
 successor rechecks A.2's recorded physical exit and both live voters.
-The Primary must prove one of two cases:
+The Primary must prove one of three cases:
 
 - **Removal not started:** retirement is committed with `idleRemoved: false`.
   The Primary reports the exact opened A.2 as Ready or still copying,
   has no removal record and has drained its FM route. The successor sends
   the first `RemoveReplica`. If that only cancels copy, the FM retries
   within the recovery deadline. Cancellation never authorizes cleanup.
+- **Removal pending:** after cancellation or RAP failure, the Primary
+  reports [InDrop](../docs/replica-manager/failed-idle-retirement.md#pending-removal-at-takeover)
+  with the original Open endpoint. The successor retries the exact
+  Dropped/down FM request and requires successful RAP removal.
 - **Removal completed:** the Primary verifies the original FM and RAP
   operations and the opened endpoint. The successor retries the frozen
   request, whether or not `idleRemoved: true` committed. An absent Idle
@@ -233,8 +237,8 @@ After vacancy, the successor can recover an empty slot, staged resources,
 or an allocated but unbound A.3. It preserves any issued A.3 identity.
 Once A.3 is bound, use the build or admission restart flag instead.
 
-A pending or failed native removal at inventory time, uncertain delivery,
-or a missing Pod without a committed cleanup checkpoint remains unsupported.
+Uncertain delivery, a changed removal request or a missing Pod without a
+committed cleanup checkpoint still blocks recovery.
 
 ## Restart before the admission status commit
 

@@ -257,9 +257,9 @@ unbound A.3. Once A.3 is bound, the build and admission gates above apply.
 removal and grants replay for an unsent result after verified Idle exit.
 Kuberic accepts a matching retry echo on a drained route or after
 [one held removal result](failed-idle-retirement.md#unsent-removal-reply).
-A [pending or failed RAP removal](failed-idle-retirement.md#pending-removal-at-takeover)
-at inventory time still blocks retirement takeover. Align the original
-FM's down descriptor with fube before adding recovery for `InDrop`.
+For [InDrop](failed-idle-retirement.md#pending-removal-at-takeover),
+Kuberic retries the original Dropped/down FM request after cancellation
+or RAP failure. It requires fresh RAP success, not an inventory echo.
 
 [The R10 recovery contract](fm-handover.md#r10-recovery-contract) provides typed bindings,
 membership-aware replay, fenced replacement and attach-first startup.
