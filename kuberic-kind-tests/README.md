@@ -340,6 +340,7 @@ or copy, then exercise another failover and teardown.
 
 ```sh
 cargo test --locked -p kuberic-kind-tests --test kind logical_promotion_ -- --ignored --test-threads=2
+cargo test --locked -p kuberic-kind-tests --test kind redirected_swap_ -- --ignored --test-threads=2
 ```
 
 Crash the original Primary, then restart the operator with the surviving
@@ -360,6 +361,16 @@ endpoints, the original election progress, one superseded promotion result
 and a separately admitted replacement.
 The driver checks acknowledged data and subsequent writes through another
 Primary loss and verifies normal teardown.
+
+`redirected_swap_` repeats the six interruptions after [unequal progress](#unequal-progress-at-getlsn)
+redirects the promotion from B to C. Confirm the redirect at `0x3_0000_0004`
+before dispatch. Hold peer replies on B, but role and catch-up callbacks
+on C. Probe C's actual listener, not the rejected candidate's. Require C's
+original GetLSN results (local 1, remote 0), one Primary callback on C and
+none on B through admission. A seventh case interrupts C's final configuration
+callback and finishes it after disconnect. The successor must replay the
+held result before committing the two voters. After B catches up, kill C's
+host and require B to lead and accept another write.
 
 ## Restart during the admission status commit
 

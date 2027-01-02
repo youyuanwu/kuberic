@@ -77,6 +77,7 @@ impl CatchupCut {
 pub enum ConfigurationCut {
     Removal,
     Promotion,
+    RedirectedPromotion,
     Admission,
     PromotedAdmission,
 }
@@ -86,6 +87,7 @@ impl ConfigurationCut {
         match self {
             Self::Removal => "removal",
             Self::Promotion => "promotion",
+            Self::RedirectedPromotion => "redirected-promotion",
             Self::Admission => "admission",
             Self::PromotedAdmission => "promoted-admission",
         }
@@ -95,11 +97,16 @@ impl ConfigurationCut {
         match self {
             Self::Removal | Self::Admission => 1,
             Self::Promotion | Self::PromotedAdmission => 0,
+            Self::RedirectedPromotion => 2,
         }
     }
 
     fn admission(self) -> bool {
         matches!(self, Self::Admission | Self::PromotedAdmission)
+    }
+
+    fn promotion(self) -> bool {
+        matches!(self, Self::Promotion | Self::RedirectedPromotion)
     }
 }
 
@@ -136,6 +143,9 @@ pub enum Scenario {
     UnequalProgress,
     RedirectedPromotionFmRestart,
     RedirectedRemovalFmRestart,
+    RedirectedRoleFmRestart,
+    RedirectedCatchupFmRestart(CatchupCut),
+    RedirectedPeerFmRestart(PeerCut),
     RetryIdle {
         cut: IdleCut,
         promoted: bool,
@@ -181,7 +191,27 @@ impl Scenario {
             Self::UnequalProgress
                 | Self::RedirectedPromotionFmRestart
                 | Self::RedirectedRemovalFmRestart
+                | Self::RedirectedRoleFmRestart
+                | Self::RedirectedCatchupFmRestart(_)
+                | Self::RedirectedPeerFmRestart(_)
+                | Self::LostConfigurationReply(ConfigurationCut::RedirectedPromotion)
         )
+    }
+
+    fn promotion_winner(self) -> usize {
+        if self.unequal_progress() {
+            2
+        } else {
+            0
+        }
+    }
+
+    fn promotion_epoch(self) -> i64 {
+        if self.unequal_progress() {
+            0x3_0000_0004
+        } else {
+            0x2_0000_0003
+        }
     }
 
     fn unsent_add(self) -> bool {
@@ -374,9 +404,15 @@ impl Scenario {
 
     fn promotion_barrier(self) -> Option<driver::Barrier> {
         match self {
-            Self::ActivePromotionFmRestart => Some(driver::Barrier::Promotion),
-            Self::CatchupFmRestart(cut) => Some(driver::Barrier::Catchup(cut)),
-            Self::PeerPromotionFmRestart(cut) => Some(driver::Barrier::PeerReply(cut)),
+            Self::ActivePromotionFmRestart | Self::RedirectedRoleFmRestart => {
+                Some(driver::Barrier::Promotion)
+            }
+            Self::CatchupFmRestart(cut) | Self::RedirectedCatchupFmRestart(cut) => {
+                Some(driver::Barrier::Catchup(cut))
+            }
+            Self::PeerPromotionFmRestart(cut) | Self::RedirectedPeerFmRestart(cut) => {
+                Some(driver::Barrier::PeerReply(cut))
+            }
             _ => None,
         }
     }
@@ -404,8 +440,12 @@ impl Scenario {
     }
 
     fn removed_slot(self) -> Option<usize> {
+        if self.promotion_barrier().is_some() {
+            return Some(1);
+        }
         match self {
-            Self::LostConfigurationReply(cut) if !cut.admission() => Some(1 - cut.primary()),
+            Self::LostConfigurationReply(ConfigurationCut::Removal) => Some(0),
+            Self::LostConfigurationReply(cut) if cut.promotion() => Some(1),
             Self::ReservedReplacementFmRestart { promoted } => Some(usize::from(promoted)),
             Self::RemovedSecondaryFmRestart
             | Self::PendingRemovalFmRestart
@@ -415,10 +455,7 @@ impl Scenario {
             | Self::RedirectedRemovalFmRestart
             | Self::PendingVoterVacancyFmRestart
             | Self::PendingPromotionFmRestart
-            | Self::RedirectedPromotionFmRestart
-            | Self::ActivePromotionFmRestart
-            | Self::CatchupFmRestart(_)
-            | Self::PeerPromotionFmRestart(_) => Some(1),
+            | Self::RedirectedPromotionFmRestart => Some(1),
             _ => None,
         }
     }
@@ -478,6 +515,20 @@ impl Scenario {
             Self::UnequalProgress => "unequal-progress",
             Self::RedirectedPromotionFmRestart => "redirected-promotion-fm-restart",
             Self::RedirectedRemovalFmRestart => "redirected-removal-fm-restart",
+            Self::RedirectedRoleFmRestart => "redirected-role-fm-restart",
+            Self::RedirectedCatchupFmRestart(CatchupCut::Install) => {
+                "redirected-catchup-install-fm-restart"
+            }
+            Self::RedirectedCatchupFmRestart(CatchupCut::Quorum) => {
+                "redirected-catchup-quorum-fm-restart"
+            }
+            Self::RedirectedPeerFmRestart(PeerCut::Election) => "redirected-election-fm-restart",
+            Self::RedirectedPeerFmRestart(PeerCut::Deactivation) => {
+                "redirected-deactivation-fm-restart"
+            }
+            Self::RedirectedPeerFmRestart(PeerCut::Activation) => {
+                "redirected-activation-fm-restart"
+            }
             Self::RetryIdle {
                 restart: IdleRestart::Admitted,
                 ..
@@ -585,6 +636,9 @@ impl Scenario {
             Self::LostConfigurationReply(cut) => match cut {
                 ConfigurationCut::Removal => "lost-removal-reply-fm-restart",
                 ConfigurationCut::Promotion => "lost-promotion-reply-fm-restart",
+                ConfigurationCut::RedirectedPromotion => {
+                    "lost-redirected-promotion-reply-fm-restart"
+                }
                 ConfigurationCut::Admission => "lost-admission-reply-fm-restart",
                 ConfigurationCut::PromotedAdmission => "lost-promoted-admission-reply-fm-restart",
             },

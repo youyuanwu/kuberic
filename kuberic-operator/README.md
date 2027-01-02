@@ -144,9 +144,10 @@ configuration and new Primary commit together.
 
 The original survivors can finish their
 in-progress [promotion exchanges, role change and catch-up](../kuberic-kind-tests/README.md#logical-promotion-recovery)
-while the new FM waits. The nominated candidate must still finish the original
-swap before either Node can upload inventory. A pending callback or a
-queued peer reply is not a vote.
+while the new FM waits. This also applies after a committed redirect once
+the second candidate has started its swap. The nominated candidate must
+finish the original swap before either Node can upload inventory. A pending
+callback or a queued peer reply is not a vote.
 
 **`Blocked` does not mean the writer stopped.** An
 [unfinished role change](../docs/replica-manager/reconfiguration.md#unfinished-primary-role-change)

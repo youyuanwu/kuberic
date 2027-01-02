@@ -10,7 +10,7 @@ use kuberic_operator::{resources, ControllerPhase, KubericSet};
 use tokio::time::Instant;
 
 use crate::{
-    driver::{application, wait_for_service},
+    driver::{application, wait_for_service, Barrier},
     PeerCut, Scenario,
 };
 
@@ -844,17 +844,17 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                             == Some(resources::disabled_selector(&current)?),
                                         "promotion recovery exposed client routing"
                                     );
-                                    let access = match scenario {
-                                        Scenario::ActivePromotionFmRestart
-                                        | Scenario::PeerPromotionFmRestart(PeerCut::Election) => {
-                                            CandidateAccess::NoListener
-                                        }
-                                        Scenario::CatchupFmRestart(_) => {
-                                            CandidateAccess::CatchingUp
-                                        }
-                                        _ => CandidateAccess::ReadOnly,
+                                    let access = match scenario.promotion_barrier() {
+                                        Some(
+                                            Barrier::Promotion
+                                            | Barrier::PeerReply(PeerCut::Election),
+                                        ) => CandidateAccess::NoListener,
+                                        Some(Barrier::Catchup(_)) => CandidateAccess::CatchingUp,
+                                        Some(Barrier::PeerReply(_)) => CandidateAccess::ReadOnly,
+                                        _ => anyhow::bail!("missing promotion barrier"),
                                     };
-                                    candidate_access(&cohort, access).await?;
+                                    candidate_access(&uid, &promoted_endpoint, *epoch, access)
+                                        .await?;
                                     println!(
                                         "{}",
                                         serde_json::json!({"event":"promotion_release_ready","set_uid":uid,"cohort":cohort})
@@ -1297,18 +1297,16 @@ enum CandidateAccess {
 }
 
 async fn candidate_access(
-    cohort: &kuberic_operator::FrozenCohort,
+    uid: &str,
+    candidate: &str,
+    epoch: i64,
     access: CandidateAccess,
 ) -> Result<()> {
     // Bypass the disabled Service. Native access can change without an FM reply.
-    let candidate = format!(
-        "{}:{}",
-        cohort.bindings[0].ip, cohort.allocation.spec.client_port
-    );
     if access == CandidateAccess::NoListener {
         let connection = tokio::time::timeout(
             Duration::from_secs(5),
-            tokio::net::TcpStream::connect(&candidate),
+            tokio::net::TcpStream::connect(candidate),
         )
         .await
         .context("candidate listener probe timed out")?;
@@ -1318,10 +1316,10 @@ async fn candidate_access(
         );
         return Ok(());
     }
-    let read = application(&candidate, "read").await?;
-    let write = application(&candidate, "write-more").await?;
-    let after = application(&candidate, "read").await?;
-    let readable = read.starts_with("OK role=Primary epoch=1:8589934595 read=Granted ")
+    let read = application(candidate, "read").await?;
+    let write = application(candidate, "write-more").await?;
+    let after = application(candidate, "read").await?;
+    let readable = read.starts_with(&format!("OK role=Primary epoch=1:{epoch} read=Granted "))
         && read.trim_end().ends_with("value=acknowledged");
     ensure!(
         match access {
@@ -1339,7 +1337,7 @@ async fn candidate_access(
     println!(
         "{}",
         serde_json::json!({
-            "event":"candidate_access", "set_uid":cohort.allocation.resource_uid,
+            "event":"candidate_access", "set_uid":uid, "candidate":candidate,
             "read":read, "write":write, "after":after,
         })
     );

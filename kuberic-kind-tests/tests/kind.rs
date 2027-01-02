@@ -456,6 +456,71 @@ fn logical_promotion_resumes_from_the_original_activation_reply() {
 
 #[test]
 #[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn redirected_swap_recovers_the_unsent_final_reply() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::LostConfigurationReply(
+            ConfigurationCut::RedirectedPromotion,
+        ))
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn redirected_swap_finishes_the_original_role_change() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RedirectedRoleFmRestart)
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn redirected_swap_finishes_catchup_installation() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RedirectedCatchupFmRestart(CatchupCut::Install))
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn redirected_swap_finishes_catchup_quorum_wait() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RedirectedCatchupFmRestart(CatchupCut::Quorum))
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn redirected_swap_resumes_the_original_election_reply() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RedirectedPeerFmRestart(PeerCut::Election))
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn redirected_swap_resumes_the_original_deactivation_reply() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RedirectedPeerFmRestart(PeerCut::Deactivation))
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn redirected_swap_resumes_the_original_activation_reply() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RedirectedPeerFmRestart(PeerCut::Activation))
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
 fn logical_promotion_finishes_the_original_primary_role_change() {
     Cluster::from_env()
         .unwrap()

@@ -279,8 +279,16 @@ intent remain unchanged until that single status write.
 The [redirected journey](../../kuberic-kind-tests/README.md#restart-during-the-promotion-status-commit)
 interrupts the status write after the second candidate completed its own
 election. Replay that candidate's final swap, not the first nomination or
-the recommendation. Restart before the redirected request is dispatched
-is not covered: a committed nomination alone is not a completed swap.
+the recommendation.
+
+If the redirected request was dispatched but has not finished, the same
+[logical promotion recovery](../../kuberic-kind-tests/README.md#logical-promotion-recovery)
+applies to the second round. The first candidate is now the responding
+Secondary. Its earlier recommendation cannot stand in for the second
+candidate's progress exchange. The survivors may finish the original
+exchange while negotiating, but cannot upload until the redirected swap
+completes. Restart before the redirected request is dispatched is not
+covered: a committed nomination alone is not a completed swap.
 
 ### Missing promotion peer replies
 

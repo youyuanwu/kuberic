@@ -208,8 +208,10 @@ The Kubernetes journeys use disposable pairs and logical routing throughout.
   failover and writes.
 - [x] **Logical promotion recovery:** [KinD](../../kuberic-kind-tests/README.md#logical-promotion-recovery)
   interrupts the three peer replies, role change, catch-up installation
-  and quorum wait. Require both survivors to finish the original swap,
-  retain the election and replay one result before cold replacement.
+  and quorum wait for both the initial and redirected candidates. Require
+  both survivors to finish the original swap, retain the election and
+  replay one result before cold replacement. Also interrupt the redirected
+  candidate's final configuration callback before its reply is submitted.
 - [x] **Held results:** [KinD](../../kuberic-kind-tests/README.md#logical-fm-recovery)
   interrupts copy and the final removal, promotion and admission callbacks.
   A matching unsubmitted reply requires one proven replay, unchanged

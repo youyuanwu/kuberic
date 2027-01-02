@@ -134,11 +134,11 @@ pub enum Barrier {
 }
 
 impl Barrier {
-    pub(crate) fn promotion_slot(self) -> usize {
+    pub(crate) fn promotion_slot(self, winner: usize) -> usize {
         if matches!(self, Self::PeerReply(_)) {
-            2
+            2 - winner
         } else {
-            0
+            winner
         }
     }
 }
@@ -198,7 +198,7 @@ pub fn copy_barrier(
             .join(format!("kind-{}.block", cut.reply()));
         let reply = &status["held_peer_reply"];
         ensure!(
-            node_index == barrier.promotion_slot()
+            matches!(node_index, 0 | 2)
                 && fm.primary_index()? == 1
                 && fm.nodes.iter().all(|n| n.identity.instance == 1)
                 && status["replica_role"] == 3
@@ -222,7 +222,10 @@ pub fn copy_barrier(
                     && reply["kind"] == cut.reply()
                     && reply["target"]
                         == serde_json::to_value(
-                            fm.nodes[0].identity.native().map_err(anyhow::Error::msg)?
+                            fm.nodes[2 - node_index]
+                                .identity
+                                .native()
+                                .map_err(anyhow::Error::msg)?
                         )?,
                 "peer reply was not fenced on its original session: {status}"
             );
@@ -326,12 +329,8 @@ pub fn copy_barrier(
     let activation = barrier == Barrier::Activation;
     let admission = matches!(barrier, Barrier::ConfigurationReplay(cut) if cut.admission());
     let removal = barrier == Barrier::ConfigurationReplay(ConfigurationCut::Removal);
-    let promotion = matches!(
-        barrier,
-        Barrier::Promotion
-            | Barrier::Catchup(_)
-            | Barrier::ConfigurationReplay(ConfigurationCut::Promotion)
-    );
+    let promotion = matches!(barrier, Barrier::Promotion | Barrier::Catchup(_))
+        || matches!(barrier, Barrier::ConfigurationReplay(cut) if cut.promotion());
     if removal || admission || promotion || (activation && config.node.identity.instance == 2) {
         let (name, stage) = match barrier {
             Barrier::Promotion => ("local-primary-role", "Catchup"),
@@ -368,7 +367,7 @@ pub fn copy_barrier(
                     && cohort.fm_config()?.nodes[1 - node_index].identity.instance == 2
                     && status["replica_role"] == 4
             } else if promotion {
-                node_index == 0
+                matches!(node_index, 0 | 2)
                     && cohort.fm_config()?.primary_index()? == 1
                     && config.node.identity.instance == 1
             } else {

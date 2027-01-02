@@ -547,6 +547,7 @@ impl Cluster {
         let mut election_retries = None;
         let mut idle_crashed = false;
         let mut role_released = false;
+        let mut redirect_released = false;
         let mut node_access_verified = false;
         let mut restart = None;
         let mut recovered = false;
@@ -858,7 +859,7 @@ impl Cluster {
                                 let report = self.repair_barrier(
                                     namespace,
                                     &cohort,
-                                    barrier.promotion_slot(),
+                                    barrier.promotion_slot(scenario.promotion_winner()),
                                     false,
                                     false,
                                     barrier,
@@ -1064,7 +1065,7 @@ impl Cluster {
                                         == Some(&self.operator_uid(namespace, 1)?),
                                 "promotion release preceded operator restart"
                             );
-                            let slot = barrier.promotion_slot();
+                            let slot = barrier.promotion_slot(scenario.promotion_winner());
                             let report = self
                                 .repair_barrier(namespace, &cohort, slot, false, false, barrier)?;
                             let other = self.inspect_survivor(namespace, &cohort, 2 - slot)?;
@@ -1100,11 +1101,11 @@ impl Cluster {
                         {
                             let cohort = serde_json::from_value(event["cohort"].clone())?;
                             let after = self.pair_processes(namespace, &cohort, 2, scenario)?;
-                            if let Scenario::CatchupFmRestart(cut) = scenario {
+                            if let Some(Barrier::Catchup(cut)) = scenario.promotion_barrier() {
                                 let report = self.repair_barrier(
                                     namespace,
                                     &cohort,
-                                    0,
+                                    scenario.promotion_winner(),
                                     false,
                                     false,
                                     Barrier::Catchup(cut),
@@ -1129,10 +1130,10 @@ impl Cluster {
                             node_access_verified = true;
                         } else if scenario.unequal_progress()
                             && event["event"] == "redirect_committed"
-                            && !role_released
+                            && !redirect_released
                         {
                             self.verify_redirect(namespace, &event)?;
-                            role_released = true;
+                            redirect_released = true;
                         } else if event["event"] == "application_fault_ready" {
                             let cycle = event["cycle"].as_u64().context("fault cycle")?;
                             if !faults.contains_key(&cycle) {
@@ -1245,7 +1246,7 @@ impl Cluster {
         );
         if application_fault {
             ensure!(
-                !scenario.unequal_progress() || role_released,
+                !scenario.unequal_progress() || redirect_released,
                 "missing native redirect"
             );
             ensure!(
@@ -1567,7 +1568,9 @@ impl Cluster {
                 );
             }
             if let Some(barrier) = scenario.promotion_barrier() {
-                let candidate = index == 0;
+                let winner = scenario.promotion_winner();
+                let candidate = index == winner;
+                let remote_lsn = i64::from(!scenario.unequal_progress());
                 // A candidate waiting for a held GetLSNReply can retry the
                 // same query. Count only deliveries not matched by the RA.
                 let mut queries = status["get_lsn_submissions"]
@@ -1595,7 +1598,13 @@ impl Cluster {
                 ]));
                 ensure!(
                     status["logical_replays"] == u64::from(candidate && generation == 2)
-                        && status["build_callbacks"] == u64::from(candidate && generation == 2),
+                        && status["build_callbacks"] == u64::from(candidate && generation == 2)
+                        && status["primary_callbacks"]
+                            == u64::from(
+                                candidate
+                                    && (generation == 2
+                                        || barrier != Barrier::PeerReply(PeerCut::Election))
+                            ),
                     "unexpected promotion replay or replacement copy: {status}"
                 );
                 if generation == 2 {
@@ -1609,19 +1618,20 @@ impl Cluster {
                             && status["peers_connected"] == 2
                             && status["held_peer_reply"].is_null()
                             && status["queued_failover_replies"] == 0
-                            && status["replica_epoch"]["configuration"] == 0x2_0000_0004_i64
+                            && status["replica_epoch"]["configuration"]
+                                == scenario.promotion_epoch() + 1
                             && status["local_configuration_complete"] == true
                             && status["configuration_members"] == 3
                             && status["replica_role"] == if candidate { 4 } else { 3 }
                             && status["primary_swap_stage"] == "Complete"
                             && (!candidate
                                 || (status["failover_progress"]
-                                    == json!({"local":1,"remote":[1]})
+                                    == json!({"local":1,"remote":[remote_lsn]})
                                     && status["failover_activation_acks"] == 1
                                     && status["service_endpoint"]
                                         == format!(
                                             "{}:{}",
-                                            cohort.bindings[0].ip,
+                                            cohort.bindings[winner].ip,
                                             cohort.allocation.spec.client_port
                                         ))),
                         "incomplete logical promotion or readmission: {status}"
@@ -1638,7 +1648,7 @@ impl Cluster {
                         && status["peers_connected"] == 1
                         && status["get_lsn_submissions"].is_u64()
                         && status["activate_submissions"].is_u64()
-                        && status["replica_epoch"]["configuration"] == 0x2_0000_0003_i64,
+                        && status["replica_epoch"]["configuration"] == scenario.promotion_epoch(),
                     "unexpected promotion session at slot {index}: {status}"
                 );
                 if let Barrier::PeerReply(cut) = barrier {
@@ -1663,11 +1673,11 @@ impl Cluster {
                                         progress["remote"] == json!([])
                                             && status["service_endpoint"] == ""
                                     } else {
-                                        progress["remote"] == json!([1])
+                                        progress["remote"] == json!([remote_lsn])
                                             && status["service_endpoint"]
                                                 == format!(
                                                     "{}:{}",
-                                                    cohort.bindings[0].ip,
+                                                    cohort.bindings[winner].ip,
                                                     cohort.allocation.spec.client_port
                                                 )
                                     }
@@ -1690,14 +1700,8 @@ impl Cluster {
                     ensure!(
                         if candidate {
                             status["replica_role"] == 4
-                                && status["failover_progress"]["local"]
-                                    .as_i64()
-                                    .is_some_and(|n| n >= 0)
-                                && status["failover_progress"]["remote"]
-                                    .as_array()
-                                    .is_some_and(|lsns| {
-                                        lsns.len() == 1 && lsns[0].as_i64().is_some_and(|n| n >= 0)
-                                    })
+                                && status["failover_progress"]
+                                    == json!({"local":1,"remote":[remote_lsn]})
                                 && status["primary_swap_stage"] == "Catchup"
                                 && if matches!(barrier, Barrier::Catchup(_)) {
                                     status["service_endpoint"]
@@ -1728,14 +1732,24 @@ impl Cluster {
                     | Scenario::RedirectedRemovalFmRestart
                     | Scenario::PromotedActivationFmRestart
                     | Scenario::LostConfigurationReply(
-                        ConfigurationCut::Promotion | ConfigurationCut::PromotedAdmission
+                        ConfigurationCut::Promotion
+                            | ConfigurationCut::RedirectedPromotion
+                            | ConfigurationCut::PromotedAdmission
                     )
             ) {
-                let winner = if scenario.unequal_progress() { 2 } else { 0 };
+                let winner = scenario.promotion_winner();
+                if scenario.unequal_progress() {
+                    ensure!(
+                        status["primary_callbacks"] == u64::from(index == winner)
+                            && (index != winner
+                                || status["failover_progress"] == json!({"local":1,"remote":[0]})),
+                        "redirected election or role changed: {status}"
+                    );
+                }
                 if index == winner {
                     ensure!(
                         status["primary_swap_stage"]
-                            == if held == Some(ConfigurationCut::Promotion) {
+                            == if held.is_some_and(ConfigurationCut::promotion) {
                                 "End"
                             } else {
                                 "Complete"
@@ -1942,16 +1956,10 @@ impl Cluster {
                         "missing election count"
                     );
                     processes.push(status["get_lsn_submissions"].clone());
-                    if scenario.unequal_progress() {
-                        ensure!(
-                            status["primary_callbacks"] == u64::from(index == 2)
-                                && status["logical_replays"] == 0
-                                && (index != 2
-                                    || status["failover_progress"]
-                                        == json!({"local":1,"remote":[0]})),
-                            "redirected election or role changed: {status}"
-                        );
-                    }
+                    ensure!(
+                        status["logical_replays"] == 0,
+                        "unexpected held promotion: {status}"
+                    );
                 }
                 if matches!(
                     scenario,
@@ -1977,7 +1985,9 @@ impl Cluster {
                     if generation == 1 {
                         ensure!(
                             status["primary_swap_stage"]
-                                == if index == 0 && held == Some(ConfigurationCut::Promotion) {
+                                == if index == scenario.promotion_winner()
+                                    && held.is_some_and(ConfigurationCut::promotion)
+                                {
                                     "End"
                                 } else {
                                     "Complete"
@@ -1986,11 +1996,7 @@ impl Cluster {
                             "operator fault preceded native failover completion: {status}"
                         );
                     }
-                    if scenario.unequal_progress() {
-                        0x3_0000_0004_i64
-                    } else {
-                        0x2_0000_0003_i64
-                    }
+                    scenario.promotion_epoch()
                 } else {
                     0x1_0000_0003_i64
                 };
@@ -2173,7 +2179,7 @@ impl Cluster {
             self.repair_barrier(
                 namespace,
                 &cohort,
-                barrier.promotion_slot(),
+                barrier.promotion_slot(scenario.promotion_winner()),
                 true,
                 false,
                 barrier,
@@ -2631,7 +2637,7 @@ fn scenario_resources(
                     match scenario {
                         Scenario::LostConfigurationReply(cut) => match cut {
                             ConfigurationCut::Removal => "--experimental-pending-removal-restart",
-                            ConfigurationCut::Promotion =>
+                            ConfigurationCut::Promotion | ConfigurationCut::RedirectedPromotion =>
                                 "--experimental-pending-promotion-restart",
                             ConfigurationCut::Admission | ConfigurationCut::PromotedAdmission =>
                                 "--experimental-admission-restart",
@@ -2639,10 +2645,9 @@ fn scenario_resources(
                         Scenario::PendingRemovalFmRestart =>
                             "--experimental-pending-removal-restart",
                         Scenario::PendingPromotionFmRestart
-                        | Scenario::RedirectedPromotionFmRestart
-                        | Scenario::CatchupFmRestart(_)
-                        | Scenario::PeerPromotionFmRestart(_)
-                        | Scenario::ActivePromotionFmRestart =>
+                        | Scenario::RedirectedPromotionFmRestart =>
+                            "--experimental-pending-promotion-restart",
+                        _ if scenario.promotion_barrier().is_some() =>
                             "--experimental-pending-promotion-restart",
                         Scenario::AdmissionFmRestart
                         | Scenario::RetryIdle {
