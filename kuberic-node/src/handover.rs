@@ -231,12 +231,15 @@ fn applied_add_removal(
     (expected == *after).then_some(())
 }
 
-pub(super) fn success(body: &Configuration) -> ConfigurationReply {
-    ConfigurationReply {
+pub(super) fn success(state: &ra::EntityState, body: &Configuration) -> Option<ConfigurationReply> {
+    if let Some(swap) = state.swap.as_ref().filter(|s| s.body.unit == body.unit) {
+        return state.completed_swap_reply().filter(|_| swap.body == *body);
+    }
+    Some(ConfigurationReply {
         unit: body.unit.clone(),
         replicas: body.replicas.clone(),
         error: 0,
-    }
+    })
 }
 
 #[test]

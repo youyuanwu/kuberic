@@ -2212,7 +2212,7 @@ fn candidate_redirection_retains_pc_and_requires_new_candidate_completion_before
 #[test]
 fn candidate_change_rejects_changed_authority_and_ambiguous_or_ineligible_progress() {
     let config = config();
-    for fault in 0..18 {
+    for fault in 0..19 {
         let mut state = State::new(config.clone()).unwrap();
         bootstrap(&mut state, &config);
         let command = start_failover(&mut state, &config);
@@ -2254,6 +2254,7 @@ fn candidate_change_rejects_changed_authority_and_ambiguous_or_ineligible_progre
                 report.replicas.0[0].last_lsn = 99;
             }
             16 => report.replicas.0[0].first_lsn = 1,
+            17 => report.replicas.0[selected].previous_role = NativeReplicaRole::Secondary,
             _ => owner = Owner::Fmm,
         }
         let unchanged = state.status();

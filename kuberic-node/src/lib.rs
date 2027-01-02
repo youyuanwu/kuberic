@@ -424,7 +424,9 @@ impl Host {
                 });
             }
             let queued_replies = |body: &Configuration| {
-                let expected = handover::success(body);
+                let Some(expected) = handover::success(state, body) else {
+                    return 0;
+                };
                 node.pending_fm_replies()
                     .filter(|item| item.matches_reconfiguration(&expected))
                     .count()

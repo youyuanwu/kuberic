@@ -3,8 +3,8 @@
 **KubericSets use logical FM routing.** Coordinate recovery across the surviving Pods without waiting for a
 terminated peer or persisting Reconfiguration Agent (RA) state on a Pod.
 
-**Status:** Kuberic pins `fe112dc` ([youyuanwu/fube#145](https://github.com/youyuanwu/fube/pull/145),
-R26), retaining the R10 [peer-exit contract](#r10-recovery-contract).
+**Status:** Kuberic pins `06851f3` ([youyuanwu/fube#147](https://github.com/youyuanwu/fube/pull/147),
+R27), retaining the R10 [peer-exit contract](#r10-recovery-contract).
 Deployed Pods use the [logical owner](../../kuberic-node/src/logical.rs).
 FM takeover still requires the [restart flags](../../kuberic-operator/README.md#logical-fm-routing).
 Standalone Nodes use [`ControlledNode`](fube-node-api.md).
@@ -19,6 +19,7 @@ Standalone Nodes use [`ControlledNode`](fube-node-api.md).
 | [R10 replay after peer exit][exited] admits one fenced loss for a completed volatile 3/2 configuration. | Kuberic verifies physical exit and committed loss. An absent link alone is insufficient. |
 | [R10 process tests][cases] cover termination, recovery, replacement and another FM route loss. | The two embedded survivors use a test FM ledger. Kuberic separately exercises [real Pods and operator restart](../../kuberic-kind-tests/README.md#logical-fm-recovery). |
 | [R26 distinguishes the first removal from a retry](../../fube/docs/cluster/ExternalRaDispatch.md#r26-idempotent-removal-across-fm-handover). | [Retirement takeover](failed-idle-retirement.md#unsent-removal-reply) can supersede one held Dropped result with the exact retry echo. The FM must accept removal before reassignment. |
+| [R27 permits logical handover after a drained redirect](../../fube/docs/cluster/ExternalRaDispatch.md#r27-drained-redirect-handover). | The retained recommendation is not an election result for the next epoch. [Undispatched redirect recovery](redirect-handover.md) still needs Kuberic to verify both histories and restore the accepted request. |
 
 Keep these contracts. Do not add a second router, a host queue-discard
 operation or a persistent outbox. See [Kuberic integration](#kuberic-integration).

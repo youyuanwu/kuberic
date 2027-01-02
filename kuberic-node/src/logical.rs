@@ -289,7 +289,9 @@ pub(super) fn prepare_replay(
                     .configuration
                     .as_ref()
                     .ok_or("missing stable configuration")?;
-                if !reply.matches_reconfiguration(&handover::success(stable)) {
+                if !handover::success(&state, stable)
+                    .is_some_and(|expected| reply.matches_reconfiguration(&expected))
+                {
                     return Err("held result differs from completed configuration".into());
                 }
             }

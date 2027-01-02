@@ -199,8 +199,9 @@ checks the [original swap intent](../../fube/crates/libs/fube-ra/src/swap.rs).
 That request contains the **failed** Primary's old service endpoint and no
 service endpoint for the candidate. The promoted endpoint belongs to the
 **result** and must agree across both inventories and the native reply.
-Only the reply supplies progress omitted by LFUM. No progress is persisted
-and no GetLSN round is repeated. The same candidate and epoch must match
+Both LFUM and the ordinary failover reply omit progress. The promoted
+Node checks its retained election samples separately. No progress is
+persisted and no GetLSN round is repeated. The same candidate and epoch must match
 the [accepted loss](#pending-primary-promotion) before the status write
 and the two-voter configuration after it. The latter check also applies
 when the successor rereads its own commit before releasing the FM.
@@ -284,7 +285,7 @@ those exact voter incarnations. The FM does not compare LSNs to select a
 winner or send `GetLSN`. Both inventories must agree on the promoted
 endpoint. Reconstruct the request with the **failed** Primary's endpoints
 and no service endpoint on the candidate. Only an exact replay of that
-swap returning the two voters, new endpoint and initialized native progress
+swap returning the two voters and new endpoint after local progress validation
 allows the successor to commit T. The old Primary, three voters and pending
 intent remain unchanged until that single status write.
 
@@ -303,11 +304,11 @@ completes.
 
 ### Undispatched redirect
 
-**Blocked on fube R26.** After the parent commits a redirect but before
-the selected survivor starts its swap, the recommending RA is still at
-`ChangeConfiguration`. It cannot pass [logical inventory readiness](../../fube/crates/libs/fube-node/src/control/controlled/logical.rs).
-Neither survivor can prove a completed promotion. Keep routing disabled
-and retain the failed pair.
+**Blocked in Kuberic.** Fube R27 permits [logical inventory readiness](../../fube/docs/cluster/ExternalRaDispatch.md#r27-drained-redirect-handover)
+after a drained `ChangeConfiguration`. Neither survivor can prove a
+completed promotion. Until Kuberic validates both first-round histories
+and restores the accepted redirect, keep routing disabled and retain
+the failed pair.
 
 The [R27 proposal](redirect-handover.md) distinguishes the two first-round
 inventories from a completed swap and describes how to resume the accepted

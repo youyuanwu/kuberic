@@ -198,6 +198,7 @@ pub fn completed_configuration(request: &DoReconfiguration) -> ConfigurationRepl
 pub fn candidate_change(request: &DoReconfiguration, selected: &NodeInstance) -> Configuration {
     let mut report = request.configuration.clone();
     for replica in &mut report.replicas.0 {
+        replica.previous_role = NativeReplicaRole::None;
         (replica.first_lsn, replica.last_lsn) = if replica.node == *selected {
             (1, 9)
         } else {

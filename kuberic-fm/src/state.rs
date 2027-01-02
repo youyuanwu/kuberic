@@ -796,10 +796,7 @@ impl State {
         let Report::DoReconfigurationReply(reply) = evidence.report.as_ref() else {
             bail!("missing configuration replay");
         };
-        let crate::recovery::Replay {
-            request,
-            mut expected,
-        } = replay;
+        let crate::recovery::Replay { request, expected } = replay;
         if let Some(removed) = &recovery.removed {
             let node = recovered
                 .node_up
@@ -817,18 +814,8 @@ impl State {
             });
             recovered.disconnected[node] = true;
         }
-        if recovery.primary_removed() {
-            // LFUM omits progress. Only the retained final failover reply
-            // supplies it; never use these samples to select a Primary.
-            for (stable, actual) in expected.replicas.0.iter_mut().zip(&reply.replicas.0) {
-                ensure!(
-                    actual.first_lsn >= 0 && actual.last_lsn >= 0,
-                    "failover replay omitted native progress"
-                );
-                stable.first_lsn = actual.first_lsn;
-                stable.last_lsn = actual.last_lsn;
-            }
-        }
+        // The candidate verifies its retained election samples. Both LFUM
+        // and the ordinary failover reply omit them on the wire.
         ensure!(
             evidence.frame.node == recovered.primary && reply == &expected,
             "replayed configuration differs from stable inventory"
@@ -2099,11 +2086,14 @@ impl State {
             let actual = matching
                 .next()
                 .context("candidate change omitted an original member")?;
-            let mut normalized = actual.clone();
-            normalized.first_lsn = expected.first_lsn;
-            normalized.last_lsn = expected.last_lsn;
+            // ChangeConfiguration reports current roles only. The frozen
+            // request, not the recommendation, owns the previous roles.
+            let mut projected = expected.clone();
+            projected.previous_role = NativeReplicaRole::None;
+            projected.first_lsn = actual.first_lsn;
+            projected.last_lsn = actual.last_lsn;
             ensure!(
-                matching.next().is_none() && normalized == *expected,
+                matching.next().is_none() && projected == *actual,
                 "candidate change altered replica identity, roles, state or endpoints"
             );
             if actual.last_lsn >= 0 {
