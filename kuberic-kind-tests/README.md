@@ -193,13 +193,18 @@ then verify A.3 admission, promotion, continuing writes and teardown.
 
 ### Recoverable retirement boundaries
 
-`before_idle_remove_fm_restart` holds the original operator after the
-retirement commit but before dispatch. Require a drained FM route and
-no removal on the Primary. For a Ready build, test both an Add reply
-queued at the original FM and one it already accepted. The `during_copy`
-cases instead hold the provider stream across restart. Under both Primary
-histories, require cancellation on the active successor generation, then
-successful removal before A.3 admission and promotion.
+`before_idle_remove_fm_restart` interrupts the original operator after the
+retirement commit but before dispatch. Require a drained FM route and no
+removal on the Primary. For a Ready build, test both an Add reply queued
+at the original FM and one it already accepted.
+
+The `during_copy` cases hold the provider stream across restart. Capture
+the survivor processes before crashing A.2. The fault-enabled operator
+exits at the retirement commit so host polling and a second round of
+`kubectl exec` calls do not consume the eight-second callback budget.
+Check the previous container's exit marker and require cancellation on
+the active successor generation under both Primary histories, followed
+by successful removal, A.3 admission and promotion.
 
 `idle_retirement_fm_restart` exercises two restart points. After promotion,
 reject the status write accepting removal of a Ready Idle. With the original

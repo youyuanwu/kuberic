@@ -1178,6 +1178,12 @@ pub(crate) fn native_work_plan(observation: &Observation) -> Result<Option<Plan>
     ) && canonical == proposal.after()
         && std::env::var_os("KUBERIC_TEST_HOLD_BEFORE_REMOVE").is_some()
     {
+        // A held provider read has only eight seconds for exit detection,
+        // operator restart and successor cancellation. Avoid a host round trip.
+        if std::env::var("KUBERIC_TEST_IDLE_HOLD").as_deref() == Ok("copy") {
+            eprintln!("exiting after committed retirement before RemoveReplica");
+            std::process::exit(1);
+        }
         eprintln!("holding committed retirement before RemoveReplica");
         return Ok(Some(Plan::Wait));
     }

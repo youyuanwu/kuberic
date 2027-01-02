@@ -561,14 +561,6 @@ impl Cluster {
                 ..
             }
         );
-        let copying_at_restart = matches!(
-            scenario,
-            Scenario::RetryIdle {
-                cut: IdleCut::Copy,
-                restart: IdleRestart::BeforeRemove,
-                ..
-            }
-        );
         loop {
             let job: Value = serde_json::from_str(
                 &self.kubectl(&["-n", namespace, "get", "job", "driver", "-o", "json"])?,
@@ -632,6 +624,12 @@ impl Cluster {
                                     continue;
                                 }
                                 check_copy_build(&cohort, &report)?;
+                                if scenario.copying_at_restart() {
+                                    // The fault operator exits at the retirement commit.
+                                    // Capture the survivors while A.2 is still connected.
+                                    restart =
+                                        Some(self.pair_processes(namespace, &cohort, 1, scenario)?);
+                                }
                             } else if scenario.unsent_add() {
                                 let status = self.inspect_survivor(namespace, &cohort, primary)?;
                                 let idle = &cohort.bindings[victim].pair.replica;
@@ -700,10 +698,18 @@ impl Cluster {
                                     && crash["pod_uid"] == cohort.bindings[victim].pod_uid,
                                 "missed the bound replacement: {crash}"
                             );
-                            if copy && !copying_at_restart {
-                                self.wait_copy_cancelled(namespace, &cohort, primary, 1)?;
+                            if copy {
+                                let generation = if scenario.copying_at_restart() { 2 } else { 1 };
+                                self.wait_copy_cancelled(namespace, &cohort, primary, generation)?;
+                                if scenario.copying_at_restart() {
+                                    ensure!(
+                                        self.kubectl(&["-n", namespace, "logs", "deployment/kuberic-operator", "--previous"])?
+                                            .contains("exiting after committed retirement before RemoveReplica"),
+                                        "operator did not exit at the committed retirement"
+                                    );
+                                }
                             }
-                            copy_released = !copying_at_restart;
+                            copy_released = true;
                             idle_crashed = true;
                         } else if event["event"] == "activation_bound" && !copy_released {
                             let (fresh, primary) =
@@ -990,9 +996,6 @@ impl Cluster {
                                     Barrier::IdleRemoval,
                                 )?;
                                 role_released = true;
-                            } else if copying_at_restart {
-                                self.wait_copy_cancelled(namespace, &cohort, removal_primary, 2)?;
-                                copy_released = true;
                             } else if release_during_negotiation {
                                 let report = self.repair_barrier(
                                     namespace,
@@ -1865,6 +1868,7 @@ impl Cluster {
                     && status["peers_connected"]
                         == if missing.is_some()
                             && generation == 1
+                            && !scenario.copying_at_restart()
                             && scenario.bootstrap_cut().is_none()
                             && (scenario.held_peer_instance().is_none()
                                 || index == Self::peer_order(cohort, scenario)?[1])

@@ -215,6 +215,17 @@ impl Scenario {
         }
     }
 
+    fn copying_at_restart(self) -> bool {
+        matches!(
+            self,
+            Self::RetryIdle {
+                cut: IdleCut::Copy,
+                restart: IdleRestart::BeforeRemove,
+                ..
+            }
+        )
+    }
+
     fn unsent_add(self) -> bool {
         matches!(
             self,
