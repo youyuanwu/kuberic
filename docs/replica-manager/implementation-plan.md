@@ -58,7 +58,7 @@ only the final native configuration reply returns the FM to `serving`.
 
 **Phase 3 is partial.** The local journey covers two successive rebuilds
 and promotion of a rebuilt member. [Unequal progress at GetLSN](validation.md#required-variant-responsive-survivors-with-unequal-progress)
-remains unqualified, as does a stalled RA with healthy IPC.
+is qualified separately in KinD. A stalled RA with healthy IPC remains unqualified.
 
 ```sh
 cargo test --locked -p kuberic-tests --test reconciliation --test wire --test processes disposable_pair
@@ -270,9 +270,9 @@ The deployed [logical host](../../kuberic-node/src/logical.rs) uses the same
 [readiness and LFUM barrier](fm-handover.md#recovery-barrier).
 Keep the [acceptance order](fm-handover.md#acceptance-order) for extending coverage.
 
-The [unequal-progress experiment](validation.md#required-variant-responsive-survivors-with-unequal-progress)
-is a separate fixture gap: withholding a `GetLSNReply` does not produce
-two responsive voters with different progress. Do not treat it as an RA defect.
+The [unequal-progress journey](validation.md#required-variant-responsive-survivors-with-unequal-progress)
+qualifies native redirection under the original FM. A restart during a
+redirected promotion is a separate recovery boundary.
 
 **Host-side reply retirement remains unsupported.** The
 [review](validation.md#reply-retirement-review) separates a matching

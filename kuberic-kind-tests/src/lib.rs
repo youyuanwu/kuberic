@@ -133,6 +133,7 @@ pub enum Scenario {
     DeleteDuringBootstrap,
     StaggeredShutdown,
     DisposablePairs,
+    UnequalProgress,
     RetryIdle {
         cut: IdleCut,
         promoted: bool,
@@ -443,7 +444,10 @@ impl Scenario {
     }
 
     fn repairs_pair(self) -> bool {
-        matches!(self, Self::DisposablePairs | Self::RetryIdle { .. }) || self.restarts_fm()
+        matches!(
+            self,
+            Self::DisposablePairs | Self::UnequalProgress | Self::RetryIdle { .. }
+        ) || self.restarts_fm()
     }
 
     pub fn name(self) -> &'static str {
@@ -453,6 +457,7 @@ impl Scenario {
             Self::DeleteDuringBootstrap => "delete-during-bootstrap",
             Self::StaggeredShutdown => "staggered-shutdown",
             Self::DisposablePairs => "disposable-pairs",
+            Self::UnequalProgress => "unequal-progress",
             Self::RetryIdle {
                 restart: IdleRestart::Admitted,
                 ..

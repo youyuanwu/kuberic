@@ -119,9 +119,8 @@ documentation at the same time.
 - Bootstrap, real copy/build and native admission, Primary/Secondary
   application-crash recovery on original Pods, repeated/reverse planned
   handoff, post-repair handoff and owned teardown already exist in the rebuild.
-- Candidate-redirection handling exists. Genuine responsive unequal-history
-  RA-triggered qualification remains separately deferred; it is not counted
-  as a missing feature or a prerequisite for this backlog.
+- Candidate-redirection handling includes [KinD qualification](../kuberic-kind-tests/README.md#unequal-progress-at-getlsn)
+  with real unequal GetLSN results from responsive survivors.
 - Automatic rolling upgrades, mixed-version operation, production-ready
   distribution and migration from unsupported prior formats were not delivered
   by the archived stack either. They are separate future work, not lost

@@ -41,7 +41,8 @@ development. No image build or cluster setup is part of the local loop.
   next Primary, advance epochs or decide when a replica may vote.
 - Use existing copy barriers and process pause/resume helpers. Pausing an
   entire application cannot prove selection among responsive survivors.
-  Keep the unequal-progress case open until real GetLSN results demonstrate it.
+  Use the [KinD data-link fault](../../kuberic-kind-tests/README.md#unequal-progress-at-getlsn)
+  for the unequal-progress case.
 
 ### Where local evidence ends
 
@@ -236,21 +237,15 @@ The Kubernetes journeys use disposable pairs and logical routing throughout.
   rejects the original operator's final write after Primary replacement.
   The new FM must prove the same admission, retain all three processes and
   complete the parent transition without allocating another replica.
-- [ ] **Kuberic integration tests:** qualify the unequal-progress variant.
-  Fube [models history-aware redirection](../../fube/crates/libs/fube-ra/tests/entity.rs),
-  but its [restart journey](../../fube/crates/tools/fube-cluster/src/tests/restart.rs)
-  waits for both Secondaries to apply X. Kuberic's [redirection tests](../../README.md#failover-candidate-redirection-scripted-qualification)
-  inject the recommendation. In the [real pause/resume journey](../../kuberic-tests/tests/processes/safety.rs),
-  replica 10 was at 0 and replica 30 at 1 when the write was acknowledged.
-  After Primary death and resume, the winning RA's `failover_progress`
-  showed **1 and 1** at GetLSN. Pausing through the query instead makes the
-  replica unresponsive. The [engine](../../fube/crates/libs/fube-data/src/engine.rs)
-  reports received progress on a Secondary, so holding application apply
-  alone is insufficient. The pinned [fixture](../../fube/crates/samples/hosting-local-app/src/main.rs)
-  has copy and role barriers but no selective replication-receive barrier.
-  A qualification-only gate before receipt on one established data link,
-  independent of RAP and RA control, would allow a deterministic test.
-  This is a fixture gap, not an established election defect.
+- [x] **Responsive survivors at unequal progress:** [KinD](../../kuberic-kind-tests/README.md#unequal-progress-at-getlsn)
+  isolates the original Primary's replication traffic to replica 10 only.
+  Its RA sees **0 and 1** at GetLSN and recommends replica 30 at the
+  original candidate epoch `0x2_0000_0003`. Require the redirected intent
+  at `0x3_0000_0004` before dispatch and admission at `0x3_0000_0005`.
+  Verify preserved data, catch-up of replica 10 and promotion on the next
+  failure. The [standalone pause/resume test](../../kuberic-tests/tests/processes/safety.rs)
+  checks ACK-time lag only: the [engine](../../fube/crates/libs/fube-data/src/engine.rs)
+  reports received progress, so queued traffic can erase that gap.
 
 ### Unsent build reply at handover
 

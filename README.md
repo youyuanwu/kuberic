@@ -104,10 +104,9 @@ Use `cargo test --workspace -- --list` for the live inventory.
 Real-process safety journeys also pause an owned Secondary before a
 quorum-acknowledged write, verify its lag from actual peer progress, and require
 explicit refusal when Primary loss cannot obtain native progress. This covers
-an unresponsive lagging survivor, not election among responsive divergent
-histories. Candidate-redirection tests inject native reports into the FM core
-and real native Channels; they do not prove that unequal runtime progress
-causes RA to emit those reports. Losing both Secondary applications cannot successfully complete a new client
+an unresponsive lagging survivor. A [separate KinD journey](kuberic-kind-tests/README.md#unequal-progress-at-getlsn)
+keeps both survivors responsive and checks native redirection at unequal
+LSNs. Losing both Secondary applications cannot successfully complete a new client
 write, even through the live Primary's direct endpoint. Crashing a fresh
 replica while real copy or final native admission is held never restores
 Serving publication.
@@ -165,7 +164,7 @@ reconfigure. The RA drives GetLSN, quorum checks and Deactivate/Activate.
 Only the successful final native result can change the committed Primary
 and membership. See [pair recovery](docs/replica-manager/reconfiguration.md).
 
-### Failover candidate redirection (scripted qualification)
+### Failover candidate redirection
 
 The FM handles native `ChangeConfiguration` from the exact nominated candidate
 during an issued Primary-crash failover. Shared RA owns GetLSN, separate PC/CC
@@ -190,8 +189,11 @@ reports, unavailable control and further application loss still fail closed.
 State, mock-controller and native-wire tests qualify report validation, retries,
 stale completion fencing, final-selected-candidate publication, fresh Pod
 repair, later handoff and deletion. They use scripted recommendations.
-**Genuine responsive unequal-progress RA-triggered redirection remains
-unqualified**; no sample apply barrier, fube code change or new CRD API is added.
+In [KinD](kuberic-kind-tests/README.md#unequal-progress-at-getlsn), the first
+candidate's RA instead observes LSNs 0 and 1 and recommends the survivor
+with the acknowledged write. The operator commits the redirect before
+dispatch; the first candidate catches up and can lead after another failure.
+This does not cover an FM restart during redirection.
 
 ### Replica restoration
 

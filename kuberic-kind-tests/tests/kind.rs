@@ -4,6 +4,15 @@ use kuberic_kind_tests::{
     host::Cluster, CatchupCut, ConfigurationCut, IdleCut, IdleRestart, PeerCut, Scenario,
 };
 
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn unequal_progress_redirects_to_the_survivor_with_the_acknowledged_write() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::UnequalProgress)
+        .unwrap();
+}
+
 fn retry_idle(cut: IdleCut) {
     let cluster = Cluster::from_env().unwrap();
     for promoted in [false, true] {

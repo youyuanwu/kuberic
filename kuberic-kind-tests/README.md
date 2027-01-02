@@ -90,6 +90,28 @@ becomes Primary on the second cycle. Final cleanup is matched to the last
 cohort, not the original Pod names. Only the host injects faults; the driver
 has no workload mutation privileges.
 
+## Unequal progress at GetLSN
+
+```sh
+cargo test --locked -p kuberic-kind-tests --test kind unequal_progress -- --ignored --nocapture
+```
+
+The [host](src/host/progress.rs) uses the owned KinD worker's `crictl`,
+`nsenter` and `iptables` to drop only A's outbound TCP traffic to B's
+replication listener. It checks the original Pod UID, sandbox and IP
+before installing the rule in A's private CNI network namespace. The
+rule disappears with A. Neither survivor is paused, and the driver and
+workload Pods need no extra privileges.
+
+A and C acknowledge the first write while B remains at 0. Kill A and
+let the FM nominate B. A `kind-faults` barrier holds dispatch **after**
+the operator commits C as the redirected candidate. Check B's native
+`ChangeConfiguration` and GetLSN samples, C's retained range `[1, 1]`,
+no Primary callback on either survivor and disabled client routing.
+Release dispatch, read the write through C and write again. Require B
+to apply through LSN 2 before killing C's host. B must then serve the
+continuing value, accept a third write, repair and tear down normally.
+
 ## Retry a failed Idle
 
 Run `retry_failed_idle` to exercise automatic retry with the original Primary

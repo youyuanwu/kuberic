@@ -1142,6 +1142,18 @@ pub(crate) fn native_work_plan(observation: &Observation) -> Result<Option<Plan>
     }
     let canonical = authority.projection();
     #[cfg(feature = "kind-faults")]
+    if std::env::var_os("KUBERIC_TEST_HOLD_REDIRECT").is_some()
+        && canonical == proposal.after()
+        && matches!(
+            (&proposal.before().accepted, &canonical.accepted),
+            (Some(kuberic_fm::AcceptedIntent::Loss { candidate_node_id: Some(first), .. }),
+             Some(kuberic_fm::AcceptedIntent::Loss { candidate_node_id: Some(next), .. })) if first != next
+        )
+        && !std::path::Path::new("/tmp/kuberic-redirect.release").try_exists()?
+    {
+        return Ok(Some(Plan::Wait));
+    }
+    #[cfg(feature = "kind-faults")]
     if matches!(
         proposal.pair_event(),
         Some(kuberic_fm::PairEvent::RetireIdle { .. })

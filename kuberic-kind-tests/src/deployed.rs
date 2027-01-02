@@ -328,7 +328,10 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                 .status
                 .as_ref()
                 .and_then(|status| status.service_endpoint.clone());
-            let cycles = if scenario.secondary_first() {
+            let unequal = scenario == Scenario::UnequalProgress;
+            let cycles = if unequal {
+                [(1, 2), (2, 0)]
+            } else if scenario.secondary_first() {
                 [(0, 1), (1, 0)]
             } else {
                 [(1, 0), (0, 1)]
@@ -383,12 +386,36 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                         serde_json::from_str(&application(&endpoint, "state").await?)?;
                     let peers = state["peers"].as_array().context("replication peers")?;
                     let last = state["provider"]["last"].as_i64().context("provider LSN")?;
+                    if unequal && cycle == 0 {
+                        ensure!(
+                            last == 1
+                                && peers.len() == 2
+                                && peers.iter().any(|p| p["replica"]
+                                    == cohort.bindings[0].pair.replica.replica_id
+                                    && p["received"] == 0
+                                    && p["applied"] == 0)
+                                && peers.iter().any(|p| p["replica"]
+                                    == cohort.bindings[2].pair.replica.replica_id
+                                    && p["applied"] == last),
+                            "write did not commit on just the Primary and second survivor: {state}"
+                        );
+                        break;
+                    }
                     if peers.len() == 2
                         && last >= 1
                         && peers
                             .iter()
                             .all(|peer| peer["applied"].as_i64().is_some_and(|lsn| lsn >= last))
                     {
+                        if unequal {
+                            ensure!(
+                                last == 2
+                                    && peers.iter().any(|p| p["replica"]
+                                        == cohort.bindings[0].pair.replica.replica_id
+                                        && p["applied"] == last),
+                                "the original lagging Secondary did not catch up: {state}"
+                            );
+                        }
                         break;
                     }
                     ensure!(
@@ -408,6 +435,7 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                 let mut removal = None;
                 let mut idle = None;
                 let mut removed_idle = false;
+                let mut redirected = false;
                 let retirement = scenario.retirement_restart().filter(|_| cycle == 0);
                 let mut retirement_held = false;
                 let mut staged = None;
@@ -420,6 +448,41 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                 let promoted = loop {
                     let current = sets.get(&name).await?;
                     let status = current.status.as_ref().context("failover status")?;
+                    if unequal && cycle == 0 && !redirected {
+                        let native = status
+                            .native_authority
+                            .as_ref()
+                            .context("missing loss authority")?;
+                        if let Some(kuberic_api::AcceptedNativeIntent::Loss {
+                            configuration_epoch: 0x3_0000_0004,
+                            candidate_node_id: Some(candidate),
+                        }) = &native.accepted
+                        {
+                            ensure!(
+                                candidate == &cohort.allocation.nodes[2].node_id
+                                    && native.owner == *owner
+                                    && status.phase == ControllerPhase::Reconfiguring
+                                    && status.configuration_epoch == Some(0x1_0000_0002)
+                                    && status.primary_node_id.as_ref()
+                                        == Some(&cohort.allocation.nodes[1].node_id)
+                                    && status.service_endpoint.is_none()
+                                    && status.cohort().as_ref() == Some(&cohort)
+                                    && services
+                                        .get(&resources::write_service_name(&name))
+                                        .await?
+                                        .spec
+                                        .context("write Service")?
+                                        .selector
+                                        == Some(resources::disabled_selector(&current)?),
+                                "redirect changed the old membership or exposed a writer"
+                            );
+                            println!(
+                                "{}",
+                                serde_json::json!({"event":"redirect_committed","cohort":cohort,"set_uid":uid})
+                            );
+                            redirected = true;
+                        }
+                    }
                     ensure!(
                         current.uid().as_deref() == Some(&uid)
                             && status.phase != ControllerPhase::Blocked,
@@ -994,6 +1057,14 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                     "replay did not retain the committed Primary's endpoint"
                 );
                 let next = status.cohort().context("missing new cohort")?;
+                if unequal && cycle == 0 {
+                    ensure!(
+                        redirected
+                            && status.configuration_epoch == Some(0x3_0000_0005)
+                            && status.service_endpoint.as_ref() == Some(&promoted_endpoint),
+                        "repair did not follow the committed redirect"
+                    );
+                }
                 let old = &cohort.bindings[victim];
                 let new = &next.bindings[victim];
                 if let Some((pod, map, replica)) = staged {

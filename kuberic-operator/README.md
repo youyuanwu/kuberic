@@ -492,10 +492,11 @@ successful completion authorizes its Primary endpoint and Pod UID. Exact
 report replay does not advance another epoch or extend the current deadline.
 No new status request, spec field or placement policy is introduced.
 
-This handler is qualified with scripted state/controller and native-Channel
-tests, including fresh repair and later handoff/teardown. Genuine responsive
-unequal-progress RA-triggered redirection is not yet qualified. Existing
-real-process failover coverage is not evidence for that separate branch.
+Scripted state/controller and native-Channel tests cover duplicate and
+invalid reports. The [KinD unequal-progress journey](../kuberic-kind-tests/README.md#unequal-progress-at-getlsn)
+also verifies a real RA recommendation, committed redirect before dispatch,
+catch-up, repair and subsequent failover to the formerly lagging survivor.
+FM restart during redirection remains outside this coverage.
 
 ### Restoring redundancy
 

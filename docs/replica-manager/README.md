@@ -7,7 +7,8 @@ and one confirmed replica failure from stable membership.
 
 The [prototype](implementation-plan.md#standalone-prototype) implements
 shared process fate, survivor reconfiguration and a cold rebuild back to three.
-The real unequal-progress election case is still [open](validation.md#required-variant-responsive-survivors-with-unequal-progress).
+The [unequal-progress election](validation.md#required-variant-responsive-survivors-with-unequal-progress)
+is qualified in KinD with both survivors responsive.
 The [local controller journey](implementation-plan.md#local-controller-prototype)
 uses the production reconciler with a mock API and real child processes.
 The [deployed journey](../../kuberic-kind-tests/README.md#disposable-pair-qualification)

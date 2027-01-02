@@ -16,6 +16,8 @@ use crate::{
     driver::Barrier, CatchupCut, ConfigurationCut, IdleCut, IdleRestart, PeerCut, Scenario,
 };
 
+mod progress;
+
 #[derive(Clone, Debug)]
 pub struct Cluster {
     name: String,
@@ -457,7 +459,7 @@ impl Cluster {
         }))
     }
 
-    fn verify_node_access(&self, namespace: &str, event: &Value) -> Result<()> {
+    fn verify_node_access(&self, namespace: &str, event: &Value, scenario: Scenario) -> Result<()> {
         let cohort: kuberic_operator::FrozenCohort =
             serde_json::from_value(event["cohort"].clone())?;
         cohort.fm_config()?;
@@ -518,6 +520,9 @@ impl Cluster {
                 std::thread::sleep(Duration::from_millis(100));
             }
             eprintln!("{report}");
+        }
+        if scenario == Scenario::UnequalProgress {
+            self.hold_replication(namespace, &cohort)?;
         }
         self.apply(&json!({"apiVersion": "v1", "kind": "ConfigMap",
             "metadata": {"name": "node-access-proven", "namespace": namespace},
@@ -1118,8 +1123,14 @@ impl Cluster {
                             recovered = true;
                         } else if event["event"] == "node_authority_ready" && !node_access_verified
                         {
-                            self.verify_node_access(namespace, &event)?;
+                            self.verify_node_access(namespace, &event, scenario)?;
                             node_access_verified = true;
+                        } else if scenario == Scenario::UnequalProgress
+                            && event["event"] == "redirect_committed"
+                            && !role_released
+                        {
+                            self.verify_redirect(namespace, &event)?;
+                            role_released = true;
                         } else if event["event"] == "application_fault_ready" {
                             let cycle = event["cycle"].as_u64().context("fault cycle")?;
                             if !faults.contains_key(&cycle) {
@@ -1231,6 +1242,10 @@ impl Cluster {
             "missing FM restart evidence"
         );
         if application_fault {
+            ensure!(
+                scenario != Scenario::UnequalProgress || role_released,
+                "missing native redirect"
+            );
             ensure!(
                 faults.keys().copied().collect::<Vec<_>>() == [0, 1]
                     && restored.iter().copied().collect::<Vec<_>>() == [0, 1],
@@ -2201,7 +2216,7 @@ impl Cluster {
         namespace: &str,
         cohort: &kuberic_operator::FrozenCohort,
         index: usize,
-    ) -> Result<()> {
+    ) -> Result<k8s_openapi::api::core::v1::Pod> {
         ensure!(
             cohort.allocation.namespace == namespace && index < cohort.bindings.len(),
             "foreign original Pod scope"
@@ -2231,7 +2246,7 @@ impl Cluster {
                             .is_some_and(|state| state.running.is_some()))),
             "fault target is not the running original Pod"
         );
-        Ok(())
+        Ok(pod)
     }
 
     fn copy_barrier(
@@ -2529,6 +2544,12 @@ fn scenario_resources(
             .find(|item| item["kind"] == "Deployment")
             .context("missing operator")?;
         if scenario.repairs_pair() {
+            if scenario == Scenario::UnequalProgress {
+                deployment["spec"]["template"]["spec"]["containers"][0]["env"]
+                    .as_array_mut()
+                    .context("operator environment")?
+                    .push(json!({"name":"KUBERIC_TEST_HOLD_REDIRECT","value":"1"}));
+            }
             if let Some(cut) = scenario.bootstrap_cut() {
                 deployment["spec"]["template"]["spec"]["containers"][0]["env"]
                     .as_array_mut()
