@@ -137,14 +137,18 @@ loss must include both old Primary endpoints and the original crash evidence.
 If both survivors still have the original three-member configuration
 and neither started the first election, the successor can dispatch the
 accepted first nomination. It checks both inventories against the retained
-loss before allowing native `GetLSN`. This does not cover a
-[redirect awaiting dispatch](../docs/replica-manager/reconfiguration.md#undispatched-redirect).
+loss before allowing native `GetLSN`.
+
+For a [redirect awaiting dispatch](../docs/replica-manager/reconfiguration.md#undispatched-redirect),
+the successor instead requires the first candidate's drained recommendation
+and the selected Secondary's matching `GetLSN` exchange. It sends the
+accepted request to the selected candidate, which runs a fresh election.
 
 Otherwise the successor requires a [completed native promotion](../docs/replica-manager/reconfiguration.md#pending-primary-promotion)
 with matching inventories, election progress and an exact replay from that
 candidate. It accepts the first candidate or the other survivor after
 one committed redirect at the next Primary epoch. It does not rerun the
-election, issue a missing redirect or accept further candidate changes.
+completed election or infer an uncommitted redirect.
 The failed Pod stays retained and routing stays disabled until the two-voter
 configuration and new Primary commit together.
 

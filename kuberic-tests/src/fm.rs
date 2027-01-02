@@ -182,6 +182,7 @@ pub fn completed_configuration(request: &DoReconfiguration) -> ConfigurationRepl
     let mut replicas = request.configuration.replicas.0.clone();
     for replica in &mut replicas {
         replica.previous_role = NativeReplicaRole::None;
+        (replica.first_lsn, replica.last_lsn) = (-1, -1);
         if replica.current_role == NativeReplicaRole::Primary && replica.service_endpoint.is_empty()
         {
             replica.service_endpoint = format!("client://node-{}/opaque", replica.id);

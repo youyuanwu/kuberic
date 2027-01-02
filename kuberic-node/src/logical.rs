@@ -185,6 +185,7 @@ pub(super) fn prepare_replay(
     };
     let membership = recovery
         .promotion_baseline(state.body.unit.current.configuration)
+        .or_else(|| recovery.redirect_baseline(state.body.unit.current.configuration))
         .unwrap_or(&recovery.expected);
     let primary = config.node.identity.id == membership.primary_node_id;
     if primary != state.fm_primary

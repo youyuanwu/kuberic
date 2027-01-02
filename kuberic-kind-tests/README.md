@@ -112,6 +112,13 @@ Release dispatch, read the write through C and write again. Require B
 to apply through LSN 2 before killing C's host. B must then serve the
 continuing value, accept a third write, repair and tear down normally.
 
+`undispatched_redirect_fm_restart` keeps the dispatch barrier closed and
+kills the operator instead. B must still hold the recommendation and C
+must not have started a swap. C's count of `GetLSN` requests from B must
+stay unchanged. B must receive C's new query after takeover. Require one
+Primary callback at C, no logical replay and the same readback, repair
+and later failover to B.
+
 ## Retry a failed Idle
 
 Run `retry_failed_idle` to exercise automatic retry with the original Primary

@@ -1,14 +1,14 @@
 //! Volatile host coordination on the native listener. A bound build target
 //! identifies its attachment state before the ordinary generation barrier.
 use anyhow::{ensure, Context, Result};
-use std::{future::Future, net::SocketAddrV4};
+use std::future::Future;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpSocket, TcpStream},
 };
 use uuid::Uuid;
 
-use crate::{Config, Placement, Recovery};
+use crate::{redirect::Vote, Config, Placement, Recovery};
 
 const INVENTORY: u8 = 1;
 const CONSUMED: u8 = 2;
@@ -17,8 +17,8 @@ const ATTACHED: u8 = 1;
 const AWAITING_REPLY: u8 = 2;
 
 pub struct RecoveryScope {
-    fm: SocketAddrV4,
-    placements: Vec<Placement>,
+    config: Config,
+    redirect: Option<Box<Recovery>>,
     grants: Vec<Vec<u8>>,
 }
 
@@ -45,7 +45,7 @@ impl RecoveryScope {
         for index in 0..config.nodes.len() {
             // Compare locally derived bytes, never deserialize a remote assignment.
             let grant = serde_json::to_vec(&(
-                "kuberic-readiness-v1",
+                "kuberic-readiness-v2",
                 resource,
                 holder,
                 pods,
@@ -60,25 +60,42 @@ impl RecoveryScope {
             grants.push(grant);
         }
         Ok(Self {
-            fm: config.fm.address,
-            placements: config.nodes.clone(),
+            config: config.clone(),
+            redirect: recovery.redirected().then(|| Box::new(recovery.clone())),
             grants,
         })
     }
 
     pub async fn connect(&self, local: &Placement) -> Result<Readiness> {
         let index = self
-            .placements
+            .config
+            .nodes
             .iter()
             .position(|p| p == local)
             .context("foreign readiness placement")?;
         let socket = TcpSocket::new_v4()?;
         socket.bind((*local.address.ip(), 0).into())?;
-        let stream = socket.connect(self.fm.into()).await?;
+        let stream = socket.connect(self.config.fm.address.into()).await?;
         Ok(Readiness {
             stream,
             grant: self.grants[index].clone(),
+            vote: None,
         })
+    }
+
+    pub async fn connect_inventory(
+        &self,
+        local: &Placement,
+        snapshot: &fube_ra::entity::Snapshot,
+    ) -> Result<Readiness> {
+        let vote = self
+            .redirect
+            .as_ref()
+            .map(|recovery| recovery.redirect_vote(&self.config, local, snapshot))
+            .transpose()?;
+        let mut channel = self.connect(local).await?;
+        channel.vote = vote;
+        Ok(channel)
     }
 
     pub(crate) async fn attachment(
@@ -90,6 +107,7 @@ impl RecoveryScope {
             channels: vec![Readiness {
                 stream,
                 grant: self.grants[index].clone(),
+                vote: None,
             }],
         };
         barrier.check(ATTACHMENT).await?;
@@ -113,7 +131,8 @@ impl RecoveryScope {
         for _ in links.iter().flatten() {
             let (stream, source) = listener.accept().await?;
             let index = self
-                .placements
+                .config
+                .nodes
                 .iter()
                 .position(|p| source.ip() == *p.address.ip())
                 .context("foreign readiness source")?;
@@ -127,7 +146,13 @@ impl RecoveryScope {
             channels: channels
                 .into_iter()
                 .zip(self.grants)
-                .filter_map(|(stream, grant)| stream.map(|stream| Readiness { stream, grant }))
+                .filter_map(|(stream, grant)| {
+                    stream.map(|stream| Readiness {
+                        stream,
+                        grant,
+                        vote: None,
+                    })
+                })
                 .collect(),
         };
         barrier.check(INVENTORY).await?;
@@ -138,6 +163,7 @@ impl RecoveryScope {
 pub struct Readiness {
     stream: TcpStream,
     grant: Vec<u8>,
+    vote: Option<Vote>,
 }
 
 impl Readiness {
@@ -154,6 +180,11 @@ impl Readiness {
         if phase != CONSUMED {
             self.stream.write_u32(self.grant.len() as u32).await?;
             self.stream.write_all(&self.grant).await?;
+            if phase == INVENTORY {
+                let vote = serde_json::to_vec(&self.vote)?;
+                self.stream.write_u16(vote.len().try_into()?).await?;
+                self.stream.write_all(&vote).await?;
+            }
         } else {
             self.stream.shutdown().await?;
         }
@@ -199,6 +230,10 @@ pub(crate) struct Barrier {
 }
 
 impl Barrier {
+    pub(crate) fn votes(&self) -> Vec<Option<Vote>> {
+        self.channels.iter().map(|c| c.vote).collect()
+    }
+
     async fn check(&mut self, phase: u8) -> Result<()> {
         let step = match phase {
             INVENTORY => "inventory",
@@ -236,6 +271,13 @@ impl Barrier {
                     .await
                     .with_context(|| format!("incomplete recovery grant from {peer}"))?;
                 ensure!(received == channel.grant, "foreign recovery grant");
+                if phase == INVENTORY {
+                    let size = stream.read_u16().await? as usize;
+                    ensure!(size <= 256, "oversized redirect evidence");
+                    let mut vote = vec![0; size];
+                    stream.read_exact(&mut vote).await?;
+                    channel.vote = serde_json::from_slice(&vote)?;
+                }
             } else {
                 ensure!(
                     stream.read(&mut [0]).await? == 0,
@@ -264,12 +306,17 @@ mod tests {
         let server = Readiness {
             stream: listener.accept().await.unwrap().0,
             grant: grant.clone(),
+            vote: None,
         };
         (
             Barrier {
                 channels: vec![server],
             },
-            Readiness { stream, grant },
+            Readiness {
+                stream,
+                grant,
+                vote: None,
+            },
         )
     }
 

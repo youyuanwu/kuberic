@@ -13,8 +13,7 @@ fixed Nodes and disposable pairs.
 ## What the new pin covers
 
 R27 supports [logical handover after a drained recommendation](../../fube/docs/cluster/ExternalRaDispatch.md#r27-drained-redirect-handover).
-It does not restore Kuberic's accepted redirect. See the [remaining FM
-and Node integration](redirect-handover.md#kuberic-integration-after-upstream-qualification).
+Kuberic restores the accepted redirect using [both survivors' evidence](redirect-handover.md#kuberic-integration).
 
 R26 extends [failed repair Idle retirement](failed-idle-retirement.md#fube-r12)
 with [idempotent removal across FM handover](../../fube/docs/cluster/ExternalRaDispatch.md#r26-idempotent-removal-across-fm-handover).

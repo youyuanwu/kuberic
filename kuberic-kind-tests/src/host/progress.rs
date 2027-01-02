@@ -95,7 +95,12 @@ impl Cluster {
         Ok(())
     }
 
-    pub(super) fn verify_redirect(&self, namespace: &str, event: &Value) -> Result<()> {
+    pub(super) fn verify_redirect(
+        &self,
+        namespace: &str,
+        event: &Value,
+        scenario: Scenario,
+    ) -> Result<()> {
         let cohort: FrozenCohort = serde_json::from_value(event["cohort"].clone())?;
         ensure!(
             event["set_uid"] == cohort.allocation.resource_uid,
@@ -136,6 +141,9 @@ impl Cluster {
             "expected a responsive lagging candidate before redirect dispatch: {first}; {selected}"
         );
         eprintln!("native pre-dispatch GetLSN: {progress}, recommendation: {change}");
+        if scenario == Scenario::UndispatchedRedirectFmRestart {
+            return Ok(());
+        }
         self.kubectl(&[
             "-n",
             namespace,

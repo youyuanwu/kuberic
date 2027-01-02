@@ -340,7 +340,9 @@ redirectCount =
 Require a positive exact multiple, unchanged data-loss epoch, the same C
 baseline, and the existing original-node-count bound. Persist each redirected
 T before replying/issuing its command. Restart must not create another epoch
-for an already accepted report.
+for an already accepted report. For the first committed redirect, [recover
+the selected range from the survivors](replica-manager/redirect-handover.md#kuberic-integration),
+not from durable state or an LFUM election.
 
 Do not silently expand this to arbitrary supersession: accepted handoff,
 repair, further application loss and deletion keep their existing bounded
@@ -545,7 +547,7 @@ upload notifications and native retries do not each create a persisted step.
 | Initial admission | C epoch/Primary/members and removal of bootstrap intent | Publish only after the actual final 3/2 completion and live validation |
 | Handoff acceptance | Frozen `switchover` receipt and `accepted.kind=switchover` | Withdraw routing, then send the one accepted native configuration |
 | Loss acceptance | Exact predecessor anchor, loss T and the selected candidate if needed | ACK the validated loss; withdraw routing for Primary loss and drive native reconfiguration |
-| Candidate redirection | New loss T epoch/candidate for the same C, preserving repair anchor | Reply/reissue without another change for a duplicate; count derives from the epoch delta |
+| Candidate redirection | New loss T epoch/candidate for the same C, preserving repair anchor | Ignore delayed copies without another reply; retry the current request independently. Count derives from the epoch delta. |
 | Loss completion | New C/passive target, cleared loss T, predecessor anchor and one successor allocation | Delete predecessor normally, then create/build only that successor |
 | Predecessor deletion | `predecessorDeleted=true` bound to the retained anchor | Permit successor creation; a crash before this write requires native deletion replay |
 | Ready-Idle build | No full build-reply write; accept `admitRepair` with the validated identity/next epoch | Send admission; a lost build reply requires exact native observation/replay |

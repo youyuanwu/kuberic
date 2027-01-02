@@ -10,6 +10,7 @@ use tokio::{
 
 use crate::{
     operations::{Command, Delivery, Evidence},
+    redirect::{apply_range, Redirect},
     AcceptedIntent, AuthorityProjection, CompletedConfiguration, Config, Lifetime, PairReplacement,
     PairTermination, Placement, State,
 };
@@ -597,6 +598,10 @@ impl Recovery {
     /// The primary must also compare this request to its retained, completed
     /// RA request before admitting replay. LFUM deliberately omits LSNs.
     pub fn replay(&self, config: &Config, members: &[Replica]) -> Result<DoReconfiguration> {
+        ensure!(
+            !self.redirected(),
+            "redirect replay requires the retained candidate request"
+        );
         Ok(self.reconstruct(config, members)?.request)
     }
 
@@ -610,7 +615,7 @@ impl Recovery {
         Ok(self.build_replay(config, inventories)?.request)
     }
 
-    fn unit(&self, config: &Config) -> Result<FailoverUnit> {
+    pub(crate) fn unit(&self, config: &Config) -> Result<FailoverUnit> {
         let partition = config.partition_id()?;
         Ok(FailoverUnit {
             id: partition.clone(),
@@ -662,7 +667,7 @@ impl Recovery {
         Ok(replica.clone())
     }
 
-    fn reconstruct(&self, config: &Config, members: &[Replica]) -> Result<Replay> {
+    pub(crate) fn reconstruct(&self, config: &Config, members: &[Replica]) -> Result<Replay> {
         let (primary, replacement) = self.layout(config)?;
         ensure!(
             self.repair_assignment().is_none(),
@@ -758,7 +763,13 @@ impl Recovery {
         })
     }
 
-    fn inventory(&self, config: &Config, index: usize, body: &LfumUpload) -> Result<Vec<Replica>> {
+    fn inventory(
+        &self,
+        config: &Config,
+        index: usize,
+        body: &LfumUpload,
+        attempt: bool,
+    ) -> Result<Vec<Replica>> {
         let expected = NodeUp::fresh_stateless(
             self.names[index].clone(),
             Lifetime::DisposablePair.node_type().into(),
@@ -780,7 +791,7 @@ impl Recovery {
             "missing recovery unit at slot {index}"
         );
         let info = &body.units.0[0];
-        let members: Vec<_> = info
+        let mut members: Vec<_> = info
             .replicas
             .0
             .iter()
@@ -790,10 +801,16 @@ impl Recovery {
             !members.is_empty()
                 && !info.local_deleted
                 && info.service == config.service.native()
-                && info.unit == self.unit(config)?
+                && info.unit
+                    == if attempt {
+                        self.attempt_unit(config)?
+                    } else {
+                        self.unit(config)?
+                    }
                 && info.intermediate == Epoch::default()
                 && info.report_from_primary
-                    == (config.nodes[index].identity.id == self.expected.primary_node_id)
+                    == (!attempt
+                        && config.nodes[index].identity.id == self.expected.primary_node_id)
                 && info
                     .replicas
                     .0
@@ -801,6 +818,31 @@ impl Recovery {
                     .all(|r| r.intermediate_role == NativeReplicaRole::None),
             "incomplete or conflicting native configuration at slot {index}"
         );
+        if attempt {
+            // B reverted the attempted loss. C answered GetLSN without
+            // applying that loss. Validate their distinct views before
+            // comparing the common committed admission.
+            let failed = config.nodes[config.primary_index()?]
+                .identity
+                .native()
+                .map_err(anyhow::Error::msg)?;
+            let reverted = config.nodes[index].identity.id != self.expected.primary_node_id;
+            for r in &mut members {
+                ensure!(
+                    r.previous_role == r.current_role,
+                    "changed first-round roles"
+                );
+                r.previous_role = NativeReplicaRole::None;
+                if reverted && r.node == failed {
+                    ensure!(
+                        !r.up && r.state == NativeReplicaState::Dropped,
+                        "first candidate did not revert the loss"
+                    );
+                    r.up = true;
+                    r.state = NativeReplicaState::Ready;
+                }
+            }
+        }
         Ok(members)
     }
 
@@ -955,6 +997,8 @@ impl Recovery {
             confirm_generation(link, &generation).await?;
         }
         let barrier = scope.collect(listener, links).await?;
+        let redirect = self.redirect(&barrier.votes())?;
+        let attempt = matches!(redirect, Some(Redirect::Dispatch(_)));
         ensure!(
             links.iter().flatten().all(Link::is_live),
             "lost a participant before inventory"
@@ -980,18 +1024,30 @@ impl Recovery {
                 .await
                 .map_err(anyhow::Error::msg)?;
             let baseline = body.units.0.first().and_then(|info| {
-                self.promotion_baseline(info.unit.current.configuration)
-                    .map(|completed| Self {
-                        expected: completed.clone(),
-                        removed: None,
-                        pending_removal: None,
-                        ..self.clone()
-                    })
+                let epoch = info.unit.current.configuration;
+                if attempt {
+                    self.redirect_baseline(epoch)
+                } else {
+                    self.promotion_baseline(epoch)
+                }
+                .map(|completed| Self {
+                    expected: completed.clone(),
+                    removed: None,
+                    pending_removal: None,
+                    ..self.clone()
+                })
             });
             let view = baseline.as_ref().unwrap_or(self);
-            inventories[index] = view.inventory(config, index, &body)?;
+            inventories[index] = if attempt {
+                self.inventory(config, index, &body, true)?
+            } else {
+                view.inventory(config, index, &body, false)?
+            };
             if self.repair_assignment().is_none() {
-                let request = view.reconstruct(config, &inventories[index])?;
+                let mut request = view.reconstruct(config, &inventories[index])?;
+                if let Some(Redirect::Replay(range)) = redirect {
+                    apply_range(&mut request.request, range)?;
+                }
                 ensure!(
                     replay.as_ref().is_none_or(|old| old == &request),
                     "survivor LFUM views disagree"
@@ -1014,11 +1070,15 @@ impl Recovery {
             "lost a participant before replay"
         );
         let primary = links[primary_index].as_ref().context("missing Primary")?;
+        if let Some(Redirect::Dispatch(range)) = redirect {
+            let original = replay.context("missing first-round inventories")?;
+            return state.restore_promotion(self, descriptions, original.expected, Some(range));
+        }
         if let Some(original) = replay.as_ref().filter(|r| {
             self.promotion_baseline(r.expected.unit.current.configuration)
                 .is_some()
         }) {
-            return state.restore_first_promotion(self, descriptions, original.expected.clone());
+            return state.restore_promotion(self, descriptions, original.expected.clone(), None);
         }
         if self.first_build_target().is_some()
             && replacement.is_some_and(|index| inventories[index].is_empty())

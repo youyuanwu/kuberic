@@ -753,11 +753,7 @@ async fn scripted_lifecycle(scenario: Scenario, forwarded: bool) {
         );
         peers[0].send(support::completion(&original)).await.unwrap();
         peers[0].send(report).await.unwrap();
-        let replay = receive_action(&peers[0], "ChangeConfigurationReply", &[&original]).await;
-        assert_eq!(
-            decode_change_configuration_reply(&replay).unwrap().0,
-            receipt
-        );
+        no_command(&peers[0]).await;
         assert_eq!(observed.borrow().phase, Phase::Reconfiguring);
         assert_eq!(observed.borrow().primary_node_id, "2");
         assert!(observed.borrow().service_endpoint.is_none());

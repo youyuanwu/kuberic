@@ -1,8 +1,8 @@
-# R27 proposal: hand over a committed Primary redirect before dispatch
+# R27: hand over a committed Primary redirect before dispatch
 
-**Implemented in [youyuanwu/fube#147](https://github.com/youyuanwu/fube/pull/147)
-at `06851f3`; Kuberic takeover before dispatch is still pending.**
-Fube now allows `LogicalNode` to upload
+**Enable [pending promotion restart](../../kuberic-operator/README.md#restart-before-the-promotion-status-commit)
+on matching operator and Node builds.** [youyuanwu/fube#147](https://github.com/youyuanwu/fube/pull/147)
+at `06851f3` allows `LogicalNode` to upload
 inventory and activate a successor Failover Manager (FM) route when a
 volatile 3/2 failover candidate has finished its round with `ChangeConfiguration`.
 Preserve that outcome as a **recommendation**, not a successful promotion.
@@ -27,10 +27,9 @@ or Kubernetes dependency in fube.
   also refuses held, reserved, rebound and superseded cases. Its [FM
   ledger][ledger] survives; it is not Kuberic's restarted operator.
 
-Kuberic still needs to carry the selected range through dispatch and
-reconstruction, ignore stale recommendations without replying, and
-[compare both first-round histories](#kuberic-integration-after-upstream-qualification)
-before dispatch. The pin alone does not enable this recovery path.
+Kuberic [compares both first-round histories](#kuberic-integration)
+before dispatch. It carries the selected range through live dispatch and
+reconstruction and ignores delayed copies of the accepted recommendation.
 
 ## Reproduction on R26
 
@@ -60,7 +59,7 @@ The R26 probe encountered two independent guards:
 - **Fube R26:** logical inventory readiness used the [continuation
   check][continuation], which rejects every swap except `Complete`.
   R27 adds a separate [logical readiness path][logical] for this case.
-- **Kuberic:** [retained request validation][host] expects the completed
+- **Kuberic R26:** [retained request validation][host] expected the completed
   admission or swap to match the installed epoch. Here both survivors
   retain E0 admission history, have observed E1 and cannot prove E2.
   Neither [first dispatch nor completed replay](reconfiguration.md#pending-primary-promotion)
@@ -70,8 +69,7 @@ The R26 probe encountered two independent guards:
 
 **Validation against [the historical SF source][sf-source]:** the two
 election rounds and the need for a [successful final reply][sf-commit]
-match. Kuberic does not yet match every message field or retry rule.
-This is a source comparison,
+match. This is a source comparison,
 not an interoperability result or a claim about current SF binaries.
 
 1. [Phase 1][sf-quorum] checks previous and current configurations. If
@@ -96,8 +94,8 @@ not an interoperability result or a claim about current SF binaries.
 | Boundary | SF evidence and consequence for R27 |
 |---|---|
 | Recommendation | SF sends [current roles with previous role `None`][sf-roles], as the [native retry test][sf-repeat-test] shows. R27 [projects current roles][recommend]. Kuberic [checks that projection][decision] and retains previous roles from the frozen E1 intent. |
-| Redirected request | SF [keeps LSNs on the live redirect][sf-fm], [advances only the current epoch][sf-epoch] and [copies the replica descriptions into the request][sf-body]. Preserve C's selected range. It is input, not a quorum certificate: the RA [accepts supplied progress][sf-input] and [issues fresh local and peer queries][sf-round]. Kuberic currently [clears all ranges][clear-test]. Live dispatch and recovery must agree on the encoding. |
-| Retry ownership | SF [regenerates pending `DoReconfiguration` at the FM][sf-pending]. Its [RA resend path][sf-resend] does not periodically send a finished recommendation. Distinguish B receiving a repeated E1 request from the FM receiving a delayed E1 report after it has moved to E2. The latter is [stale][sf-stale], not another decision. Kuberic currently [replies to an exact retained duplicate][duplicate-test]. |
+| Redirected request | SF [keeps LSNs on the live redirect][sf-fm], [advances only the current epoch][sf-epoch] and [copies the replica descriptions into the request][sf-body]. Kuberic [preserves only C's range][range-test]. It is input, not a quorum certificate: the RA [accepts supplied progress][sf-input] and [issues fresh local and peer queries][sf-round]. |
+| Retry ownership | SF [regenerates pending `DoReconfiguration` at the FM][sf-pending]. Its [RA resend path][sf-resend] does not periodically send a finished recommendation. B can answer a repeated E1 request. At the FM a delayed E1 report after acceptance of E2 is [stale][sf-stale] and [gets no second reply][duplicate-test]. |
 | Upload and completion | SF [omits LSNs from LFUM][sf-lfum]. It also [completes the round before replying][sf-finish-reply], [clearing progress][sf-clear] from the [reply descriptors][sf-reply]. Kuberic [checks retained progress on the candidate][progress-check] separately from the R27 wire reply. Never substitute E1 samples for E2. |
 
 The two-survivor barrier, retained query evidence, one-redirect limit and
@@ -106,7 +104,7 @@ query epoch and clears the sender after replying][sf-query]; it need not
 retain a copy of C's reply for a future FM. The [generation ACK][sf-ack]
 advances the send generation, not the partition epoch or Primary role.
 
-## Requested fube contract
+## Fube contract
 
 Limit the exception to the logical route. A terminal recommendation ends
 B's attempt, **not** the partition reconfiguration. Do not merely add
@@ -138,7 +136,7 @@ B's attempt, **not** the partition reconfiguration. Do not merely add
    Activation alone must not issue reconfiguration, alter membership or
    authorize a peer replacement.
 
-## Kuberic integration after upstream qualification
+## Kuberic integration
 
 1. Claim only a new FM owner. Preserve E0, the exact accepted E2 loss
    naming C, the original Pod bindings and A's verified termination and
@@ -150,6 +148,10 @@ B's attempt, **not** the partition reconfiguration. Do not merely add
    deactivation history across the two observations. Use bounded,
    transient evidence on Kuberic's readiness channel, not CRD fields or
    new RA wire fields. The [local failover unit map (LFUM)][lfum] omits LSNs.
+   Each Node [checks its own snapshot][votes] against the grant and sends
+   only the range and deactivation epoch/catch-up LSN for this attempt.
+   A completed E2 instead requires C's original range from the retained
+   swap intent and B's completed Secondary vote. Never mix the two paths.
 3. Validate each LFUM against its own history, not by requiring byte
    equality. B's [reverted view][revert] retains A as
    Dropped/down; C's [queried view][query] still describes A in the old
@@ -189,8 +191,8 @@ B's attempt, **not** the partition reconfiguration. Do not merely add
   E2, verify the original request against C's retained swap intent: LFUM
   cannot reconstruct the selected range. Do not weaken checks for wrong
   source, incarnation, epoch, membership or absent E2 evidence.
-- **Kuberic after a reviewed pin:** reject mixed votes, a changed exit
-  or candidate, and an uncommitted redirect. Repeat the KinD probe with
+- **Kuberic:** reject mixed votes, a changed exit
+  or candidate, and an uncommitted redirect. [Run the KinD scenario][kind] with
   no release to the old operator. Require no second E1 election, one
   Primary callback at C, no early routing or cleanup, readback of the
   acknowledged write, B catching up, later promotion of B and teardown.
@@ -207,13 +209,15 @@ B's attempt, **not** the partition reconfiguration. Do not merely add
 [revert]: ../../fube/crates/libs/fube-ra/src/redirect.rs#L41-L53
 [lfum]: ../../fube/crates/libs/fube-ra/src/generation.rs#L219-L342
 [barrier]: ../../kuberic-fm/src/readiness.rs
-[decision]: ../../kuberic-fm/src/state.rs#L2045-L2166
+[decision]: ../../kuberic-fm/src/state.rs#L2061-L2197
+[votes]: ../../kuberic-fm/src/redirect.rs
+[kind]: ../../kuberic-kind-tests/README.md#unequal-progress-at-getlsn
 [process]: ../../fube/crates/tools/fube-cluster/src/node/report_tests/controlled/logical/process/redirect.rs
 [recommend]: ../../fube/crates/libs/fube-ra/src/redirect.rs#L29-L39
 [retry-test]: ../../fube/crates/libs/fube-ra/tests/entity.rs#L8620-L8667
-[clear-test]: ../../kuberic-tests/tests/reconciliation.rs#L2084-L2110
-[duplicate-test]: ../../kuberic-tests/tests/wire.rs#L750-L762
-[progress-check]: ../../kuberic-node/src/handover.rs#L1059-L1082
+[range-test]: ../../kuberic-tests/tests/reconciliation.rs#L2053-L2139
+[duplicate-test]: ../../kuberic-tests/tests/wire.rs#L750-L759
+[progress-check]: ../../kuberic-node/src/handover.rs#L1075-L1101
 [sf-source]: https://github.com/microsoft/service-fabric/tree/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover
 [sf-commit]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/fm/FailoverUnitMessageProcessor.cpp#L413-L518
 [sf-end]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/ra/ReconfigurationState.cpp#L206-L215

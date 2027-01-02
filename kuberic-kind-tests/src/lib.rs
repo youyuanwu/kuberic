@@ -141,6 +141,7 @@ pub enum Scenario {
     StaggeredShutdown,
     DisposablePairs,
     UnequalProgress,
+    UndispatchedRedirectFmRestart,
     RedirectedPromotionFmRestart,
     RedirectedRemovalFmRestart,
     RedirectedRoleFmRestart,
@@ -190,6 +191,7 @@ impl Scenario {
         matches!(
             self,
             Self::UnequalProgress
+                | Self::UndispatchedRedirectFmRestart
                 | Self::RedirectedPromotionFmRestart
                 | Self::RedirectedRemovalFmRestart
                 | Self::RedirectedRoleFmRestart
@@ -439,6 +441,7 @@ impl Scenario {
                 Self::PendingRemovalFmRestart
                     | Self::PendingPromotionFmRestart
                     | Self::FirstPromotionFmRestart
+                    | Self::UndispatchedRedirectFmRestart
                     | Self::RedirectedPromotionFmRestart
             )
     }
@@ -468,6 +471,7 @@ impl Scenario {
             | Self::RedirectedRemovalFmRestart
             | Self::PendingVoterVacancyFmRestart
             | Self::FirstPromotionFmRestart
+            | Self::UndispatchedRedirectFmRestart
             | Self::PendingPromotionFmRestart
             | Self::RedirectedPromotionFmRestart => Some(1),
             _ => None,
@@ -527,6 +531,7 @@ impl Scenario {
             Self::StaggeredShutdown => "staggered-shutdown",
             Self::DisposablePairs => "disposable-pairs",
             Self::UnequalProgress => "unequal-progress",
+            Self::UndispatchedRedirectFmRestart => "undispatched-redirect-fm-restart",
             Self::RedirectedPromotionFmRestart => "redirected-promotion-fm-restart",
             Self::RedirectedRemovalFmRestart => "redirected-removal-fm-restart",
             Self::RedirectedRoleFmRestart => "redirected-role-fm-restart",

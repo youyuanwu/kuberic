@@ -547,7 +547,7 @@ impl Cluster {
         let mut election_retries = None;
         let mut idle_crashed = false;
         let mut role_released = false;
-        let mut redirect_released = false;
+        let mut redirect_verified = false;
         let mut node_access_verified = false;
         let mut restart = None;
         let mut recovered = false;
@@ -1135,10 +1135,10 @@ impl Cluster {
                             node_access_verified = true;
                         } else if scenario.unequal_progress()
                             && event["event"] == "redirect_committed"
-                            && !redirect_released
+                            && !redirect_verified
                         {
-                            self.verify_redirect(namespace, &event)?;
-                            redirect_released = true;
+                            self.verify_redirect(namespace, &event, scenario)?;
+                            redirect_verified = true;
                         } else if event["event"] == "application_fault_ready" {
                             let cycle = event["cycle"].as_u64().context("fault cycle")?;
                             if !faults.contains_key(&cycle) {
@@ -1251,7 +1251,7 @@ impl Cluster {
         );
         if application_fault {
             ensure!(
-                !scenario.unequal_progress() || redirect_released,
+                !scenario.unequal_progress() || redirect_verified,
                 "missing native redirect"
             );
             ensure!(
@@ -1572,7 +1572,8 @@ impl Cluster {
                     "unexpected InDrop evidence at slot {index}: {status}"
                 );
             }
-            let first_dispatch = scenario == Scenario::FirstPromotionFmRestart;
+            let redirect = scenario == Scenario::UndispatchedRedirectFmRestart;
+            let first_dispatch = scenario == Scenario::FirstPromotionFmRestart || redirect;
             let barrier = scenario.promotion_barrier();
             if first_dispatch || barrier.is_some() {
                 let winner = scenario.promotion_winner();
@@ -1587,10 +1588,15 @@ impl Cluster {
                     .context("missing election query count")?;
                 if first_dispatch {
                     ensure!(
-                        (queries > 0) == (!candidate && generation == 2),
+                        (queries > 0)
+                            == ((candidate && redirect) || (!candidate && generation == 2)),
                         "unexpected election traffic before or after first dispatch: {status}"
                     );
-                    queries = 0;
+                    // Keep C's exact E1 count across takeover. B may receive
+                    // retries of C's new E2 query on the successor generation.
+                    if !candidate {
+                        queries = 0;
+                    }
                 } else if !candidate && awaiting_election {
                     let retries = status["get_lsn_retries"]
                         .as_u64()
@@ -1661,7 +1667,9 @@ impl Cluster {
                         && status["get_lsn_submissions"].is_u64()
                         && status["activate_submissions"].is_u64()
                         && status["replica_epoch"]["configuration"]
-                            == if first_dispatch {
+                            == if redirect {
+                                0x2_0000_0003_i64
+                            } else if first_dispatch {
                                 0x1_0000_0002_i64
                             } else {
                                 scenario.promotion_epoch()
@@ -1672,7 +1680,11 @@ impl Cluster {
                     ensure!(
                         status["replica_role"] == 3
                             && status["service_endpoint"] == ""
-                            && status["primary_swap_stage"].is_null()
+                            && if redirect && !candidate {
+                                status["primary_swap_stage"] == "ChangeConfiguration"
+                            } else {
+                                status["primary_swap_stage"].is_null()
+                            }
                             && status["local_configuration_complete"] == true
                             && status["configuration_members"] == 3
                             && status["control_pending"]["fm_replies"] == 0,
@@ -2683,6 +2695,7 @@ fn scenario_resources(
                             "--experimental-pending-removal-restart",
                         Scenario::PendingPromotionFmRestart
                         | Scenario::FirstPromotionFmRestart
+                        | Scenario::UndispatchedRedirectFmRestart
                         | Scenario::RedirectedPromotionFmRestart =>
                             "--experimental-pending-promotion-restart",
                         _ if scenario.promotion_barrier().is_some() =>
