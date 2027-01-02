@@ -11,6 +11,7 @@ pub mod host;
 )]
 pub enum IdleCut {
     Copy,
+    Unsent,
     Queued,
     Ready,
 }
@@ -19,6 +20,7 @@ impl IdleCut {
     fn argument(self) -> &'static str {
         match self {
             Self::Copy => "copy",
+            Self::Unsent => "unsent",
             Self::Queued => "queued",
             Self::Ready => "ready",
         }
@@ -75,6 +77,7 @@ impl CatchupCut {
 pub enum ConfigurationCut {
     Removal,
     Promotion,
+    RedirectedPromotion,
     Admission,
     PromotedAdmission,
 }
@@ -84,6 +87,7 @@ impl ConfigurationCut {
         match self {
             Self::Removal => "removal",
             Self::Promotion => "promotion",
+            Self::RedirectedPromotion => "redirected-promotion",
             Self::Admission => "admission",
             Self::PromotedAdmission => "promoted-admission",
         }
@@ -93,11 +97,16 @@ impl ConfigurationCut {
         match self {
             Self::Removal | Self::Admission => 1,
             Self::Promotion | Self::PromotedAdmission => 0,
+            Self::RedirectedPromotion => 2,
         }
     }
 
     fn admission(self) -> bool {
         matches!(self, Self::Admission | Self::PromotedAdmission)
+    }
+
+    fn promotion(self) -> bool {
+        matches!(self, Self::Promotion | Self::RedirectedPromotion)
     }
 }
 
@@ -105,6 +114,7 @@ impl ConfigurationCut {
 pub enum IdleRestart {
     None,
     BeforeRemove,
+    InDrop,
     UnsentRemoval,
     PendingRemoval,
     Removed,
@@ -130,6 +140,12 @@ pub enum Scenario {
     DeleteDuringBootstrap,
     StaggeredShutdown,
     DisposablePairs,
+    UnequalProgress,
+    RedirectedPromotionFmRestart,
+    RedirectedRemovalFmRestart,
+    RedirectedRoleFmRestart,
+    RedirectedCatchupFmRestart(CatchupCut),
+    RedirectedPeerFmRestart(PeerCut),
     RetryIdle {
         cut: IdleCut,
         promoted: bool,
@@ -148,6 +164,7 @@ pub enum Scenario {
     },
     PendingRemovalFmRestart,
     PendingPromotionFmRestart,
+    FirstPromotionFmRestart,
     ActivePromotionFmRestart,
     CatchupFmRestart(CatchupCut),
     PeerPromotionFmRestart(PeerCut),
@@ -169,11 +186,63 @@ pub enum Scenario {
 }
 
 impl Scenario {
+    fn unequal_progress(self) -> bool {
+        matches!(
+            self,
+            Self::UnequalProgress
+                | Self::RedirectedPromotionFmRestart
+                | Self::RedirectedRemovalFmRestart
+                | Self::RedirectedRoleFmRestart
+                | Self::RedirectedCatchupFmRestart(_)
+                | Self::RedirectedPeerFmRestart(_)
+                | Self::LostConfigurationReply(ConfigurationCut::RedirectedPromotion)
+        )
+    }
+
+    fn promotion_winner(self) -> usize {
+        if self.unequal_progress() {
+            2
+        } else {
+            0
+        }
+    }
+
+    fn promotion_epoch(self) -> i64 {
+        if self.unequal_progress() {
+            0x3_0000_0004
+        } else {
+            0x2_0000_0003
+        }
+    }
+
+    fn copying_at_restart(self) -> bool {
+        matches!(
+            self,
+            Self::RetryIdle {
+                cut: IdleCut::Copy,
+                restart: IdleRestart::BeforeRemove,
+                ..
+            }
+        )
+    }
+
+    fn unsent_add(self) -> bool {
+        matches!(
+            self,
+            Self::RetryIdle {
+                cut: IdleCut::Unsent,
+                restart: IdleRestart::BeforeRemove,
+                ..
+            }
+        )
+    }
+
     fn retirement_restart(self) -> Option<IdleRestart> {
         match self {
             Self::RetryIdle {
                 restart:
                     cut @ (IdleRestart::BeforeRemove
+                    | IdleRestart::InDrop
                     | IdleRestart::UnsentRemoval
                     | IdleRestart::PendingRemoval
                     | IdleRestart::Removed
@@ -300,7 +369,10 @@ impl Scenario {
             || self.retirement_restart().is_some_and(|cut| {
                 !matches!(
                     cut,
-                    IdleRestart::Removed | IdleRestart::BeforeRemove | IdleRestart::UnsentRemoval
+                    IdleRestart::Removed
+                        | IdleRestart::BeforeRemove
+                        | IdleRestart::InDrop
+                        | IdleRestart::UnsentRemoval
                 )
             })
             || matches!(
@@ -311,6 +383,7 @@ impl Scenario {
                         ..
                     }
                     | Self::PendingPromotionFmRestart
+                    | Self::RedirectedPromotionFmRestart
                     | Self::BuildFmRestart
             )
     }
@@ -328,7 +401,9 @@ impl Scenario {
     fn retains_voter_pod(self) -> bool {
         matches!(
             self,
-            Self::RemovedPrimaryFmRestart | Self::RemovedSecondaryFmRestart
+            Self::RemovedPrimaryFmRestart
+                | Self::RemovedSecondaryFmRestart
+                | Self::RedirectedRemovalFmRestart
         )
     }
 
@@ -341,9 +416,15 @@ impl Scenario {
 
     fn promotion_barrier(self) -> Option<driver::Barrier> {
         match self {
-            Self::ActivePromotionFmRestart => Some(driver::Barrier::Promotion),
-            Self::CatchupFmRestart(cut) => Some(driver::Barrier::Catchup(cut)),
-            Self::PeerPromotionFmRestart(cut) => Some(driver::Barrier::PeerReply(cut)),
+            Self::ActivePromotionFmRestart | Self::RedirectedRoleFmRestart => {
+                Some(driver::Barrier::Promotion)
+            }
+            Self::CatchupFmRestart(cut) | Self::RedirectedCatchupFmRestart(cut) => {
+                Some(driver::Barrier::Catchup(cut))
+            }
+            Self::PeerPromotionFmRestart(cut) | Self::RedirectedPeerFmRestart(cut) => {
+                Some(driver::Barrier::PeerReply(cut))
+            }
             _ => None,
         }
     }
@@ -355,7 +436,10 @@ impl Scenario {
                 .is_some_and(|cut| !cut.admission())
             || matches!(
                 self,
-                Self::PendingRemovalFmRestart | Self::PendingPromotionFmRestart
+                Self::PendingRemovalFmRestart
+                    | Self::PendingPromotionFmRestart
+                    | Self::FirstPromotionFmRestart
+                    | Self::RedirectedPromotionFmRestart
             )
     }
 
@@ -369,19 +453,23 @@ impl Scenario {
     }
 
     fn removed_slot(self) -> Option<usize> {
+        if self.promotion_barrier().is_some() {
+            return Some(1);
+        }
         match self {
-            Self::LostConfigurationReply(cut) if !cut.admission() => Some(1 - cut.primary()),
+            Self::LostConfigurationReply(ConfigurationCut::Removal) => Some(0),
+            Self::LostConfigurationReply(cut) if cut.promotion() => Some(1),
             Self::ReservedReplacementFmRestart { promoted } => Some(usize::from(promoted)),
             Self::RemovedSecondaryFmRestart
             | Self::PendingRemovalFmRestart
             | Self::VoterFinalizerFmRestart
             | Self::VacatedVoterFmRestart => Some(0),
             Self::RemovedPrimaryFmRestart
+            | Self::RedirectedRemovalFmRestart
             | Self::PendingVoterVacancyFmRestart
+            | Self::FirstPromotionFmRestart
             | Self::PendingPromotionFmRestart
-            | Self::ActivePromotionFmRestart
-            | Self::CatchupFmRestart(_)
-            | Self::PeerPromotionFmRestart(_) => Some(1),
+            | Self::RedirectedPromotionFmRestart => Some(1),
             _ => None,
         }
     }
@@ -425,7 +513,10 @@ impl Scenario {
     }
 
     fn repairs_pair(self) -> bool {
-        matches!(self, Self::DisposablePairs | Self::RetryIdle { .. }) || self.restarts_fm()
+        matches!(
+            self,
+            Self::DisposablePairs | Self::UnequalProgress | Self::RetryIdle { .. }
+        ) || self.restarts_fm()
     }
 
     pub fn name(self) -> &'static str {
@@ -435,6 +526,23 @@ impl Scenario {
             Self::DeleteDuringBootstrap => "delete-during-bootstrap",
             Self::StaggeredShutdown => "staggered-shutdown",
             Self::DisposablePairs => "disposable-pairs",
+            Self::UnequalProgress => "unequal-progress",
+            Self::RedirectedPromotionFmRestart => "redirected-promotion-fm-restart",
+            Self::RedirectedRemovalFmRestart => "redirected-removal-fm-restart",
+            Self::RedirectedRoleFmRestart => "redirected-role-fm-restart",
+            Self::RedirectedCatchupFmRestart(CatchupCut::Install) => {
+                "redirected-catchup-install-fm-restart"
+            }
+            Self::RedirectedCatchupFmRestart(CatchupCut::Quorum) => {
+                "redirected-catchup-quorum-fm-restart"
+            }
+            Self::RedirectedPeerFmRestart(PeerCut::Election) => "redirected-election-fm-restart",
+            Self::RedirectedPeerFmRestart(PeerCut::Deactivation) => {
+                "redirected-deactivation-fm-restart"
+            }
+            Self::RedirectedPeerFmRestart(PeerCut::Activation) => {
+                "redirected-activation-fm-restart"
+            }
             Self::RetryIdle {
                 restart: IdleRestart::Admitted,
                 ..
@@ -443,6 +551,10 @@ impl Scenario {
                 restart: IdleRestart::BeforeRemove,
                 ..
             } => "before-idle-remove-fm-restart",
+            Self::RetryIdle {
+                restart: IdleRestart::InDrop,
+                ..
+            } => "in-drop-idle-fm-restart",
             Self::RetryIdle {
                 restart: IdleRestart::UnsentRemoval,
                 ..
@@ -520,6 +632,7 @@ impl Scenario {
             }
             Self::PendingRemovalFmRestart => "pending-removal-fm-restart",
             Self::PendingPromotionFmRestart => "pending-promotion-fm-restart",
+            Self::FirstPromotionFmRestart => "first-promotion-fm-restart",
             Self::ActivePromotionFmRestart => "active-promotion-fm-restart",
             Self::CatchupFmRestart(CatchupCut::Install) => "catchup-install-fm-restart",
             Self::CatchupFmRestart(CatchupCut::Quorum) => "catchup-quorum-fm-restart",
@@ -538,6 +651,9 @@ impl Scenario {
             Self::LostConfigurationReply(cut) => match cut {
                 ConfigurationCut::Removal => "lost-removal-reply-fm-restart",
                 ConfigurationCut::Promotion => "lost-promotion-reply-fm-restart",
+                ConfigurationCut::RedirectedPromotion => {
+                    "lost-redirected-promotion-reply-fm-restart"
+                }
                 ConfigurationCut::Admission => "lost-admission-reply-fm-restart",
                 ConfigurationCut::PromotedAdmission => "lost-promoted-admission-reply-fm-restart",
             },

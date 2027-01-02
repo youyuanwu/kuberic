@@ -351,10 +351,11 @@ async fn idle_retirement_with_status_retries() {
         evaluate(&deleting, &support::settings()),
         Plan::Blocked(_)
     ));
-    assert_eq!(
-        decode_remove_replica(&remove.message).unwrap().0,
-        decode_add_replica(&build.message).unwrap().0
-    );
+    let mut expected = decode_add_replica(&build.message).unwrap().0;
+    expected.replica.up = false;
+    expected.replica.state = NativeReplicaState::Dropped;
+    expected.replica.current_role = NativeReplicaRole::None;
+    assert_eq!(decode_remove_replica(&remove.message).unwrap().0, expected);
     let mut dropped = decode_add_replica_reply(&kuberic_tests::fm::completion(&build.message))
         .unwrap()
         .0;

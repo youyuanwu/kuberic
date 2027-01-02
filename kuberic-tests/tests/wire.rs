@@ -71,6 +71,13 @@ async fn empty_replacement_needs_matching_voters_and_permission_for_its_first_ad
 }
 
 #[tokio::test]
+async fn first_promotion_requires_unchanged_voter_inventories_and_dispatch_permission() {
+    recovery_round(RecoveryCase::FirstPromotion).await;
+    recovery_round(RecoveryCase::ChangedFailedEndpoint).await;
+    recovery_round(RecoveryCase::MixedPromotion).await;
+}
+
+#[tokio::test]
 async fn pending_launch_requires_two_voter_uploads_then_fresh_node_up_before_add() {
     recovery_round(RecoveryCase::PendingLaunch).await;
     recovery_round(RecoveryCase::PendingNodeUp).await;
@@ -92,6 +99,9 @@ enum RecoveryCase {
     StaleHolder,
     EmptyReplacement,
     ConflictingPrimary,
+    FirstPromotion,
+    ChangedFailedEndpoint,
+    MixedPromotion,
     PendingLaunch,
     PendingNodeUp,
     LostReply,
@@ -105,6 +115,17 @@ async fn recovery_round(case: RecoveryCase) {
     };
     config.fm.address = address;
     config.schema_version = kuberic_fm::Lifetime::DisposablePair as u32;
+    let promoting = matches!(
+        case,
+        RecoveryCase::FirstPromotion
+            | RecoveryCase::ChangedFailedEndpoint
+            | RecoveryCase::MixedPromotion
+    );
+    if promoting {
+        config
+            .primary_node_id
+            .clone_from(&config.nodes[0].identity.id);
+    }
     let mut original = State::new(config.clone()).unwrap();
     support::bootstrap(&mut original, &config);
     let replies = support::serving(&mut original);
@@ -132,7 +153,7 @@ async fn recovery_round(case: RecoveryCase) {
     } else {
         initial
     };
-    let recovery = kuberic_fm::Recovery {
+    let mut recovery = kuberic_fm::Recovery {
         launch_pending: case == RecoveryCase::PendingLaunch,
         node_up_pending: case == RecoveryCase::PendingNodeUp,
         reserved_successor: None,
@@ -143,6 +164,25 @@ async fn recovery_round(case: RecoveryCase) {
         pending_removal: None,
         pending_build: original.status().pair_replacement.map(Box::new),
         pending_admission: None,
+    };
+    let first_request = if promoting {
+        let exit = support::pair_termination(&config, &committed, 0);
+        original.confirm_pair_termination(exit).unwrap();
+        let request = original.reconcile(Duration::ZERO).unwrap().pop().unwrap();
+        let result = original
+            .propose_native_observation(
+                1,
+                request.node,
+                &support::completion(&request.message),
+                Duration::ZERO,
+            )
+            .unwrap();
+        recovery.pending_removal = Some(Box::new(result.before().clone()));
+        recovery.removed = result.removed_pair();
+        recovery.expected = result.after().completed.clone().unwrap();
+        Some(decode_do_reconfiguration(&request.message).unwrap().0)
+    } else {
+        None
     };
     config.fm.generation += 1;
     config.fm.identity.instance += 1;
@@ -182,7 +222,7 @@ async fn recovery_round(case: RecoveryCase) {
         }
     }
     let needs_bootstrap = recovery.needs_bootstrap() || unattached.is_some();
-    let start = usize::from(needs_bootstrap);
+    let start = usize::from(needs_bootstrap || promoting);
     let mut peers = Vec::new();
     for index in start..2 {
         peers.push(connect(&config, index, config.nodes[index].identity.instance).await);
@@ -212,7 +252,7 @@ async fn recovery_round(case: RecoveryCase) {
         "holder"
     };
     let mut last = scope(last_holder).connect(&config.nodes[2]).await.unwrap();
-    let mut first = if needs_bootstrap {
+    let mut first = if start != 0 {
         None
     } else {
         Some(scope("holder").connect(&config.nodes[0]).await.unwrap())
@@ -246,6 +286,12 @@ async fn recovery_round(case: RecoveryCase) {
             decode_generation_update(&receive(peer).await).unwrap().1,
             generation
         );
+        let mixed = case == RecoveryCase::MixedPromotion && index == 2;
+        let committed = if mixed {
+            &support::completed_configuration(first_request.as_ref().unwrap())
+        } else {
+            &committed
+        };
         let mut upload = LfumUpload {
             generation: generation.number.clone(),
             node: decode_node_up(&support::node_up(&config, index))
@@ -255,7 +301,7 @@ async fn recovery_round(case: RecoveryCase) {
             units: fubst::serde::ObjectArray(vec![FailoverUnitInfo {
                 unit: committed.unit.clone(),
                 service: config.service.native(),
-                report_from_primary: index == 1,
+                report_from_primary: index == config.primary_index().unwrap(),
                 replicas: fubst::serde::ObjectArray(
                     committed
                         .replicas
@@ -274,6 +320,13 @@ async fn recovery_round(case: RecoveryCase) {
             upload.any_replica_found = false;
             upload.units.0.clear();
         }
+        if case == RecoveryCase::ChangedFailedEndpoint {
+            // Both survivors agree, but contradict the retained termination.
+            upload.units.0[0].replicas.0[0]
+                .description
+                .service_endpoint
+                .push('x');
+        }
         if case == RecoveryCase::ConflictingPrimary && index == 1 {
             let mut idle = upload.units.0[0].replicas.0[0].clone();
             idle.description.current_role = NativeReplicaRole::Idle;
@@ -282,12 +335,23 @@ async fn recovery_round(case: RecoveryCase) {
             idle.description.instance = config.nodes[0].replica_instance;
             upload.units.0[0].replicas.0.push(idle);
         }
-        assert_eq!(
-            peer.lfum_upload(wire::LfumUploadRequest::new(&upload).unwrap())
-                .await
-                .unwrap(),
-            Some(generation.clone())
-        );
+        let ack = peer
+            .lfum_upload(wire::LfumUploadRequest::new(&upload).unwrap())
+            .await;
+        if mixed {
+            assert!(ack.is_err());
+            let error = fm.await.unwrap().unwrap_err();
+            assert!(
+                format!("{error:#}").contains("survivor LFUM views disagree"),
+                "{error:#}"
+            );
+            assert!(proposals.try_recv().is_err());
+            for peer in peers {
+                peer.close().await.unwrap();
+            }
+            return;
+        }
+        assert_eq!(ack.unwrap(), Some(generation.clone()));
     }
     if let Some(first) = first {
         first.consumed(async { Ok(()) }).await.unwrap();
@@ -299,16 +363,21 @@ async fn recovery_round(case: RecoveryCase) {
     if let Some(task) = unattached {
         task.await.unwrap().unwrap();
     }
-    if case == RecoveryCase::ConflictingPrimary {
+    if matches!(
+        case,
+        RecoveryCase::ConflictingPrimary | RecoveryCase::ChangedFailedEndpoint
+    ) {
         let error = tokio::time::timeout(Duration::from_secs(3), fm)
             .await
             .unwrap()
             .unwrap()
             .unwrap_err();
-        assert!(
-            format!("{error:#}").contains("unexpected repair inventories"),
-            "{error:#}"
-        );
+        let expected = if promoting {
+            "original inventory changed the failed Primary endpoints"
+        } else {
+            "unexpected repair inventories"
+        };
+        assert!(format!("{error:#}").contains(expected), "{error:#}");
         assert!(proposals.try_recv().is_err());
         for peer in peers {
             peer.close().await.unwrap();
@@ -349,7 +418,22 @@ async fn recovery_round(case: RecoveryCase) {
         );
         peers.insert(0, fresh);
     }
-    if repairing {
+    if let Some(expected) = first_request {
+        let work = tokio::time::timeout(Duration::from_secs(3), proposals.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(work.proposal.before(), &original.authority_projection());
+        assert_eq!(work.proposal.after(), work.proposal.before());
+        assert_eq!(work.proposal.status().phase, Phase::Reconfiguring);
+        assert!(work.proposal.status().service_endpoint.is_none());
+        no_command(&peers[0]).await;
+        work.accept().await.unwrap();
+        let request = decode_do_reconfiguration(&receive(&peers[0]).await)
+            .unwrap()
+            .0;
+        assert_eq!(request, expected);
+    } else if repairing {
         let work = tokio::time::timeout(Duration::from_secs(3), proposals.recv())
             .await
             .unwrap()

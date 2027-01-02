@@ -3,7 +3,10 @@ use anyhow::{ensure, Context, Result};
 use fube_node::control::wire::{self, Link, NodeClient, NodeRequest};
 use fube_ra::protocol::*;
 use fubst::serde::ObjectArray;
-use tokio::net::TcpListener;
+use tokio::{
+    net::TcpListener,
+    time::{Duration, Instant},
+};
 
 use crate::{
     operations::{Command, Delivery, Evidence},
@@ -27,20 +30,25 @@ pub struct IdleRetirement {
 }
 
 impl IdleRetirement {
-    /// Before the first Remove, only the Primary can still report the dead
-    /// Idle. Its Ready descriptor must agree with any accepted Add reply.
-    pub fn unremoved_idle(&self, service: &Service, ready: &Replica) -> bool {
+    /// LFUM keeps the Idle role even when InDrop is reported Dropped/down.
+    /// An accepted Add rules out unfinished copy and fixes the endpoint.
+    pub fn unremoved_idle(&self, service: &Service, opened: &Replica) -> bool {
         let Some(repair) = &self.before.repair else {
             return false;
         };
         if self.vacated
             || self.before.accepted.is_some()
             || repair.idle_removed != Some(false)
-            || ready.replication_endpoint.is_empty()
-            || repair
-                .idle_ready_endpoint
-                .as_ref()
-                .is_some_and(|e| *e != ready.replication_endpoint)
+            || opened.replication_endpoint.is_empty()
+            || !matches!(
+                opened.state,
+                NativeReplicaState::InBuild
+                    | NativeReplicaState::Ready
+                    | NativeReplicaState::Dropped
+            )
+            || repair.idle_ready_endpoint.as_ref().is_some_and(|e| {
+                opened.state == NativeReplicaState::InBuild || *e != opened.replication_endpoint
+            })
         {
             return false;
         }
@@ -48,11 +56,12 @@ impl IdleRetirement {
         else {
             return false;
         };
-        expected.state = NativeReplicaState::Ready;
+        expected.state = opened.state;
+        expected.up = opened.state != NativeReplicaState::Dropped;
         expected
             .replication_endpoint
-            .clone_from(&ready.replication_endpoint);
-        *ready == expected
+            .clone_from(&opened.replication_endpoint);
+        *opened == expected
     }
 
     /// A.3's identity may have committed before its Pod binding.
@@ -74,13 +83,12 @@ impl IdleRetirement {
         let mut replica = crate::state::repair_target(&self.assignment.replacement, &service)?;
         if let Some(endpoint) = &repair.idle_ready_endpoint {
             ensure!(!endpoint.is_empty(), "empty Ready Idle endpoint");
-            replica.state = NativeReplicaState::Ready;
             replica.replication_endpoint.clone_from(endpoint);
         }
         Ok(RemoveReplica {
             unit,
             service,
-            replica,
+            replica: crate::state::dropped_idle(replica),
         })
     }
 
@@ -285,6 +293,16 @@ impl Recovery {
         self.removed
             .as_ref()
             .is_some_and(|r| r.service_endpoint.is_some())
+    }
+
+    /// Only the first nomination can still have two untouched Secondaries
+    /// at the last committed epoch. A redirect needs first-round evidence.
+    pub fn promotion_baseline(&self, epoch: i64) -> Option<&CompletedConfiguration> {
+        let before = self.pending_removal.as_ref()?.completed.as_ref()?;
+        (self.primary_removed()
+            && epoch == before.configuration_epoch
+            && epoch.checked_add(0x1_0000_0001) == Some(self.expected.configuration_epoch))
+        .then_some(before)
     }
 
     pub fn validate(&self, config: &Config) -> Result<()> {
@@ -501,11 +519,18 @@ impl Recovery {
             );
         }
         let (primary, mut epoch) = if self.primary_removed() || replacement == Some(original) {
-            // Only the first candidate is replayable; never infer a redirection.
-            let candidate = (0..3)
-                .find(|i| *i != original)
-                .context("missing failover candidate")?;
-            (candidate, initial_epoch + 0x1_0000_0001)
+            let mut survivors = (0..3).filter(|i| *i != original);
+            let first = survivors.next().context("missing failover candidate")?;
+            let promotion = initial_epoch + 0x1_0000_0001;
+            // The parent names the winner in the accepted Loss before the
+            // two-voter commit and in the completed configuration after it.
+            let redirect = promotion + 0x1_0000_0001;
+            if self.primary_removed() && self.expected.configuration_epoch == redirect {
+                let redirected = survivors.next().context("missing redirected candidate")?;
+                (redirected, redirect)
+            } else {
+                (first, promotion)
+            }
         } else if self.removed.is_some() || replacement.is_some() {
             (original, initial_epoch + 1)
         } else {
@@ -954,9 +979,19 @@ impl Recovery {
                 .prepare_lfum_upload(link)
                 .await
                 .map_err(anyhow::Error::msg)?;
-            inventories[index] = self.inventory(config, index, &body)?;
+            let baseline = body.units.0.first().and_then(|info| {
+                self.promotion_baseline(info.unit.current.configuration)
+                    .map(|completed| Self {
+                        expected: completed.clone(),
+                        removed: None,
+                        pending_removal: None,
+                        ..self.clone()
+                    })
+            });
+            let view = baseline.as_ref().unwrap_or(self);
+            inventories[index] = view.inventory(config, index, &body)?;
             if self.repair_assignment().is_none() {
-                let request = self.reconstruct(config, &inventories[index])?;
+                let request = view.reconstruct(config, &inventories[index])?;
                 ensure!(
                     replay.as_ref().is_none_or(|old| old == &request),
                     "survivor LFUM views disagree"
@@ -979,6 +1014,12 @@ impl Recovery {
             "lost a participant before replay"
         );
         let primary = links[primary_index].as_ref().context("missing Primary")?;
+        if let Some(original) = replay.as_ref().filter(|r| {
+            self.promotion_baseline(r.expected.unit.current.configuration)
+                .is_some()
+        }) {
+            return state.restore_first_promotion(self, descriptions, original.expected.clone());
+        }
         if self.first_build_target().is_some()
             && replacement.is_some_and(|index| inventories[index].is_empty())
         {
@@ -1003,10 +1044,13 @@ impl Recovery {
             .map(|_| self.build_replay(config, &inventories))
             .transpose()?;
         let mut retiring = None;
+        let mut opened_idle = None;
         let delivery = if self.retiring_idle().is_some() {
             let (_, node, voters) = self.repair_voters(config, &inventories, false)?;
-            // A Ready Idle in the Primary's inventory still needs its first Remove.
-            let completed = inventories[primary_index].len() == voters.replicas.0.len();
+            opened_idle = inventories[primary_index]
+                .iter()
+                .find(|r| r.current_role == NativeReplicaRole::Idle);
+            let completed = opened_idle.is_none();
             let (restored, request) =
                 state.restore_retiring_idle(self, descriptions.clone(), node, voters, completed)?;
             retiring = Some(restored);
@@ -1028,26 +1072,40 @@ impl Recovery {
                 Command::DoReconfiguration(request.clone()),
             )?
         };
-        delivery.send(primary, None).await?;
-        let incoming = primary
-            .receive(wire::deadline())
-            .await
-            .map_err(anyhow::Error::msg)?
-            .context("native replay deadline")?;
+        // Cancellation and failed RAP removal leave InDrop without an ACK.
+        // Only a fresh RAP success can complete these unfinished operations.
+        let unfinished = opened_idle.is_some();
+        let deadline = Instant::now() + Duration::from_millis(config.operation_timeout_ms);
+        let incoming = loop {
+            ensure!(
+                links.iter().flatten().all(Link::is_live),
+                "lost a survivor before dispatch"
+            );
+            delivery.clone().send(primary, None).await?;
+            let until = if unfinished {
+                deadline.min(Instant::now() + Duration::from_millis(config.retry_interval_ms))
+            } else {
+                wire::deadline()
+            };
+            if let Some(incoming) = primary.receive(until).await.map_err(anyhow::Error::msg)? {
+                break incoming;
+            }
+            ensure!(
+                unfinished && Instant::now() < deadline,
+                "native replay deadline"
+            );
+        };
         ensure!(
             incoming.reply.is_none() && links.iter().flatten().all(Link::is_live),
             "lost a survivor before replay"
         );
         let (evidence, _) = Evidence::receive(primary_index, primary, incoming).await?;
         if let Some(mut restored) = retiring {
-            if let Some(ready) = inventories[primary_index]
-                .iter()
-                .find(|r| r.current_role == NativeReplicaRole::Idle)
-            {
+            if let Some(opened) = opened_idle {
                 ensure!(
                     matches!(evidence.report.as_ref(), crate::operations::Report::RemoveReplicaReply(reply)
-                    if crate::matches_idle_removal(&self.unit(config)?, ready, reply)),
-                    "removal reply changed the Ready Idle reported by the Primary"
+                    if crate::matches_idle_removal(&self.unit(config)?, opened, reply)),
+                    "removal reply changed the opened Idle reported by the Primary"
                 );
             }
             restored.accept_idle_replay(&evidence)?;

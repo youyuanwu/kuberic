@@ -3,8 +3,9 @@
 **Automatic for KubericSets under the original live operator.** See
 [logical FM routing](../../kuberic-operator/README.md#logical-fm-routing).
 Kuberic pins [fube R26](#fube-r26) for idempotent removal retries.
-[FM restart during retirement](#fm-restart-during-retirement) is opt-in
-and still requires a drained original FM route.
+[FM restart during retirement](#fm-restart-during-retirement) is opt-in.
+It covers a drained route, one [unsent Add reply](#unsent-add-reply)
+or one [unsent removal reply](#unsent-removal-reply).
 
 After voter A.1 exits, B and C complete removal or failover at epoch E.
 B is the Primary. A.2 starts empty on the same Node ID and dies during
@@ -163,8 +164,8 @@ produce two different successful `RemoveReplicaReply` bodies:
 
 | Operation | Reply for A.2 |
 |---|---|
-| Original RAP completion | Dropped, with the replication endpoint from Open |
-| FM retry after removal | The incoming replica description, including Ready with its endpoint or InBuild with no endpoint |
+| Original RAP completion | Dropped, still up with the Idle role and replication endpoint from Open |
+| FM retry after removal | The incoming FM descriptor: Dropped/down, no role, with an endpoint only if FM accepted Add |
 
 The [RA][removal] keeps the original completion as evidence, not as
 the response to the retry. It acknowledges an absent Idle without a
@@ -203,8 +204,8 @@ without invalidating the survivor sessions. Disabled routing is not a writer fen
   passes [typed FM dispatch][dispatch] and its parent write commits.
 - Stop Add retries and ignore late Add results. Join A.2's failed links
   but keep its placement configured. On B's live FM link retry the same
-  Remove at E using the original InBuild descriptor if FM did not accept
-  the build, otherwise the accepted Ready descriptor and endpoint. Require
+  Remove at E using the [FM's down descriptor][fm-owned]. Clear the
+  non-member role and keep the endpoint only if FM accepted the build. Require
   success from the exact Primary and generation for the right unit and A.2
   incarnation. The first RAP result is Dropped with the opened endpoint.
   A retry can instead echo the exact frozen request. Do not require
@@ -240,16 +241,23 @@ does not let the successor skip replay.
    Retain A.1's removal epoch and placement separately. Fence the old
    owner and disable routing before negotiating with B and C only.
 2. Both survivors must retain the removal of A.1 and the binding of A.2.
-   Both inventories must agree on B and C at E. B's FM route must be drained.
+   Both inventories must agree on B and C at E. B's FM route must be drained
+   except for a single eligible Add or removal result described below.
    If B retains a successful removal, require the exact original request
    and no Idle in either inventory. If removal never started, require
-   `idleRemoved: false`, the exact completed build, no native removal record
-   and A.2 as a Ready Idle only in B's inventory. It is not a third voter.
-3. Send the frozen InBuild or Ready request at B. This is a first dispatch
-   or an exact duplicate, never a retry of a pending or failed RAP call.
-   For first dispatch, match the Dropped reply against the Ready endpoint
-   even if the old FM had not accepted the Add reply. For a completed
-   removal, verify the Primary's original FM and RAP operations and
+   `idleRemoved: false`, no native removal record and the exact opened
+   A.2 only in B's inventory. It is not a third voter. A completed build
+   reports Ready. [Unfinished copy][copy-handover] reports InBuild with
+   the endpoint from Open, and is ineligible if FM already accepted Ready.
+   For [pending removal](#pending-removal-at-takeover), B reports A.2
+   Dropped/down with the Idle role and the endpoint from Open.
+3. Send the frozen Dropped/down request at B. This is a first dispatch
+   or an exact duplicate. If copy was still running at takeover, the first
+   Remove can cancel the stream without replying. Retry the frozen request
+   at the FM retry interval within the same recovery deadline. Neither
+   cancellation nor timeout counts as removal. Match the Dropped reply
+   against the opened endpoint even if the old FM had not accepted Add.
+   For a completed removal, verify the Primary's original FM and RAP operations and
    opened endpoint separately from the new generation's request echo.
    Commit `idleRemoved: true` and return to `Restoring` before releasing
    A.2 or resuming interrupted cleanup. Commit vacancy only after both
@@ -262,43 +270,80 @@ the repair record through replay and require the same allocation when
 binding the staged resources. Never roll the record back to A.2 or issue
 A.4. The launch configuration still waits for the binding commit.
 
-### Remaining Kuberic boundary
+### Unsent Add reply
 
-**Replay authorization is not replay completion.** The [KinD grant
-probe](../../kuberic-kind-tests/README.md#unsent-removal-reply-grant-probe)
-kills A.2 after build and holds the application's removal callback for
-replica 31 until the Primary observes the generation-one FM disconnect.
-This leaves one successful, unsubmitted `RemoveReplicaReply`. After
-inventory upload, the `kind-faults` Node calls
-`authorize_replay_after_peer_exit` with the closed A.2 binding and that
-action.
+If A.2 finished copy but B never submitted its successful `AddReplicaReply`,
+the successor must **remove A.2, not replay Add**. This differs from a
+reply already delivered to the old FM but not accepted. In both cases
+the parent has no Ready endpoint, `idleRemoved: false` and proof that
+A.2 exited. Only B reports the exact Ready Idle alongside the two voters.
 
-| Primary | Frozen request | Voter configuration epoch | R12 grant | R26 grant |
-|---|---|---|---|---|
-| Original | InBuild, Add result not accepted | `0x1_0000_0003` | Refused | Authorized, action retained |
-| Promoted | Ready, Add result accepted | `0x2_0000_0003` | Refused | Authorized, action retained |
+For the unsent case, [R24][remove-held-add] authorizes only the frozen
+Dropped/down `RemoveReplica` on the new generation using A.2's closed
+binding and the held action. Fube retires the obsolete Add only after the
+matching RA removal operation commits. The [host](../../kuberic-node/src/handover.rs)
+allows just that Idle to enter InDrop or disappear from the voted inventory.
+The two voters, their epoch and the original build history must not change.
 
-R12 returned `expected one committed successful RAP result`. With R26,
-both [probe journeys](../../kuberic-kind-tests/tests/idle_removal.rs)
-report `authorized: true` and `retained: true` in generation 2. The
-[host](../../kuberic-node/src/logical.rs#L239-L285) still stops before
-submitting the retry. Production builds do not request this grant.
-Routing stays disabled, `idleRemoved` stays false, and neither voter
-changes. Kuberic does not reserve A.3.
+The route can activate in InDrop with **no queued reply**, or with the
+new successful `RemoveReplicaReply`. There is no second A.2 copy or Add
+reply. Activation still does not authorize cleanup. Require the successful
+RAP result at the opened endpoint and the parent removal commit as usual.
 
-In contrast, a [lost status write after delivery](../../kuberic-kind-tests/README.md#restart-during-idle-retirement)
-leaves the original route drained. The successor can retry, validate the
-echo and commit removal before cleanup and reassignment.
+### Unsent removal reply
+
+If RAP finishes after the original FM disconnects, B can retain one
+unsubmitted Dropped `RemoveReplicaReply` while `idleRemoved: false`.
+After inventory upload the [host](../../kuberic-node/src/logical.rs)
+matches it to the completed removal and calls
+`authorize_replay_after_peer_exit` with the action and A.2's closed
+binding. Authorization keeps the reply queued. A mixed backlog or
+uncertain delivery cannot take this path.
+
+The [successor FM](../../kuberic-fm/src/recovery.rs) waits for both
+survivors to confirm upload consumption before sending one frozen
+`RemoveReplica`. B stays in `Reconciling` until fube can verify the
+applied retry and its fresh echo. Activation supersedes the held Dropped
+result and exposes only the echo for dispatch. Neither activation nor a
+local write substitutes for FM acceptance and the `idleRemoved` commit.
+
+| [KinD journey](../../kuberic-kind-tests/README.md#unsent-removal-reply) | Frozen request echoed on retry | Voter epoch until admission |
+|---|---|---|
+| Original Primary, Add result not accepted | Dropped/down without endpoint | `0x1_0000_0003` |
+| Promoted Primary, Add result accepted | Dropped/down with endpoint | `0x2_0000_0003` |
+
+A lost status write after delivery leaves the original route drained.
+The FM sends the same retry, but there is no held action to supersede.
+
+### Pending removal at takeover
+
+After cancellation or a failed RAP call, the Primary retains the original
+Add, Open endpoint and exact FM removal request. [InDrop][in-drop] means
+removal started, **not** that A.2 was removed. Require `idleRemoved: false`,
+the closed A.2 binding, no successful RAP operation, and no held FM result.
+The Secondary reports just the two voters. The Primary's third LFUM entry
+is a down Idle, not a vote, an FM request or a successful RAP reply.
+
+After activation the successor retries the same request in its new
+generation. Never learn an endpoint for the FM request from LFUM.
+Require the original opened replica in the successful RAP reply before
+committing removal. Neither an inventory entry nor a retry echo can
+substitute for that success. A retained request in the older InBuild or
+Ready format cannot be rewritten during takeover.
 
 ## Acceptance gates
 
 | Layer | Required result |
 |---|---|
-| fube RA | Verify Dropped on original RAP success, then success echoing the retry descriptor (Ready with endpoint or InBuild without one) without a second application removal. Reject premature Add, failed removal, wrong binding, same/lower identity and a second live Idle. No mutation on rejected Add or late A.2 traffic after A.3 binds. |
+| fube RA | Verify Dropped on original RAP success, then success echoing the Dropped/down FM descriptor without a second application removal. Reject premature Add, failed removal, wrong binding, same/lower identity and a second live Idle. No mutation on rejected Add or late A.2 traffic after A.3 binds. |
 | fube logical dispatch | Exercise completion before and after FM disconnect. Reject wrong action, binding, generation, epoch, identity, conflicting endpoint, mixed backlog and uncertain delivery without retiring the held result. Verify one fresh reply and no rebind while it is pending. |
 | fube processes | For both Primary histories, interrupt copy, hold a successful build reply, and lose an accepted Ready Idle before admission. Exercise cancellation then retry, and a lost Remove reply. Require unchanged B/C processes and E, one successful A.3 copy and one E+1 admission. Keep the existing [link-loss refusal][refusal]. |
 | Kuberic local and KinD | Race EOF, verified exit, admission and conflicting/lost status writes. No exit proof or no native removal means no A.3. Verify fresh UIDs, retained survivor identities, acknowledged data and continuing writes after promoting A.3, then finalizer-driven teardown. Keep [refusal cases][kind] as test-only controls. |
 
+[copy-handover]: ../../fube/docs/cluster/ExternalRaDispatch.md#r22-fm-takeover-during-unfinished-repair-copy
+[in-drop]: ../../fube/docs/cluster/ExternalRaDispatch.md#r23-fm-retry-of-a-pending-idle-removal
+[remove-held-add]: ../../fube/docs/cluster/ExternalRaDispatch.md#r24-fm-removal-instead-of-add-replay
+[fm-owned]: ../../fube/docs/cluster/ExternalRaDispatch.md#r25-fm-owned-repair-retirement
 [lifecycle]: https://learn.microsoft.com/en-us/azure/service-fabric/service-fabric-concepts-replica-lifecycle#replicas-of-stateful-services
 [snapshot]: https://github.com/microsoft/service-fabric/commit/3cccfcae4eac60f990e5fb31152d8aa93930619d
 [down]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/fm/FailoverUnit.cpp#L1274-L1346

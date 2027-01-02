@@ -58,7 +58,7 @@ only the final native configuration reply returns the FM to `serving`.
 
 **Phase 3 is partial.** The local journey covers two successive rebuilds
 and promotion of a rebuilt member. [Unequal progress at GetLSN](validation.md#required-variant-responsive-survivors-with-unequal-progress)
-remains unqualified, as does a stalled RA with healthy IPC.
+is qualified separately in KinD. A stalled RA with healthy IPC remains unqualified.
 
 ```sh
 cargo test --locked -p kuberic-tests --test reconciliation --test wire --test processes disposable_pair
@@ -243,23 +243,25 @@ status](reconfiguration.md#completed-admission-with-pending-status) supports
 the first bound successor or its verified retry when all three native
 participants have completed T but its final status write was interrupted.
 [Activation](reconfiguration.md#interrupted-secondary-activation)
-must complete on the original peers before inventory. Candidate redirection,
-interruption of later repairs, switchover and teardown remain unsupported.
+must complete on the original peers before inventory. Interruption of later
+repairs, switchover and teardown remain unsupported.
 
 ### Remaining recovery blockers
 
 [Failed Idle takeover](failed-idle-retirement.md#fm-restart-during-retirement)
-covers the first dispatch against a successful Ready build and completed
-native removal through cleanup and vacancy, including a reserved but
+covers the first Remove against an opened, copying or Ready Idle and
+completed native removal through cleanup and vacancy, including a reserved but
 unbound A.3. Once A.3 is bound, the build and admission gates above apply.
 
 [Fube R26](failed-idle-retirement.md#fube-r26) supports idempotent
 removal and grants replay for an unsent result after verified Idle exit.
-Kuberic accepts a matching retry echo on a drained route. The
-[remaining work](failed-idle-retirement.md#remaining-kuberic-boundary)
-is to dispatch the successor's retry behind a held result, activate the
-route and qualify reassignment. In-flight and failed removals remain
-unsupported during production takeover.
+Kuberic accepts a matching retry echo on a drained route or after
+[one held removal result](failed-idle-retirement.md#unsent-removal-reply).
+For [InDrop](failed-idle-retirement.md#pending-removal-at-takeover),
+Kuberic retries the original Dropped/down FM request after cancellation
+or RAP failure. It requires fresh RAP success, not an inventory echo.
+For a [held Add result after Idle exit](failed-idle-retirement.md#unsent-add-reply),
+the successor removes the failed replica instead of retrying its build.
 
 [The R10 recovery contract](fm-handover.md#r10-recovery-contract) provides typed bindings,
 membership-aware replay, fenced replacement and attach-first startup.
@@ -268,15 +270,18 @@ The deployed [logical host](../../kuberic-node/src/logical.rs) uses the same
 [readiness and LFUM barrier](fm-handover.md#recovery-barrier).
 Keep the [acceptance order](fm-handover.md#acceptance-order) for extending coverage.
 
-The [unequal-progress experiment](validation.md#required-variant-responsive-survivors-with-unequal-progress)
-is a separate fixture gap: withholding a `GetLSNReply` does not produce
-two responsive voters with different progress. Do not treat it as an RA defect.
+The [unequal-progress journey](validation.md#required-variant-responsive-survivors-with-unequal-progress)
+qualifies native redirection, [interrupted promotion](reconfiguration.md#missing-promotion-peer-replies)
+and replay on both sides of the two-voter commit after one redirect. It does not
+recover an [undispatched redirect](reconfiguration.md#undispatched-redirect)
+or select a candidate from inventory.
 
 **Host-side reply retirement remains unsupported.** The
 [review](validation.md#reply-retirement-review) separates a matching
 native result from proof of delivery ownership. Never discard or retarget
 a result in the host. Only the logical owner can supersede an eligible
-unsubmitted reply after a matching applied retry.
+unsubmitted reply after an applied exact retry or, for a failed Idle's
+held Add, the matching removal.
 
 ### Qualified dispatch and replay
 

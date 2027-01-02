@@ -90,6 +90,28 @@ becomes Primary on the second cycle. Final cleanup is matched to the last
 cohort, not the original Pod names. Only the host injects faults; the driver
 has no workload mutation privileges.
 
+## Unequal progress at GetLSN
+
+```sh
+cargo test --locked -p kuberic-kind-tests --test kind unequal_progress -- --ignored --nocapture
+```
+
+The [host](src/host/progress.rs) uses the owned KinD worker's `crictl`,
+`nsenter` and `iptables` to drop only A's outbound TCP traffic to B's
+replication listener. It checks the original Pod UID, sandbox and IP
+before installing the rule in A's private CNI network namespace. The
+rule disappears with A. Neither survivor is paused, and the driver and
+workload Pods need no extra privileges.
+
+A and C acknowledge the first write while B remains at 0. Kill A and
+let the FM nominate B. A `kind-faults` barrier holds dispatch **after**
+the operator commits C as the redirected candidate. Check B's native
+`ChangeConfiguration` and GetLSN samples, C's retained range `[1, 1]`,
+no Primary callback on either survivor and disabled client routing.
+Release dispatch, read the write through C and write again. Require B
+to apply through LSN 2 before killing C's host. B must then serve the
+continuing value, accept a third write, repair and tear down normally.
+
 ## Retry a failed Idle
 
 Run `retry_failed_idle` to exercise automatic retry with the original Primary
@@ -131,35 +153,58 @@ before restarting, with an earlier replacement now serving as Primary.
 
 ## Restart during Idle retirement
 
-### Unsent removal reply (grant probe)
+### Unsent Add reply
 
-Use a fresh dedicated cluster with the environment from [Run](#run).
-This probe is separate from `just kind-test`: a blocked set retains its
-finalizers, so the namespace remains for inspection until cluster deletion.
+`unsent_idle_add_fm_restart` holds the successful A.2 `AddReplicaReply`
+on the Primary **before** transport claims it. Kill A.2, commit retirement
+and restart before the first Remove. With the original Primary, hold RAP
+until the successor route is active in InDrop with the Add gone and no
+removal reply yet. After promotion, let RAP finish normally. Both cases
+require [removal instead of Add replay](../docs/replica-manager/failed-idle-retirement.md#unsent-add-reply).
+Only A.3 may add a build callback and a written Add reply. Verify promotion,
+continued writes and normal teardown.
+
+### Unsent removal reply
+
+With the [owned cluster](#run), run both Primary histories:
 
 ```sh
-just create-kind-cluster
-cargo test --locked -p kuberic-kind-tests --test idle_removal -- --ignored --nocapture
-just delete-kind-cluster
+cargo test --locked -p kuberic-kind-tests --test kind unsent_idle_removal_fm_restart -- --ignored --nocapture
 ```
 
 Kill A.2 before admission, either with its Add result waiting at the
 original FM or after the promoted Primary's Ready build was accepted.
 Hold the Primary's `local-idle-removal` callback for that replica ID.
 Restart the operator and finish the callback only after the Primary's
-original FM route disconnects.
-The [R26 probe](../docs/replica-manager/failed-idle-retirement.md#remaining-kuberic-boundary)
-requires `authorized: true` and `retained: true` for the same queued
-action. It stops before submitting a retry. Kuberic must keep the voters
-and pending removal unchanged, disable routing and refuse A.3. A timeout
-alone does not pass this probe.
+original FM route disconnects. Block any second application removal.
+Require [one held-result replay](../docs/replica-manager/failed-idle-retirement.md#unsent-removal-reply)
+on the Primary only, an empty reply queue and a successor removal commit
+before cleanup. Admit A.3, promote it on the next failure, verify reads
+and writes, and require normal teardown.
+
+### Pending RAP removal
+
+`in_drop_idle_fm_restart` kills the operator after the first `RemoveReplica`
+has cancelled copy under the original Primary or failed in the application
+under a promoted Primary. Verify the exact pending A.2 removal, no queued
+reply and `idleRemoved: false`. The new FM must retry after activation,
+not supersede a held reply. Require the removal commit before cleanup,
+then verify A.3 admission, promotion, continuing writes and teardown.
 
 ### Recoverable retirement boundaries
 
-`before_idle_remove_fm_restart` holds the original operator after the
-retirement commit but before dispatch. The host verifies a successful
-Ready build, a drained FM route and no removal on the Primary. Test both
-an Add reply queued at the original FM and one it already accepted.
+`before_idle_remove_fm_restart` interrupts the original operator after the
+retirement commit but before dispatch. Require a drained FM route and no
+removal on the Primary. For a Ready build, test both an Add reply queued
+at the original FM and one it already accepted.
+
+The `during_copy` cases hold the provider stream across restart. Capture
+the survivor processes before crashing A.2. The fault-enabled operator
+exits at the retirement commit so host polling and a second round of
+`kubectl exec` calls do not consume the eight-second callback budget.
+Check the previous container's exit marker and require cancellation on
+the active successor generation under both Primary histories, followed
+by successful removal, A.3 admission and promotion.
 
 `idle_retirement_fm_restart` exercises two restart points. After promotion,
 reject the status write accepting removal of a Ready Idle. With the original
@@ -223,6 +268,13 @@ take over after a subsequent Primary crash.
 
 ## Restart during the promotion status commit
 
+`first_promotion_fm_restart` holds the initial loss after the candidate
+and epoch commit, before `DoReconfiguration`. Both survivors must still
+be Secondaries with no `GetLSN`, swap or Primary callback. The successor
+must dispatch the accepted nomination, not replay a result. Require a
+native election, one Primary callback, one replacement copy, subsequent
+promotion of the rebuilt member and continued writes.
+
 `pending_promotion_fm_restart` rejects the original operator's first
 two-voter status write after Primary loss. Both survivors must have
 completed the native swap while the parent still names the failed Primary.
@@ -231,6 +283,15 @@ then requires the successor to commit the nominated Primary and removal
 epoch before replacement. The host compares the promoted endpoint, both
 progress samples and `GetLSN` counts across restart and repair. A second
 Primary crash must promote the rebuilt member and preserve writes.
+
+`redirected_promotion_fm_restart` first forces [unequal progress](#unequal-progress-at-getlsn).
+After the committed redirect to C and its completed swap, either reject
+the original owner's two-voter write at `0x3_0000_0004` or let it commit
+and withhold Pod deletion. Restart the operator with the failed Primary
+still bound. Require unchanged survivor processes, election samples,
+`GetLSN` counts and Primary callback counts. C must be committed before
+cleanup and admission at `0x3_0000_0005`. B catches up and becomes
+Primary after C's host exits.
 
 ## Logical FM recovery
 
@@ -291,6 +352,7 @@ or copy, then exercise another failover and teardown.
 
 ```sh
 cargo test --locked -p kuberic-kind-tests --test kind logical_promotion_ -- --ignored --test-threads=2
+cargo test --locked -p kuberic-kind-tests --test kind redirected_swap_ -- --ignored --test-threads=2
 ```
 
 Crash the original Primary, then restart the operator with the surviving
@@ -311,6 +373,16 @@ endpoints, the original election progress, one superseded promotion result
 and a separately admitted replacement.
 The driver checks acknowledged data and subsequent writes through another
 Primary loss and verifies normal teardown.
+
+`redirected_swap_` repeats the six interruptions after [unequal progress](#unequal-progress-at-getlsn)
+redirects the promotion from B to C. Confirm the redirect at `0x3_0000_0004`
+before dispatch. Hold peer replies on B, but role and catch-up callbacks
+on C. Probe C's actual listener, not the rejected candidate's. Require C's
+original GetLSN results (local 1, remote 0), one Primary callback on C and
+none on B through admission. A seventh case interrupts C's final configuration
+callback and finishes it after disconnect. The successor must replay the
+held result before committing the two voters. After B catches up, kill C's
+host and require B to lead and accept another write.
 
 ## Restart during the admission status commit
 

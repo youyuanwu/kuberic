@@ -165,6 +165,7 @@ T, successor binding, handoff or set deletion is allowed.
 |---|---|---|
 | Secondary | `0x1_0000_0003`, original Primary | P/P, S/S for the survivor, S/None for the failed Secondary |
 | Primary | `0x2_0000_0003`, first nominated survivor | P/None, S/P, S/S |
+| Primary after one redirect | `0x3_0000_0004`, other survivor | P/None, S/S, S/P |
 
 1. Before the owner CAS and again before FM launch, check the original
    container ID, kubelet termination and supervisor report against any
@@ -198,9 +199,11 @@ checks the [original swap intent](../../fube/crates/libs/fube-ra/src/swap.rs).
 That request contains the **failed** Primary's old service endpoint and no
 service endpoint for the candidate. The promoted endpoint belongs to the
 **result** and must agree across both inventories and the native reply.
-Only the reply supplies progress omitted by LFUM. No progress is persisted,
-no GetLSN round is repeated, and a redirected candidate or incomplete
-failover cannot use this path.
+Only the reply supplies progress omitted by LFUM. No progress is persisted
+and no GetLSN round is repeated. The same candidate and epoch must match
+the [accepted loss](#pending-primary-promotion) before the status write
+and the two-voter configuration after it. The latter check also applies
+when the successor rereads its own commit before releasing the FM.
 
 ### Configuration reply written but not processed
 
@@ -256,12 +259,26 @@ route is not evidence of FM acceptance.
 
 The [promotion opt-in](../../kuberic-operator/README.md#restart-before-the-promotion-status-commit)
 uses the same commit barrier for the first failed Primary. C still names
-the original Primary at `0x1_0000_0002`. T nominates the first surviving
-slot at `0x2_0000_0003`. A different candidate or another epoch, even one
-that redirects back to that slot, cannot use this path.
+the original Primary at `0x1_0000_0002`. T must name the first surviving
+slot at `0x2_0000_0003` or, after one committed `ChangeConfiguration`,
+the other survivor at `0x3_0000_0004`. Both rounds retain the same previous
+configuration. Reject an epoch/candidate mismatch or another redirect.
+Never infer a redirect from LFUM or reconstruct it from LSNs.
 
-The candidate is a constraint on the result, not proof of election. Both
-survivors must retain a completed native failover and deactivation at T.
+**Before first dispatch**, both survivors can still be Ready Secondaries
+at C. Each must retain the completed three-member admission, no swap or
+progress query, no pending FM result and the joined failed peer binding.
+Require both LFUMs to agree on C, including the old Primary's endpoints,
+and compare those endpoints with the retained exit record. A mixed vote
+at C and T cannot authorize dispatch. Rebuild the original loss request
+and require its projection to equal the accepted loss. Resume
+`Reconfiguring` through the normal native proposal barrier. This starts
+the first `GetLSN` exchange; neither inventory is a promotion result.
+This path cannot dispatch an [undispatched redirect](#undispatched-redirect).
+
+The candidate is a constraint on the result, not proof of election. For
+**completed swap replay**, both survivors must retain a completed native
+failover and deactivation at T.
 The candidate must also retain successful local and remote progress for
 those exact voter incarnations. The FM does not compare LSNs to select a
 winner or send `GetLSN`. Both inventories must agree on the promoted
@@ -270,6 +287,27 @@ and no service endpoint on the candidate. Only an exact replay of that
 swap returning the two voters, new endpoint and initialized native progress
 allows the successor to commit T. The old Primary, three voters and pending
 intent remain unchanged until that single status write.
+
+The [redirected journey](../../kuberic-kind-tests/README.md#restart-during-the-promotion-status-commit)
+interrupts the status write after the second candidate completed its own
+election. Replay that candidate's final swap, not the first nomination or
+the recommendation.
+
+If the redirected request was dispatched but has not finished, the same
+[logical promotion recovery](../../kuberic-kind-tests/README.md#logical-promotion-recovery)
+applies to the second round. The first candidate is now the responding
+Secondary. Its earlier recommendation cannot stand in for the second
+candidate's progress exchange. The survivors may finish the original
+exchange while negotiating, but cannot upload until the redirected swap
+completes.
+
+### Undispatched redirect
+
+**Blocked on fube R26.** After the parent commits a redirect but before
+the selected survivor starts its swap, the recommending RA is still at
+`ChangeConfiguration`. It cannot pass [logical inventory readiness](../../fube/crates/libs/fube-node/src/control/controlled/logical.rs).
+Neither survivor can prove a completed promotion. Keep routing disabled
+and retain the failed pair.
 
 ### Missing promotion peer replies
 

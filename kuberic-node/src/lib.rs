@@ -361,6 +361,28 @@ impl Host {
                     .as_ref()
                     .expect("logical owner")
                     .application_logs();
+                status["primary_callbacks"] = logs
+                    .iter()
+                    .filter(|line| line.contains("LOCAL_CALLBACK role Primary"))
+                    .count()
+                    .into();
+                if let Some(change) = state
+                    .and_then(|s| s.swap.as_ref())
+                    .and_then(|s| s.change.as_ref())
+                {
+                    status["redirect_recommendation"] = change
+                        .replicas
+                        .0
+                        .iter()
+                        .filter(|r| r.last_lsn >= 0)
+                        .map(|r| {
+                            serde_json::json!({
+                                "replica_id": r.id, "replica_instance": r.instance,
+                                "first_lsn": r.first_lsn, "last_lsn": r.last_lsn,
+                            })
+                        })
+                        .collect();
+                }
                 status["build_callbacks"] = logs
                     .iter()
                     .filter(|line| line.contains("LOCAL_CALLBACK build_replica"))
@@ -394,6 +416,13 @@ impl Host {
             status["fm_quiescent"] = (p.drained && self.held_input() == 0).into();
         }
         if let (Some(node), Some(state)) = (&self.node, state) {
+            #[cfg(feature = "kind-faults")]
+            if let Some(pending) = state.pending_repair_removal() {
+                status["pending_idle_removal"] = serde_json::json!({
+                    "replica_id": pending.replica.id, "replica_instance": pending.replica.instance,
+                    "result": pending.result,
+                });
+            }
             let queued_replies = |body: &Configuration| {
                 let expected = handover::success(body);
                 node.pending_fm_replies()

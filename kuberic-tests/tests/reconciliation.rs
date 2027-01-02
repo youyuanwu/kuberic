@@ -437,6 +437,62 @@ fn removed_pair_replay_requires_the_committed_exit_and_both_survivors() {
 }
 
 #[test]
+fn redirected_promotion_replays_the_committed_second_round_only() {
+    let mut config = config();
+    config.schema_version = kuberic_fm::Lifetime::DisposablePair as u32;
+    let mut state = State::new(config.clone()).unwrap();
+    bootstrap(&mut state, &config);
+    let replies = serving(&mut state);
+    let baseline = decode_do_reconfiguration_reply(&replies[3].1).unwrap().0;
+    let lost = pair_termination(&config, &baseline, 1);
+    state.confirm_pair_termination(lost).unwrap();
+    let first = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
+    let original = decode_do_reconfiguration(&first.message).unwrap().0;
+    let recommendation = candidate_change(&original, &config.nodes[2].identity.native().unwrap());
+    state
+        .observe(
+            first.node,
+            &change_configuration_message(&recommendation, Owner::Fm).unwrap(),
+        )
+        .unwrap();
+    let redirected = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
+    let request = decode_do_reconfiguration(&redirected.message).unwrap().0;
+    let reply = completion(&redirected.message);
+    let proposal = state
+        .propose_native_observation(1, redirected.node, &reply, Duration::ZERO)
+        .unwrap();
+    let mut recovery = stable_recovery(&state);
+    recovery.pending_removal = Some(Box::new(proposal.before().clone()));
+    recovery.removed = proposal.removed_pair();
+    recovery.expected = proposal.after().completed.clone().unwrap();
+    let mut members = decode_do_reconfiguration_reply(&reply)
+        .unwrap()
+        .0
+        .replicas
+        .0;
+    members.reverse();
+    assert_eq!(recovery.replay(&config, &members).unwrap(), request);
+    let stale = decode_do_reconfiguration_reply(&completion(&first.message))
+        .unwrap()
+        .0;
+    assert!(recovery.replay(&config, &stale.replicas.0).is_err());
+    let mut skipped = recovery.clone();
+    skipped.expected.configuration_epoch += 0x1_0000_0001;
+    skipped.pending_removal.as_mut().unwrap().accepted = Some(kuberic_fm::AcceptedIntent::Loss {
+        configuration_epoch: skipped.expected.configuration_epoch,
+        candidate_node_id: Some(skipped.expected.primary_node_id.clone()),
+    });
+    assert!(skipped.validate(&config).is_err());
+    recovery.pending_removal = None;
+    assert_eq!(recovery.replay(&config, &members).unwrap(), request);
+    recovery
+        .expected
+        .primary_node_id
+        .clone_from(&config.nodes[0].identity.id);
+    assert!(recovery.validate(&config).is_err());
+}
+
+#[test]
 fn disposable_pair_loss_is_one_decision_across_report_eof_and_termination_orderings() {
     let mut config = config();
     config.schema_version = kuberic_fm::Lifetime::DisposablePair as u32;
@@ -633,6 +689,14 @@ fn failed_idle_requires_exit_and_exact_primary_removal_before_one_new_assignment
             let retirement = recovery.retiring_idle().unwrap();
             let service = config.service.native();
             assert!(retirement.unremoved_idle(&service, &reply.replica));
+            let mut copying = reply.replica.clone();
+            copying.state = NativeReplicaState::InBuild;
+            assert_eq!(
+                retirement.unremoved_idle(&service, &copying),
+                cut != "ready"
+            );
+            copying.replication_endpoint.clear();
+            assert!(!retirement.unremoved_idle(&service, &copying));
             let mut stale = reply.replica.clone();
             stale.node.instance -= 1;
             assert!(!retirement.unremoved_idle(&service, &stale));
@@ -646,15 +710,31 @@ fn failed_idle_requires_exit_and_exact_primary_removal_before_one_new_assignment
             let mut already_removed = retirement.clone();
             already_removed.before.repair.as_mut().unwrap().idle_removed = Some(true);
             assert!(!already_removed.unremoved_idle(&service, &reply.replica));
-            assert_eq!(
-                request.replica,
-                if cut == "ready" {
-                    reply.replica.clone()
-                } else {
-                    decode_add_replica(&build.message).unwrap().0.replica
-                }
-            );
+            let mut expected = decode_add_replica(&build.message).unwrap().0.replica;
+            expected.current_role = NativeReplicaRole::None;
+            expected.state = NativeReplicaState::Dropped;
+            expected.up = false;
+            if cut == "ready" {
+                expected
+                    .replication_endpoint
+                    .clone_from(&reply.replica.replication_endpoint);
+            }
+            assert_eq!(request.replica, expected);
             reply.replica.state = NativeReplicaState::Dropped;
+            let mut in_drop = reply.replica.clone();
+            assert!(!retirement.unremoved_idle(&service, &in_drop));
+            in_drop.up = false;
+            assert!(retirement.unremoved_idle(&service, &in_drop));
+            assert!(!already_removed.unremoved_idle(&service, &in_drop));
+            assert!(!retirement.unremoved_idle(&service, &request.replica));
+            let mut report = reply.clone();
+            report.replica = in_drop;
+            assert!(state
+                .propose_observation(
+                    build.node,
+                    &remove_replica_reply_message(&report, Owner::Fm).unwrap()
+                )
+                .is_err());
             let result = remove_replica_reply_message(&reply, Owner::Fm).unwrap();
             assert!(state.propose_observation(2, &result).is_err());
             for change in 0..5 {

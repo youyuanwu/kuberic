@@ -10,7 +10,7 @@ use kuberic_operator::{resources, ControllerPhase, KubericSet};
 use tokio::time::Instant;
 
 use crate::{
-    driver::{application, wait_for_service},
+    driver::{application, wait_for_service, Barrier},
     PeerCut, Scenario,
 };
 
@@ -328,7 +328,10 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                 .status
                 .as_ref()
                 .and_then(|status| status.service_endpoint.clone());
-            let cycles = if scenario.secondary_first() {
+            let unequal = scenario.unequal_progress();
+            let cycles = if unequal {
+                [(1, 2), (2, 0)]
+            } else if scenario.secondary_first() {
                 [(0, 1), (1, 0)]
             } else {
                 [(1, 0), (0, 1)]
@@ -383,12 +386,36 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                         serde_json::from_str(&application(&endpoint, "state").await?)?;
                     let peers = state["peers"].as_array().context("replication peers")?;
                     let last = state["provider"]["last"].as_i64().context("provider LSN")?;
+                    if unequal && cycle == 0 {
+                        ensure!(
+                            last == 1
+                                && peers.len() == 2
+                                && peers.iter().any(|p| p["replica"]
+                                    == cohort.bindings[0].pair.replica.replica_id
+                                    && p["received"] == 0
+                                    && p["applied"] == 0)
+                                && peers.iter().any(|p| p["replica"]
+                                    == cohort.bindings[2].pair.replica.replica_id
+                                    && p["applied"] == last),
+                            "write did not commit on just the Primary and second survivor: {state}"
+                        );
+                        break;
+                    }
                     if peers.len() == 2
                         && last >= 1
                         && peers
                             .iter()
                             .all(|peer| peer["applied"].as_i64().is_some_and(|lsn| lsn >= last))
                     {
+                        if unequal {
+                            ensure!(
+                                last == 2
+                                    && peers.iter().any(|p| p["replica"]
+                                        == cohort.bindings[0].pair.replica.replica_id
+                                        && p["applied"] == last),
+                                "the original lagging Secondary did not catch up: {state}"
+                            );
+                        }
                         break;
                     }
                     ensure!(
@@ -408,9 +435,9 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                 let mut removal = None;
                 let mut idle = None;
                 let mut removed_idle = false;
+                let mut redirected = false;
                 let retirement = scenario.retirement_restart().filter(|_| cycle == 0);
                 let mut retirement_held = false;
-                let mut pending_retirement: Option<kuberic_api::KubericSetStatus> = None;
                 let mut staged = None;
                 let mut loss: Option<kuberic_operator::KubericSetStatus> = None;
                 let mut removal_committed = false;
@@ -421,52 +448,39 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                 let promoted = loop {
                     let current = sets.get(&name).await?;
                     let status = current.status.as_ref().context("failover status")?;
-                    if let Some(before) = &pending_retirement {
+                    if unequal && cycle == 0 && !redirected {
                         let native = status
                             .native_authority
                             .as_ref()
-                            .context("lost retirement authority")?;
-                        let mut expected = before
-                            .native_authority
-                            .clone()
-                            .context("missing retirement authority")?;
-                        let takeover = native.owner != expected.owner;
-                        if takeover {
+                            .context("missing loss authority")?;
+                        if let Some(kuberic_api::AcceptedNativeIntent::Loss {
+                            configuration_epoch: 0x3_0000_0004,
+                            candidate_node_id: Some(candidate),
+                        }) = &native.accepted
+                        {
                             ensure!(
-                                native.owner.holder_id != expected.owner.holder_id
-                                    && kuberic_api::successor_of(
-                                        &native.owner,
-                                        &cohort.allocation.fm
-                                    ),
-                                "unexpected removal owner"
-                            );
-                            expected.owner = native.owner.clone();
-                        }
-                        ensure!(
-                            current.uid().as_deref() == Some(&uid)
-                                && native == &expected
-                                && status.cohort() == before.cohort()
-                                && status.configuration_epoch == before.configuration_epoch
-                                && status.failed_replacement == before.failed_replacement
-                                && status.pair_retirement == before.pair_retirement
-                                && status.service_endpoint.is_none(),
-                            "unacknowledged removal changed repair or placement: {status:?}"
-                        );
-                        if status.phase == ControllerPhase::Blocked {
-                            let service =
-                                services.get(&resources::write_service_name(&name)).await?;
-                            ensure!(
-                                takeover
-                                    && service.spec.context("client Service")?.selector
+                                candidate == &cohort.allocation.nodes[2].node_id
+                                    && native.owner == *owner
+                                    && status.phase == ControllerPhase::Reconfiguring
+                                    && status.configuration_epoch == Some(0x1_0000_0002)
+                                    && status.primary_node_id.as_ref()
+                                        == Some(&cohort.allocation.nodes[1].node_id)
+                                    && status.service_endpoint.is_none()
+                                    && status.cohort().as_ref() == Some(&cohort)
+                                    && services
+                                        .get(&resources::write_service_name(&name))
+                                        .await?
+                                        .spec
+                                        .context("write Service")?
+                                        .selector
                                         == Some(resources::disabled_selector(&current)?),
-                                "missing fenced refusal"
+                                "redirect changed the old membership or exposed a writer"
                             );
                             println!(
                                 "{}",
-                                serde_json::json!({"event":"idle_removal_blocked",
-                                "set_uid":uid, "reason":status.reason, "cohort":status.cohort()})
+                                serde_json::json!({"event":"redirect_committed","cohort":cohort,"set_uid":uid})
                             );
-                            return Ok(());
+                            redirected = true;
                         }
                     }
                     ensure!(
@@ -507,6 +521,7 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                 let committed = !matches!(
                                     cut,
                                     crate::IdleRestart::BeforeRemove
+                                        | crate::IdleRestart::InDrop
                                         | crate::IdleRestart::UnsentRemoval
                                         | crate::IdleRestart::PendingRemoval
                                 );
@@ -575,9 +590,25 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                         serde_json::json!({"event":"restart_ready", "cohort":current_cohort, "set_uid":uid})
                                     );
                                     retirement_held = true;
-                                    if cut == crate::IdleRestart::UnsentRemoval {
-                                        pending_retirement = Some(status.clone());
-                                    }
+                                }
+                                if matches!(
+                                    cut,
+                                    crate::IdleRestart::InDrop | crate::IdleRestart::UnsentRemoval
+                                ) || scenario.unsent_add()
+                                {
+                                    ensure!(
+                                        if repair.idle_removed == Some(true) {
+                                            native.owner.holder_id != owner.holder_id
+                                        } else {
+                                            repair.idle_removed == Some(false)
+                                                && !failed.cleanup_started
+                                                && !failed.vacated
+                                                && binding == &failed.binding
+                                                && repair.successor.as_ref()
+                                                    == Some(&binding.pair.replica)
+                                        },
+                                        "Idle cleanup or reassignment preceded replay acceptance"
+                                    );
                                 }
                                 if native.owner.holder_id != owner.holder_id {
                                     ensure!(
@@ -813,17 +844,17 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                             == Some(resources::disabled_selector(&current)?),
                                         "promotion recovery exposed client routing"
                                     );
-                                    let access = match scenario {
-                                        Scenario::ActivePromotionFmRestart
-                                        | Scenario::PeerPromotionFmRestart(PeerCut::Election) => {
-                                            CandidateAccess::NoListener
-                                        }
-                                        Scenario::CatchupFmRestart(_) => {
-                                            CandidateAccess::CatchingUp
-                                        }
-                                        _ => CandidateAccess::ReadOnly,
+                                    let access = match scenario.promotion_barrier() {
+                                        Some(
+                                            Barrier::Promotion
+                                            | Barrier::PeerReply(PeerCut::Election),
+                                        ) => CandidateAccess::NoListener,
+                                        Some(Barrier::Catchup(_)) => CandidateAccess::CatchingUp,
+                                        Some(Barrier::PeerReply(_)) => CandidateAccess::ReadOnly,
+                                        _ => anyhow::bail!("missing promotion barrier"),
                                     };
-                                    candidate_access(&cohort, access).await?;
+                                    candidate_access(&uid, &promoted_endpoint, *epoch, access)
+                                        .await?;
                                     println!(
                                         "{}",
                                         serde_json::json!({"event":"promotion_release_ready","set_uid":uid,"cohort":cohort})
@@ -899,6 +930,7 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                     "restart advanced membership without a single successor admission");
                             }
                         } else if (pending_removal
+                            && (!unequal || redirected)
                             && status.phase == ControllerPhase::Reconfiguring)
                             || (!pending_removal
                                 && status.phase == ControllerPhase::Restoring
@@ -1026,6 +1058,14 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                     "replay did not retain the committed Primary's endpoint"
                 );
                 let next = status.cohort().context("missing new cohort")?;
+                if unequal && cycle == 0 {
+                    ensure!(
+                        redirected
+                            && status.configuration_epoch == Some(0x3_0000_0005)
+                            && status.service_endpoint.as_ref() == Some(&promoted_endpoint),
+                        "repair did not follow the committed redirect"
+                    );
+                }
                 let old = &cohort.bindings[victim];
                 let new = &next.bindings[victim];
                 if let Some((pod, map, replica)) = staged {
@@ -1257,18 +1297,16 @@ enum CandidateAccess {
 }
 
 async fn candidate_access(
-    cohort: &kuberic_operator::FrozenCohort,
+    uid: &str,
+    candidate: &str,
+    epoch: i64,
     access: CandidateAccess,
 ) -> Result<()> {
     // Bypass the disabled Service. Native access can change without an FM reply.
-    let candidate = format!(
-        "{}:{}",
-        cohort.bindings[0].ip, cohort.allocation.spec.client_port
-    );
     if access == CandidateAccess::NoListener {
         let connection = tokio::time::timeout(
             Duration::from_secs(5),
-            tokio::net::TcpStream::connect(&candidate),
+            tokio::net::TcpStream::connect(candidate),
         )
         .await
         .context("candidate listener probe timed out")?;
@@ -1278,10 +1316,10 @@ async fn candidate_access(
         );
         return Ok(());
     }
-    let read = application(&candidate, "read").await?;
-    let write = application(&candidate, "write-more").await?;
-    let after = application(&candidate, "read").await?;
-    let readable = read.starts_with("OK role=Primary epoch=1:8589934595 read=Granted ")
+    let read = application(candidate, "read").await?;
+    let write = application(candidate, "write-more").await?;
+    let after = application(candidate, "read").await?;
+    let readable = read.starts_with(&format!("OK role=Primary epoch=1:{epoch} read=Granted "))
         && read.trim_end().ends_with("value=acknowledged");
     ensure!(
         match access {
@@ -1299,7 +1337,7 @@ async fn candidate_access(
     println!(
         "{}",
         serde_json::json!({
-            "event":"candidate_access", "set_uid":cohort.allocation.resource_uid,
+            "event":"candidate_access", "set_uid":uid, "candidate":candidate,
             "read":read, "write":write, "after":after,
         })
     );

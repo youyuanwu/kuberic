@@ -41,7 +41,8 @@ development. No image build or cluster setup is part of the local loop.
   next Primary, advance epochs or decide when a replica may vote.
 - Use existing copy barriers and process pause/resume helpers. Pausing an
   entire application cannot prove selection among responsive survivors.
-  Keep the unequal-progress case open until real GetLSN results demonstrate it.
+  Use the [KinD data-link fault](../../kuberic-kind-tests/README.md#unequal-progress-at-getlsn)
+  for the unequal-progress case.
 
 ### Where local evidence ends
 
@@ -146,19 +147,27 @@ The Kubernetes journeys use disposable pairs and logical routing throughout.
   acknowledged data across generation negotiation and require a new Service
   write. The A.3 case then promotes the rebuilt member in another repair.
 - [x] **FM restart before Idle removal:** [KinD](../../kuberic-kind-tests/README.md#restart-during-idle-retirement)
-  holds dispatch after the retirement commit. Require the original Ready
-  build, no previous removal and a successful successor-generation reply.
+  holds dispatch after the retirement commit. Require no previous removal
+  and a successful successor-generation reply. Exercise a Ready build and
+  an unfinished copy under both Primary histories. Only the successor can
+  cancel the held stream, and cancellation must not count as removal.
 - [x] **R26 removal replies:** [FM reconciliation](../../kuberic-tests/tests/reconciliation.rs)
   rejects an echo before retry and a changed replica instance. After retry,
-  accept the Dropped result or the exact request echo. Late replies for
-  A.2 must not complete A.3's build.
-- [x] **Native grant for an unsent removal:** the [KinD probe](../../kuberic-kind-tests/README.md#unsent-removal-reply-grant-probe)
-  finishes the application callback after disconnect. Under both Primary
-  histories, R26 grants replay and retains the action. The probe stops
-  before dispatch and verifies that Kuberic blocks reassignment.
-- [ ] **Production replay of an unsent removal:** require the successor's
-  retry to receive a successful echo without a second application removal.
-  Commit removal before cleanup, A.3 allocation, admission and promotion.
+  accept the opened Dropped result or the exact role-less, down request
+  echo. A Dropped/down Idle in LFUM is neither reply. Late replies for A.2
+  must not complete A.3's build.
+- [x] **FM restart in InDrop:** [KinD](../../kuberic-kind-tests/README.md#pending-rap-removal)
+  interrupts the original FM after copy cancellation or an injected RAP
+  failure. Require a pending removal with no queued success, a fresh
+  successor retry and removal acceptance before cleanup and promotion.
+- [x] **Remove instead of replaying a dead Idle's Add:** [KinD](../../kuberic-kind-tests/README.md#unsent-add-reply)
+  holds one successful Add before send under both Primary histories.
+  Require one supersession, no A.2 rebuild or Add delivery, and no cleanup
+  until removal commits. Exercise activation while RAP is still pending.
+- [x] **Production replay of an unsent removal:** [KinD](../../kuberic-kind-tests/README.md#unsent-removal-reply)
+  finishes the application callback after disconnect under both Primary
+  histories. Require one replay on the Primary without another application
+  removal. Commit removal before cleanup, A.3 allocation, admission and promotion.
 - [x] **FM restart during Idle retirement:** [KinD](../../kuberic-kind-tests/README.md#restart-during-idle-retirement)
   interrupts the removal status write or holds cleanup of the failed Pod.
   Require exact successful native removal replay, unchanged voters and
@@ -174,7 +183,8 @@ The Kubernetes journeys use disposable pairs and logical routing throughout.
   write. Require the same bound retry, one copy and a single admission before
   promoting A.3.
 - [x] **FM restart with one removed pair:** [KinD](../../kuberic-kind-tests/README.md#restart-with-two-survivors)
-  holds the failed Pod after Secondary removal or completed Primary failover.
+  holds the failed Pod after Secondary removal or completed Primary failover
+  to either the first candidate or the redirected winner.
   It restarts the operator, checks the committed Primary and both surviving
   processes, and requires one admission followed by successful promotion of
   the rebuilt member and further writes.
@@ -190,14 +200,24 @@ The Kubernetes journeys use disposable pairs and logical routing throughout.
   and accepted three-voter loss until both survivors prove removal. Require
   the successor's exact two-voter commit before replacement, unchanged
   Primary routing after repair and later promotion of the rebuilt member.
+- [x] **Before the first promotion request:** [KinD](../../kuberic-kind-tests/README.md#restart-during-the-promotion-status-commit)
+  holds the accepted loss before dispatch. Require two untouched Secondaries,
+  no election traffic until takeover, one promotion and no logical replay.
+  [Wire tests](../../kuberic-tests/tests/wire.rs) require dispatch permission
+  and reject even matching inventories that change the failed endpoint.
+- [ ] **Undispatched redirect:** [blocked on fube R26](reconfiguration.md#undispatched-redirect).
 - [x] **Primary promotion before status commit:** [KinD](../../kuberic-kind-tests/README.md#restart-during-the-promotion-status-commit)
   rejects the original owner's two-voter write after a completed swap.
-  Require the same winner, progress, endpoint and `GetLSN` counts across
-  takeover, followed by cold replacement, a second failover and writes.
+  Exercise both the first candidate and the redirected winner after
+  unequal progress. Require the same winner, progress, endpoint and
+  `GetLSN` counts across takeover, followed by cold replacement, a second
+  failover and writes.
 - [x] **Logical promotion recovery:** [KinD](../../kuberic-kind-tests/README.md#logical-promotion-recovery)
   interrupts the three peer replies, role change, catch-up installation
-  and quorum wait. Require both survivors to finish the original swap,
-  retain the election and replay one result before cold replacement.
+  and quorum wait for both the initial and redirected candidates. Require
+  both survivors to finish the original swap, retain the election and
+  replay one result before cold replacement. Also interrupt the redirected
+  candidate's final configuration callback before its reply is submitted.
 - [x] **Held results:** [KinD](../../kuberic-kind-tests/README.md#logical-fm-recovery)
   interrupts copy and the final removal, promotion and admission callbacks.
   A matching unsubmitted reply requires one proven replay, unchanged
@@ -228,21 +248,15 @@ The Kubernetes journeys use disposable pairs and logical routing throughout.
   rejects the original operator's final write after Primary replacement.
   The new FM must prove the same admission, retain all three processes and
   complete the parent transition without allocating another replica.
-- [ ] **Kuberic integration tests:** qualify the unequal-progress variant.
-  Fube [models history-aware redirection](../../fube/crates/libs/fube-ra/tests/entity.rs),
-  but its [restart journey](../../fube/crates/tools/fube-cluster/src/tests/restart.rs)
-  waits for both Secondaries to apply X. Kuberic's [redirection tests](../../README.md#failover-candidate-redirection-scripted-qualification)
-  inject the recommendation. In the [real pause/resume journey](../../kuberic-tests/tests/processes/safety.rs),
-  replica 10 was at 0 and replica 30 at 1 when the write was acknowledged.
-  After Primary death and resume, the winning RA's `failover_progress`
-  showed **1 and 1** at GetLSN. Pausing through the query instead makes the
-  replica unresponsive. The [engine](../../fube/crates/libs/fube-data/src/engine.rs)
-  reports received progress on a Secondary, so holding application apply
-  alone is insufficient. The pinned [fixture](../../fube/crates/samples/hosting-local-app/src/main.rs)
-  has copy and role barriers but no selective replication-receive barrier.
-  A qualification-only gate before receipt on one established data link,
-  independent of RAP and RA control, would allow a deterministic test.
-  This is a fixture gap, not an established election defect.
+- [x] **Responsive survivors at unequal progress:** [KinD](../../kuberic-kind-tests/README.md#unequal-progress-at-getlsn)
+  isolates the original Primary's replication traffic to replica 10 only.
+  Its RA sees **0 and 1** at GetLSN and recommends replica 30 at the
+  original candidate epoch `0x2_0000_0003`. Require the redirected intent
+  at `0x3_0000_0004` before dispatch and admission at `0x3_0000_0005`.
+  Verify preserved data, catch-up of replica 10 and promotion on the next
+  failure. The [standalone pause/resume test](../../kuberic-tests/tests/processes/safety.rs)
+  checks ACK-time lag only: the [engine](../../fube/crates/libs/fube-data/src/engine.rs)
+  reports received progress, so queued traffic can erase that gap.
 
 ### Unsent build reply at handover
 

@@ -1289,11 +1289,21 @@ mod tests {
     }
 
     #[test]
-    fn removed_primary_requires_the_old_endpoint_and_first_committed_candidate() {
+    fn removed_primary_requires_the_old_endpoint_and_committed_candidate_for_its_epoch() {
         let set = removed_set(1);
         let recovery = kuberic_api::restart_recovery(&set).unwrap();
         assert!(recovery.primary_removed());
         assert!(kuberic_api::healthy_recovery(&set).is_err());
+        let mut redirected = set.clone();
+        let status = redirected.status.as_mut().unwrap();
+        let other = status.allocation.as_ref().unwrap().nodes[2].node_id.clone();
+        status.primary_node_id = Some(other.clone());
+        status.target_primary_node_id = Some(other.clone());
+        status.configuration_epoch = Some(0x3_0000_0004);
+        status.pair_retirement.as_mut().unwrap().removal_epoch = status.configuration_epoch;
+        let recovery = kuberic_api::restart_recovery(&redirected).unwrap();
+        assert_eq!(recovery.expected.primary_node_id, other);
+        assert!(recovery.pending_removal.is_none());
         for fault in 0..4 {
             let mut changed = set.clone();
             let status = changed.status.as_mut().unwrap();
@@ -1317,7 +1327,7 @@ mod tests {
     }
 
     #[test]
-    fn pending_promotion_requires_the_initial_candidate_and_retained_primary() {
+    fn pending_promotion_requires_the_candidate_for_that_epoch_and_retained_primary() {
         let mut set = removed_set(1);
         let status = set.status.as_mut().unwrap();
         status.phase = crate::ControllerPhase::Reconfiguring;
@@ -1347,6 +1357,21 @@ mod tests {
         assert_eq!(
             *recovery.pending_removal.unwrap(),
             kuberic_api::validate_authority(&set).unwrap()
+        );
+        let mut redirected = set.clone();
+        let status = redirected.status.as_mut().unwrap();
+        let other = status.allocation.as_ref().unwrap().nodes[2].node_id.clone();
+        status.native_authority.as_mut().unwrap().accepted =
+            Some(crate::AcceptedNativeIntent::Loss {
+                configuration_epoch: 0x3_0000_0004,
+                candidate_node_id: Some(other.clone()),
+            });
+        let recovery = kuberic_api::restart_recovery(&redirected).unwrap();
+        assert_eq!(recovery.expected.primary_node_id, other);
+        assert_eq!(recovery.expected.configuration_epoch, 0x3_0000_0004);
+        assert_eq!(
+            *recovery.pending_removal.unwrap(),
+            kuberic_api::validate_authority(&redirected).unwrap()
         );
         for fault in 0..6 {
             let mut changed = set.clone();

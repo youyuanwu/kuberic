@@ -4,6 +4,15 @@ use kuberic_kind_tests::{
     host::Cluster, CatchupCut, ConfigurationCut, IdleCut, IdleRestart, PeerCut, Scenario,
 };
 
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn unequal_progress_redirects_to_the_survivor_with_the_acknowledged_write() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::UnequalProgress)
+        .unwrap();
+}
+
 fn retry_idle(cut: IdleCut) {
     let cluster = Cluster::from_env().unwrap();
     for promoted in [false, true] {
@@ -50,6 +59,32 @@ fn healthy_fm_restart_after_failed_idle_readmission() {
 
 #[test]
 #[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn before_idle_remove_fm_restart_during_copy_under_original_primary() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RetryIdle {
+            cut: IdleCut::Copy,
+            promoted: false,
+            restart: IdleRestart::BeforeRemove,
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn before_idle_remove_fm_restart_during_copy_after_promotion() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RetryIdle {
+            cut: IdleCut::Copy,
+            promoted: true,
+            restart: IdleRestart::BeforeRemove,
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
 fn before_idle_remove_fm_restart_after_ready_build() {
     Cluster::from_env()
         .unwrap()
@@ -70,6 +105,84 @@ fn before_idle_remove_fm_restart_after_queued_build() {
             cut: IdleCut::Queued,
             promoted: false,
             restart: IdleRestart::BeforeRemove,
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn unsent_idle_add_fm_restart_activates_during_removal() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RetryIdle {
+            cut: IdleCut::Unsent,
+            promoted: false,
+            restart: IdleRestart::BeforeRemove,
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn unsent_idle_add_fm_restart_after_promotion() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RetryIdle {
+            cut: IdleCut::Unsent,
+            promoted: true,
+            restart: IdleRestart::BeforeRemove,
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn in_drop_idle_fm_restart_after_copy_cancellation() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RetryIdle {
+            cut: IdleCut::Copy,
+            promoted: false,
+            restart: IdleRestart::InDrop,
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn in_drop_idle_fm_restart_after_failed_rap_removal() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RetryIdle {
+            cut: IdleCut::Ready,
+            promoted: true,
+            restart: IdleRestart::InDrop,
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn unsent_idle_removal_fm_restart_after_promotion() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RetryIdle {
+            cut: IdleCut::Ready,
+            promoted: true,
+            restart: IdleRestart::UnsentRemoval,
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn unsent_idle_removal_fm_restart_under_original_primary() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RetryIdle {
+            cut: IdleCut::Queued,
+            promoted: false,
+            restart: IdleRestart::UnsentRemoval,
         })
         .unwrap();
 }
@@ -343,6 +456,71 @@ fn logical_promotion_resumes_from_the_original_activation_reply() {
 
 #[test]
 #[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn redirected_swap_recovers_the_unsent_final_reply() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::LostConfigurationReply(
+            ConfigurationCut::RedirectedPromotion,
+        ))
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn redirected_swap_finishes_the_original_role_change() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RedirectedRoleFmRestart)
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn redirected_swap_finishes_catchup_installation() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RedirectedCatchupFmRestart(CatchupCut::Install))
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn redirected_swap_finishes_catchup_quorum_wait() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RedirectedCatchupFmRestart(CatchupCut::Quorum))
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn redirected_swap_resumes_the_original_election_reply() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RedirectedPeerFmRestart(PeerCut::Election))
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn redirected_swap_resumes_the_original_deactivation_reply() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RedirectedPeerFmRestart(PeerCut::Deactivation))
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn redirected_swap_resumes_the_original_activation_reply() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RedirectedPeerFmRestart(PeerCut::Activation))
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
 fn logical_promotion_finishes_the_original_primary_role_change() {
     Cluster::from_env()
         .unwrap()
@@ -504,6 +682,33 @@ fn removed_primary_fm_restart_replays_promotion_before_replacement() {
     Cluster::from_env()
         .unwrap()
         .scenario(Scenario::RemovedPrimaryFmRestart)
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn redirected_promotion_fm_restart_after_the_two_voter_commit() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RedirectedRemovalFmRestart)
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn redirected_promotion_fm_restart_replays_the_selected_winner_without_another_election() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RedirectedPromotionFmRestart)
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn first_promotion_fm_restart_dispatches_the_committed_nomination() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::FirstPromotionFmRestart)
         .unwrap();
 }
 

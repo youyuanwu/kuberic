@@ -15,8 +15,8 @@ fixed Nodes and disposable pairs.
 R26 extends [failed repair Idle retirement](failed-idle-retirement.md#fube-r12)
 with [idempotent removal across FM handover](../../fube/docs/cluster/ExternalRaDispatch.md#r26-idempotent-removal-across-fm-handover).
 The original RAP result and a later request echo are distinct. Kuberic
-accepts the echo on retry; the [unsent-result probe](failed-idle-retirement.md#remaining-kuberic-boundary)
-checks the native grant separately from production recovery.
+accepts the echo on retry, including when the Primary retains
+[one unsent RAP result](failed-idle-retirement.md#unsent-removal-reply).
 Volatile pairs do not require the persisted Node restart path from fube R11.
 Existing sets cannot switch to `LogicalNode`. The configured
 profile retains the four methods introduced by

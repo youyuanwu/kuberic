@@ -1142,12 +1142,48 @@ pub(crate) fn native_work_plan(observation: &Observation) -> Result<Option<Plan>
     }
     let canonical = authority.projection();
     #[cfg(feature = "kind-faults")]
+    if std::env::var_os("KUBERIC_TEST_HOLD_FIRST_PROMOTION").is_some()
+        && canonical == proposal.after()
+        && matches!(
+            proposal.pair_event(),
+            Some(kuberic_fm::PairEvent::Terminated(_))
+        )
+        && matches!(
+            canonical.accepted,
+            Some(kuberic_fm::AcceptedIntent::Loss {
+                configuration_epoch: 0x2_0000_0003,
+                candidate_node_id: Some(_),
+            })
+        )
+    {
+        eprintln!("holding first promotion before dispatch");
+        return Ok(Some(Plan::Wait));
+    }
+    #[cfg(feature = "kind-faults")]
+    if std::env::var_os("KUBERIC_TEST_HOLD_REDIRECT").is_some()
+        && canonical == proposal.after()
+        && matches!(
+            (&proposal.before().accepted, &canonical.accepted),
+            (Some(kuberic_fm::AcceptedIntent::Loss { candidate_node_id: Some(first), .. }),
+             Some(kuberic_fm::AcceptedIntent::Loss { candidate_node_id: Some(next), .. })) if first != next
+        )
+        && !std::path::Path::new("/tmp/kuberic-redirect.release").try_exists()?
+    {
+        return Ok(Some(Plan::Wait));
+    }
+    #[cfg(feature = "kind-faults")]
     if matches!(
         proposal.pair_event(),
         Some(kuberic_fm::PairEvent::RetireIdle { .. })
     ) && canonical == proposal.after()
         && std::env::var_os("KUBERIC_TEST_HOLD_BEFORE_REMOVE").is_some()
     {
+        // A held provider read has only eight seconds for exit detection,
+        // operator restart and successor cancellation. Avoid a host round trip.
+        if std::env::var("KUBERIC_TEST_IDLE_HOLD").as_deref() == Ok("copy") {
+            eprintln!("exiting after committed retirement before RemoveReplica");
+            std::process::exit(1);
+        }
         eprintln!("holding committed retirement before RemoveReplica");
         return Ok(Some(Plan::Wait));
     }

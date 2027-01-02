@@ -48,9 +48,10 @@ second failed Idle.
 Fube owns the FM connection and keeps eligible peer work running while
 the operator is absent. Before changing generation, the successor waits
 for every required Node's [inventory readiness](../docs/replica-manager/fm-handover.md#recovery-barrier).
-After LFUM confirmation, one completed, unsent build or configuration
-reply can be superseded **only** by an applied exact retry with a matching
-result. A missing peer requires a verified, committed loss and the exact
+After LFUM confirmation, a completed, unsent result normally requires an
+applied exact retry with a matching result. For a [dead repair Idle](../docs/replica-manager/failed-idle-retirement.md#unsent-add-reply),
+the successor must remove it instead of replaying Add.
+A missing peer requires a verified, committed loss and the exact
 closed predecessor binding. A failed write, missing participant or expired
 grant never authorizes replay or a new assignment.
 
@@ -86,8 +87,8 @@ Each requires that flag, a fresh set and the current generated CRD:
 - `--experimental-removed-secondary-restart` covers the first completed
   Secondary removal with the original Primary still serving the quorum.
 - `--experimental-removed-primary-restart` covers the first completed
-  Primary failover to the original candidate. It does not resume an
-  interrupted election or a redirected promotion.
+  Primary failover to the original candidate or the other survivor after
+  one committed redirect. It does not resume an interrupted election.
 
 In either case, the two-member configuration must already be committed
 and the old binding must still identify the removed voter. The operator
@@ -130,20 +131,29 @@ an exact applied retry. A disabled Service does not revoke direct access.
 `--experimental-pending-promotion-restart` requires healthy FM restart.
 It is independent of the Secondary and committed-removal
 flags. The parent must still name the failed Primary, all three original
-voters and the first nominated candidate in the accepted loss. The retained
+voters and the exact nominated candidate in the accepted loss. The retained
 loss must include both old Primary endpoints and the original crash evidence.
 
-The successor requires a [completed native promotion](../docs/replica-manager/reconfiguration.md#pending-primary-promotion)
+If both survivors still have the original three-member configuration
+and neither started the first election, the successor can dispatch the
+accepted first nomination. It checks both inventories against the retained
+loss before allowing native `GetLSN`. This does not cover a
+[redirect awaiting dispatch](../docs/replica-manager/reconfiguration.md#undispatched-redirect).
+
+Otherwise the successor requires a [completed native promotion](../docs/replica-manager/reconfiguration.md#pending-primary-promotion)
 with matching inventories, election progress and an exact replay from that
-candidate. It does not rerun the election or accept a redirected winner.
+candidate. It accepts the first candidate or the other survivor after
+one committed redirect at the next Primary epoch. It does not rerun the
+election, issue a missing redirect or accept further candidate changes.
 The failed Pod stays retained and routing stays disabled until the two-voter
 configuration and new Primary commit together.
 
 The original survivors can finish their
 in-progress [promotion exchanges, role change and catch-up](../kuberic-kind-tests/README.md#logical-promotion-recovery)
-while the new FM waits. The first candidate must still finish the original
-swap before either Node can upload inventory. A pending callback or a
-queued peer reply is not a vote.
+while the new FM waits. This also applies after a committed redirect once
+the second candidate has started its swap. The nominated candidate must
+finish the original swap before either Node can upload inventory. A pending
+callback or a queued peer reply is not a vote.
 
 **`Blocked` does not mean the writer stopped.** An
 [unfinished role change](../docs/replica-manager/reconfiguration.md#unfinished-primary-role-change)
@@ -204,16 +214,25 @@ These diagnostics are not a recovery store.
 Use `--experimental-idle-retirement-restart` with
 `--experimental-healthy-fm-restart` and the current generated CRD. The
 successor rechecks A.2's recorded physical exit and both live voters.
-The Primary must have drained its FM route and prove one of two cases:
+The Primary must prove one of three cases:
 
 - **Removal not started:** retirement is committed with `idleRemoved: false`.
-  The Primary retains the exact successful build, reports A.2 as a Ready
-  Idle and has no removal record. The successor sends the first `RemoveReplica`.
+  The Primary reports the exact opened A.2 as Ready or still copying,
+  has no removal record and has drained its FM route or holds one
+  unsubmitted successful Add reply for A.2. The successor sends the
+  first `RemoveReplica`, never another Add for A.2. If that only cancels copy, the FM retries
+  within the recovery deadline. Cancellation never authorizes cleanup.
+- **Removal pending:** after cancellation or RAP failure, the Primary
+  reports [InDrop](../docs/replica-manager/failed-idle-retirement.md#pending-removal-at-takeover)
+  with the original Open endpoint. The successor retries the exact
+  Dropped/down FM request and requires successful RAP removal.
 - **Removal completed:** the Primary verifies the original FM and RAP
   operations and the opened endpoint. The successor retries the frozen
   request, whether or not `idleRemoved: true` committed. An absent Idle
   [echoes that request](../docs/replica-manager/failed-idle-retirement.md#fube-r26)
-  without another application removal.
+  without another application removal. With `idleRemoved: false`, the
+  Primary may hold [one unsent Dropped reply](../docs/replica-manager/failed-idle-retirement.md#unsent-removal-reply)
+  instead of a drained route. Fube supersedes it only after the exact retry.
 
 Only a matching successful reply in the new generation and a parent status
 commit permit cleanup. Routing stays disabled through A.3 admission.
@@ -229,10 +248,8 @@ After vacancy, the successor can recover an empty slot, staged resources,
 or an allocated but unbound A.3. It preserves any issued A.3 identity.
 Once A.3 is bound, use the build or admission restart flag instead.
 
-An in-flight or failed native removal, an unsent reply, or a missing Pod
-without a committed cleanup checkpoint remains unsupported. The
-[KinD grant probe](../kuberic-kind-tests/README.md#unsent-removal-reply-grant-probe)
-does not enable replay of a queued reply in production.
+Uncertain delivery, a changed removal request or a missing Pod without a
+committed cleanup checkpoint still blocks recovery.
 
 ## Restart before the admission status commit
 
@@ -484,10 +501,14 @@ successful completion authorizes its Primary endpoint and Pod UID. Exact
 report replay does not advance another epoch or extend the current deadline.
 No new status request, spec field or placement policy is introduced.
 
-This handler is qualified with scripted state/controller and native-Channel
-tests, including fresh repair and later handoff/teardown. Genuine responsive
-unequal-progress RA-triggered redirection is not yet qualified. Existing
-real-process failover coverage is not evidence for that separate branch.
+Scripted state/controller and native-Channel tests cover duplicate and
+invalid reports. The [KinD unequal-progress journey](../kuberic-kind-tests/README.md#unequal-progress-at-getlsn)
+also verifies a real RA recommendation, committed redirect before dispatch,
+catch-up, repair and subsequent failover to the formerly lagging survivor.
+For restart after the redirected swap completes, use the [pending promotion
+flag](#restart-before-the-promotion-status-commit) before the two-voter
+status commit or the [removed Primary flag](#restart-after-pair-removal)
+afterward.
 
 ### Restoring redundancy
 

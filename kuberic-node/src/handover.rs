@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use fube_node::control::{
     controlled::{BindingId, PendingWork},
-    dispatch::Destination,
+    dispatch::{ActionKind, Destination},
     wire::{self, Link},
     ControlledNode,
 };
@@ -50,8 +50,8 @@ fn retained_request(state: &ra::EntityState) -> Result<&Configuration> {
     Ok(&completed.request)
 }
 
-// The new owner has no committed winner yet. Require the original candidate's
-// successful progress exchange, not a new GetLSN round or a role alone.
+// Require the nominated candidate's original progress exchange, not a new
+// GetLSN round or a role alone, on both sides of the promotion status commit.
 fn promotion_progress(result: &Configuration, local: &Replica, remote: &Replica) -> bool {
     result.replicas.0.len() == 2
         && [
@@ -91,21 +91,27 @@ pub(super) fn completed_build(remote: &ra::RemoteIdle, body: &AddReplica) -> boo
         })
 }
 
-fn completed_idle_removal(remote: &ra::RemoteIdle, request: &RemoveReplica) -> bool {
-    remote.target == request.replica.node
-        && remote.removal.as_ref().is_some_and(|r| {
-            r.fm_request.as_deref() == Some(request)
-                && r.fm_operation
-                    .zip(r.rap_operation)
-                    .is_some_and(|(fm, rap)| fm < rap)
-        })
-        && remote.remove_reply().is_some_and(|reply| {
-            kuberic_fm::matches_idle_removal(&request.unit, &request.replica, &reply)
-                && remote.reply.as_ref().is_some_and(|opened| {
-                    opened.error == 0
-                        && opened.replica.replication_endpoint == reply.replica.replication_endpoint
-                })
-        })
+pub(super) fn completed_idle_removal(remote: &ra::RemoteIdle, request: &RemoveReplica) -> bool {
+    remote.removal.as_ref().is_some_and(|r| {
+        r.fm_request.as_deref() == Some(request)
+            && r.fm_operation
+                .zip(r.rap_operation)
+                .is_some_and(|(fm, rap)| fm < rap)
+    }) && remote.remove_reply().is_some_and(|reply| {
+        kuberic_fm::matches_idle_removal(&request.unit, &request.replica, &reply)
+            && opened_idle(remote, request).is_some_and(|opened| {
+                opened.replication_endpoint == reply.replica.replication_endpoint
+            })
+    })
+}
+
+fn original_add(request: &RemoveReplica) -> AddReplica {
+    let mut add = request.clone();
+    add.replica.up = true;
+    add.replica.current_role = NativeReplicaRole::Idle;
+    add.replica.state = NativeReplicaState::InBuild;
+    add.replica.replication_endpoint.clear();
+    add
 }
 
 pub(super) fn unstarted_build(
@@ -122,34 +128,107 @@ pub(super) fn unstarted_build(
     let Some(old) = slot.next() else {
         return false;
     };
-    if slot.next().is_some()
-        || old.target.instance >= target.instance
-        || !completed_idle_removal(old, request)
-    {
-        return false;
-    }
-    let mut add = request.clone();
-    add.replica.state = NativeReplicaState::InBuild;
-    add.replica.replication_endpoint.clear();
-    old.fm_request.as_deref() == Some(&add)
-        && old.reply.as_ref().is_some_and(|opened| {
-            let mut dropped = opened.replica.clone();
-            dropped.state = NativeReplicaState::Dropped;
-            opened.error == 0
-                && opened.unit == add.unit
-                && opened.replica.state == NativeReplicaState::InBuild
-                && old.removal.as_ref().is_some_and(|r| r.replica == dropped)
-        })
+    slot.next().is_none()
+        && old.target.instance < target.instance
+        && completed_idle_removal(old, request)
 }
 
-fn unstarted_idle_removal(remote: &ra::RemoteIdle, request: &RemoveReplica) -> bool {
-    if remote.removal.is_some() || !remote.ready || remote.fm_operation.is_none() {
-        return false;
+fn opened_idle(remote: &ra::RemoteIdle, request: &RemoveReplica) -> Option<Replica> {
+    let opened = remote.reply.as_ref()?;
+    let mut add = original_add(request);
+    if remote.target != add.replica.node
+        || remote.fm_request.as_deref() != Some(&add)
+        || opened.error != 0
+        || opened.unit != add.unit
+        || opened.replica.replication_endpoint.is_empty()
+        || (!request.replica.replication_endpoint.is_empty()
+            && request.replica.replication_endpoint != opened.replica.replication_endpoint)
+    {
+        return None;
     }
-    let mut add = request.clone();
-    add.replica.state = NativeReplicaState::InBuild;
-    add.replica.replication_endpoint.clear();
-    completed_build(remote, &add)
+    add.replica
+        .replication_endpoint
+        .clone_from(&opened.replica.replication_endpoint);
+    (opened.replica == add.replica).then_some(add.replica)
+}
+
+fn unremoved_idle(remote: &ra::RemoteIdle, request: &RemoveReplica) -> Option<Replica> {
+    if remote.removal.is_some() || remote.fm_operation.is_none() {
+        return None;
+    }
+    if remote.ready {
+        return remote
+            .add_reply()
+            .filter(|_| completed_build(remote, &original_add(request)))
+            .map(|reply| reply.replica);
+    }
+    let build = remote.build.as_ref()?;
+    if !request.replica.replication_endpoint.is_empty()
+        || build.result.is_some()
+        || build.refresh_pending
+    {
+        return None;
+    }
+    opened_idle(remote, request)
+}
+
+fn pending_idle_removal(remote: &ra::RemoteIdle, request: &RemoveReplica) -> Option<Replica> {
+    let removal = remote.removal.as_ref()?;
+    if remote.ready
+        || remote.fm_operation? >= removal.fm_operation?
+        || removal.fm_request.as_deref() != Some(request)
+        || removal.result == Some(0)
+        || removal.rap_operation.is_some()
+    {
+        return None;
+    }
+    let mut opened = opened_idle(remote, request)?;
+    opened.state = NativeReplicaState::Dropped;
+    (removal.replica == opened).then_some(opened)
+}
+
+pub(super) fn exited_add(
+    remote: &ra::RemoteIdle,
+    request: &RemoveReplica,
+) -> Option<AddReplicaReply> {
+    if !request.replica.replication_endpoint.is_empty()
+        || remote.fm_operation.is_none()
+        || !completed_build(remote, &original_add(request))
+    {
+        return None;
+    }
+    remote.add_reply()
+}
+
+// A held Add is the one replay that changes the inventory. Keep the entire
+// vote fixed except for that Idle's transition to InDrop or removal.
+fn applied_add_removal(
+    before: &ra::EntityState,
+    after: &ra::EntityState,
+    request: &RemoveReplica,
+) -> Option<()> {
+    let target = &request.replica.node;
+    let remote = after.remote_idle(target)?;
+    let removal = remote.removal.as_ref()?;
+    let mut expected = before.clone();
+    let old = expected
+        .remote_idles
+        .iter_mut()
+        .find(|r| &r.target == target)?;
+    let ready = exited_add(old, request)?;
+    if removal.body != before.body || removal.fm_operation? <= old.fm_operation? {
+        return None;
+    }
+    old.ready = false;
+    old.removal = Some(removal.clone());
+    let replicas = &mut expected.configuration.as_mut()?.replicas.0;
+    let index = replicas.iter().position(|r| *r == ready.replica)?;
+    if completed_idle_removal(remote, request) {
+        replicas.remove(index);
+    } else {
+        replicas[index] = pending_idle_removal(remote, request)?;
+    }
+    (expected == *after).then_some(())
 }
 
 pub(super) fn success(body: &Configuration) -> ConfigurationReply {
@@ -205,25 +284,25 @@ fn delayed_activation_requires_the_stable_reply_from_the_exact_replacement() {
 fn removed_idle() -> (RemoveReplica, ra::RemoteIdle) {
     let mut request = RemoveReplica::default();
     request.replica.node.instance = 2;
-    request.replica.current_role = NativeReplicaRole::Idle;
-    request.replica.state = NativeReplicaState::InBuild;
-    let mut dropped = request.replica.clone();
+    request.replica.state = NativeReplicaState::Dropped;
+    let add = original_add(&request);
+    let mut dropped = add.replica.clone();
     dropped.state = NativeReplicaState::Dropped;
     dropped.replication_endpoint = "opened".into();
-    let mut opened = request.replica.clone();
+    let mut opened = add.replica.clone();
     opened
         .replication_endpoint
         .clone_from(&dropped.replication_endpoint);
     let remote = ra::RemoteIdle {
         target: request.replica.node.clone(),
-        body: CreateReplica::new(request.clone(), Default::default()).into(),
+        body: CreateReplica::new(add.clone(), Default::default()).into(),
         reply: Some(AddReplicaReply {
             unit: request.unit.clone(),
             replica: opened,
             error: 0,
         }),
         build: None,
-        fm_request: Some(request.clone().into()),
+        fm_request: Some(add.into()),
         fm_operation: Some(1),
         ready: false,
         removal: Some(ra::RemoteRemoval {
@@ -252,7 +331,6 @@ fn first_retry_build_requires_one_exact_retired_idle_for_the_same_slot() {
     assert!(!eligible(&[], &request));
     assert!(!eligible(&[old.clone(), old.clone()], &request));
     assert!(eligible(std::slice::from_ref(&old), &request));
-    request.replica.state = NativeReplicaState::Ready;
     request.replica.replication_endpoint = "opened".into();
     assert!(!eligible(std::slice::from_ref(&old), &request));
     old.removal.as_mut().unwrap().fm_request = Some(request.clone().into());
@@ -282,7 +360,7 @@ fn first_retry_build_requires_one_exact_retired_idle_for_the_same_slot() {
 fn idle_replay_requires_a_completed_removal_of_the_exact_opened_idle() {
     let (request, mut remote) = removed_idle();
     assert!(completed_idle_removal(&remote, &request));
-    assert!(!unstarted_idle_removal(&remote, &request));
+    assert!(unremoved_idle(&remote, &request).is_none());
     let mut changed = request.clone();
     changed.replica.state = NativeReplicaState::Ready;
     changed.replica.replication_endpoint = "opened".into();
@@ -293,7 +371,7 @@ fn idle_replay_requires_a_completed_removal_of_the_exact_opened_idle() {
     for result in [None, Some(-1)] {
         remote.removal.as_mut().unwrap().result = result;
         assert!(!completed_idle_removal(&remote, &request));
-        assert!(!unstarted_idle_removal(&remote, &request));
+        assert!(unremoved_idle(&remote, &request).is_none());
     }
     remote.removal.as_mut().unwrap().result = Some(0);
     remote.removal.as_mut().unwrap().replica.instance += 1;
@@ -301,8 +379,63 @@ fn idle_replay_requires_a_completed_removal_of_the_exact_opened_idle() {
 }
 
 #[test]
+fn pending_removal_requires_the_original_open_and_unfinished_fm_operation() {
+    let (request, mut remote) = removed_idle();
+    assert!(pending_idle_removal(&remote, &request).is_none());
+    for result in [None, Some(-1)] {
+        let removal = remote.removal.as_mut().unwrap();
+        removal.result = result;
+        removal.rap_operation = None;
+        let expected = removal.replica.clone();
+        assert_eq!(pending_idle_removal(&remote, &request), Some(expected));
+        assert!(!completed_idle_removal(&remote, &request));
+    }
+    for fault in 0..6 {
+        let mut changed = remote.clone();
+        let removal = changed.removal.as_mut().unwrap();
+        match fault {
+            0 => removal.fm_operation = Some(1),
+            1 => removal.rap_operation = Some(3),
+            2 => removal.replica.instance += 1,
+            3 => removal.replica.replication_endpoint.push('x'),
+            4 => removal.fm_request = None,
+            _ => changed.reply = None,
+        }
+        assert!(
+            pending_idle_removal(&changed, &request).is_none(),
+            "fault {fault}"
+        );
+    }
+}
+
+#[test]
+fn only_an_unaccepted_ready_add_can_be_retired_by_the_down_request() {
+    let (mut request, mut remote) = removed_idle();
+    let removal = remote.removal.take();
+    remote.ready = true;
+    remote.build = Some(ra::RemoteBuild {
+        body: AddInstance::default().into(),
+        result: Some(0),
+        refresh_pending: false,
+        detail: Default::default(),
+    });
+    let ready = exited_add(&remote, &request).unwrap();
+    assert_eq!(ready.replica.state, NativeReplicaState::Ready);
+    assert_eq!(ready.replica.replication_endpoint, "opened");
+    request.replica.replication_endpoint = "opened".into();
+    assert!(exited_add(&remote, &request).is_none());
+    request.replica.replication_endpoint.clear();
+    request.replica.instance += 1;
+    assert!(exited_add(&remote, &request).is_none());
+    request.replica.instance -= 1;
+    remote.removal = removal;
+    assert!(exited_add(&remote, &request).is_none());
+}
+
+#[test]
 fn build_replay_needs_the_exact_terminal_success_even_for_an_opened_idle() {
     let mut request = AddReplica::default();
+    request.replica.up = true;
     request.replica.current_role = NativeReplicaRole::Idle;
     request.replica.state = NativeReplicaState::InBuild;
     let mut opened = request.replica.clone();
@@ -327,22 +460,51 @@ fn build_replay_needs_the_exact_terminal_success_even_for_an_opened_idle() {
         ready: false,
     };
     assert!(!completed_build(&remote, &request));
+    assert_eq!(
+        unremoved_idle(&remote, &request),
+        Some(remote.reply.as_ref().unwrap().replica.clone())
+    );
+    let mut accepted = request.clone();
+    accepted.replica.state = NativeReplicaState::Ready;
+    accepted.replica.replication_endpoint = "idle".into();
+    assert!(unremoved_idle(&remote, &accepted).is_none());
+    for fault in 0..6 {
+        let mut changed = remote.clone();
+        match fault {
+            0 => changed.reply = None,
+            1 => changed.reply.as_mut().unwrap().replica.instance += 1,
+            2 => changed
+                .reply
+                .as_mut()
+                .unwrap()
+                .replica
+                .replication_endpoint
+                .clear(),
+            3 => changed.build.as_mut().unwrap().result = Some(-1),
+            4 => changed.build.as_mut().unwrap().refresh_pending = true,
+            _ => changed.fm_operation = None,
+        }
+        assert!(
+            unremoved_idle(&changed, &request).is_none(),
+            "fault {fault}"
+        );
+    }
     remote.ready = true;
     for result in [None, Some(-1)] {
         remote.build.as_mut().unwrap().result = result;
         assert!(!completed_build(&remote, &request));
-        assert!(!unstarted_idle_removal(&remote, &request));
+        assert!(unremoved_idle(&remote, &request).is_none());
     }
     remote.build.as_mut().unwrap().result = Some(0);
     assert!(completed_build(&remote, &request));
-    assert!(unstarted_idle_removal(&remote, &request));
+    assert!(unremoved_idle(&remote, &request).is_some());
     let mut ready = request.clone();
     ready.replica = remote.add_reply().unwrap().replica;
-    assert!(unstarted_idle_removal(&remote, &ready));
+    assert!(unremoved_idle(&remote, &ready).is_some());
     let mut changed = request.clone();
     changed.replica.instance += 1;
     assert!(!completed_build(&remote, &changed));
-    assert!(!unstarted_idle_removal(&remote, &changed));
+    assert!(unremoved_idle(&remote, &changed).is_none());
     remote.reply.as_mut().unwrap().error = -1;
     assert!(!completed_build(&remote, &request));
     remote.reply = None;
@@ -444,12 +606,35 @@ enum Exchange {
     Connected(Readiness),
     Confirming(BoxFuture<'static, Result<()>>),
     Confirmed,
+    RetiringAdd,
 }
 
 impl Coordination {
+    pub(super) fn retiring_add(&self) -> bool {
+        matches!(self.exchange, Exchange::RetiringAdd)
+    }
+
     pub(super) fn check_inventory(&self, node: &ControlledNode) -> Result<()> {
         if let Some(voted) = &self.inventory {
             let snapshot = node.snapshot();
+            if self.retiring_add() && !snapshot.fenced && snapshot.committed != voted.committed {
+                let before = voted
+                    .committed
+                    .as_deref()
+                    .ok_or("missing Ready Idle vote")?;
+                let after = snapshot
+                    .committed
+                    .as_deref()
+                    .ok_or("missing removal state")?;
+                let request = self
+                    .recovery
+                    .retiring_idle()
+                    .ok_or("missing retirement")?
+                    .request(before.body.unit.clone(), before.body.service.clone())
+                    .map_err(err)?;
+                return applied_add_removal(before, after, &request)
+                    .ok_or_else(|| "unexpected inventory change during Add retirement".into());
+            }
             if snapshot.fenced || snapshot.committed != voted.committed {
                 return Err("committed inventory changed after readiness".into());
             }
@@ -795,6 +980,14 @@ impl Host {
                     state.body.replica.current_role == NativeReplicaRole::Primary
                 }) && node.pending_fm_replies().next().is_some()
                 {
+                    if replay == Replay::IdleRemoval
+                        && node
+                            .pending_fm_replies()
+                            .next()
+                            .is_some_and(|r| r.action().kind == ActionKind::AddReplicaReply)
+                    {
+                        round.exchange = Exchange::RetiringAdd;
+                    }
                     self.handover = Handover::Replay(replay);
                 } else {
                     node.activate_fm(round.binding)?;
@@ -822,7 +1015,8 @@ impl Host {
             return Ok(Replay::Build);
         }
         let state = snapshot.committed.ok_or("missing stable replica")?;
-        let epoch = recovery.expected.configuration_epoch;
+        let baseline = recovery.promotion_baseline(state.body.unit.current.configuration);
+        let epoch = baseline.unwrap_or(&recovery.expected).configuration_epoch;
         let removed = if recovery.launch_pending {
             recovery.build_peer()
         } else {
@@ -844,9 +1038,25 @@ impl Host {
             {
                 return Err("build recovery requires the original opened Idle".into());
             }
+        } else if baseline.is_some() {
+            let request = retained_request(&state)?;
+            let failed = removed.ok_or("missing original Primary")?;
+            if state.fm_primary
+                || state.body.replica.current_role != NativeReplicaRole::Secondary
+                || state.swap.is_some()
+                || state.progress_query.is_some()
+                || request.replicas.0.len() != 3
+                || !self
+                    .peers
+                    .iter()
+                    .any(|p| p.placement == *failed && matches!(p.binding, Binding::Closed(_)))
+                || node.pending_fm_replies().next().is_some()
+            {
+                return Err("first promotion requires the untouched survivor pair".into());
+            }
         } else {
             let request = retained_request(&state)?;
-            if recovery.pending_removal.is_some() && recovery.primary_removed() {
+            if recovery.primary_removed() {
                 let swap = state
                     .swap
                     .as_ref()
@@ -902,18 +1112,30 @@ impl Host {
                     let remote = state
                         .remote_idle(&request.replica.node)
                         .ok_or("missing retired Idle")?;
-                    let unstarted = unstarted_idle_removal(remote, &request)
-                        && remote.add_reply().is_some_and(|reply| {
-                            retirement.unremoved_idle(&request.service, &reply.replica)
-                                && state.configuration.as_ref().is_some_and(|c| {
-                                    c.replicas.0.len() == 3 && c.replicas.0.contains(&reply.replica)
-                                })
+                    let outstanding = unremoved_idle(remote, &request)
+                        .or_else(|| {
+                            let pending = state.pending_repair_removal()?;
+                            if remote.removal.as_ref() != Some(pending) {
+                                return None;
+                            }
+                            pending_idle_removal(remote, &request)
+                        })
+                        .is_some_and(|mut opened| {
+                            if !state.configuration.as_ref().is_some_and(|c| {
+                                c.replicas.0.len() == 3 && c.replicas.0.contains(&opened)
+                            }) {
+                                return false;
+                            }
+                            // LFUM projects the local InDrop entry as down.
+                            if opened.state == NativeReplicaState::Dropped {
+                                opened.up = false;
+                            }
+                            retirement.unremoved_idle(&request.service, &opened)
                         });
-                    if !state.fm_primary || !(completed_idle_removal(remote, &request) || unstarted)
+                    if !state.fm_primary
+                        || !(completed_idle_removal(remote, &request) || outstanding)
                     {
-                        return Err(
-                            "expected an exact completed removal or an untouched Ready Idle".into(),
-                        );
+                        return Err("expected an exact opened, pending or removed Idle".into());
                     }
                 }
             }

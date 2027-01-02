@@ -1,6 +1,7 @@
 //! Kubernetes grants and evidence for fube's exclusive logical FM route.
 use fube_node::control::{
     controlled::{BindingId, RouteEvent, RoutePhase},
+    dispatch::ActionKind,
     LogicalNode,
 };
 use fube_ra::protocol::NativeReplicaRole;
@@ -129,10 +130,23 @@ impl Host {
         if phase != RoutePhase::Reconciling {
             return Err("logical replay route changed".into());
         }
-        if !node.inventory_ready() || node.control().pending_fm_replies().count() < 2 {
+        if !node.inventory_ready() {
             return Ok(());
         }
         let round = self.coordination.as_mut().ok_or("missing replay grant")?;
+        if round.retiring_add() {
+            // Fube retires the obsolete Add at Remove commit. RAP may still
+            // be pending, so there need not be a replacement reply yet.
+            if node
+                .control()
+                .pending_fm_replies()
+                .any(|r| r.action().kind == ActionKind::AddReplicaReply)
+            {
+                return Ok(());
+            }
+        } else if node.control().pending_fm_replies().count() < 2 {
+            return Ok(());
+        }
         if !round.authorized(binding)? {
             return Ok(());
         }
@@ -169,7 +183,10 @@ pub(super) fn prepare_replay(
             Err("missing replay state".into())
         };
     };
-    let primary = config.node.identity.id == recovery.expected.primary_node_id;
+    let membership = recovery
+        .promotion_baseline(state.body.unit.current.configuration)
+        .unwrap_or(&recovery.expected);
+    let primary = config.node.identity.id == membership.primary_node_id;
     if primary != state.fm_primary
         || primary != (state.body.replica.current_role == NativeReplicaRole::Primary)
     {
@@ -237,51 +254,30 @@ pub(super) fn prepare_replay(
         }
         match replay {
             Replay::IdleRemoval => {
-                #[cfg(feature = "kind-faults")]
-                if reply.action().kind
-                    == fube_node::control::dispatch::ActionKind::RemoveReplicaReply
-                    && config
-                        .run_directory
-                        .join("kind-idle-removal.probe")
-                        .try_exists()
-                        .map_err(crate::err)?
-                {
-                    let held = reply.action();
-                    drop(replies);
-                    let idle = &recovery
-                        .retiring_idle()
-                        .ok_or("missing retirement")?
-                        .exit
-                        .placement;
-                    let Some(Binding::Closed(closed)) = peers
-                        .iter()
-                        .find(|p| p.placement == *idle)
-                        .map(|p| p.binding)
-                    else {
-                        return Err("missing closed Idle binding".into());
-                    };
-                    // Probe the native grant only. Never submit a retry or activate this route.
-                    let result = owner.authorize_replay_after_peer_exit(
-                        binding,
-                        held.id,
-                        closed,
-                        &control_placement(idle)?,
-                    );
-                    let retained = owner
-                        .control()
-                        .pending_fm_replies()
-                        .any(|r| r.action() == held);
-                    crate::emit(
-                        &mut std::io::stderr().lock(),
-                        &serde_json::json!({
-                            "event": "idle_removal_replay_probe", "authorized": result.is_ok(), "error": result.err(),
-                            "fm_instance": config.fm.identity.instance, "operation": held.operation,
-                            "replica_id": idle.replica_id, "replica_instance": idle.replica_instance,
-                            "epoch": state.body.unit.current.configuration, "retained": retained,
-                        }),
-                    )?;
+                let idle = recovery.retiring_idle().ok_or("missing retirement")?;
+                let request = idle
+                    .request(state.body.unit.clone(), state.body.service.clone())
+                    .map_err(crate::err)?;
+                let remote = state
+                    .remote_idle(&request.replica.node)
+                    .ok_or("missing retired Idle")?;
+                if idle.before.repair.as_ref().and_then(|r| r.idle_removed) != Some(false) {
+                    return Err("held reply after committed Idle retirement".into());
                 }
-                return Err("Idle removal replay requires a drained original FM route".into());
+                let matches = match reply.action().kind {
+                    ActionKind::AddReplicaReply => handover::exited_add(remote, &request)
+                        .is_some_and(|body| reply.matches_add_replica(&body)),
+                    ActionKind::RemoveReplicaReply => {
+                        handover::completed_idle_removal(remote, &request)
+                            && remote
+                                .remove_reply()
+                                .is_some_and(|body| reply.matches_remove_replica(&body))
+                    }
+                    _ => false,
+                };
+                if !matches {
+                    return Err("held result differs from the pending Idle retirement".into());
+                }
             }
             Replay::Build => {
                 if !build.is_some_and(|body| reply.matches_add_replica(&body)) {
@@ -300,8 +296,8 @@ pub(super) fn prepare_replay(
         }
         reply.action().id
     };
-    if let Some(removed) = &recovery.removed {
-        let old = &removed.termination.placement;
+    if let Some(exited) = recovery.exited() {
+        let old = &exited.placement;
         let peer = peers
             .iter()
             .find(|p| p.placement == *old)
