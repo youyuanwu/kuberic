@@ -1005,8 +1005,10 @@ impl Recovery {
         let mut retiring = None;
         let delivery = if self.retiring_idle().is_some() {
             let (_, node, voters) = self.repair_voters(config, &inventories, false)?;
+            // A Ready Idle in the Primary's inventory still needs its first Remove.
+            let completed = inventories[primary_index].len() == voters.replicas.0.len();
             let (restored, request) =
-                state.restore_retiring_idle(self, descriptions.clone(), node, voters)?;
+                state.restore_retiring_idle(self, descriptions.clone(), node, voters, completed)?;
             retiring = Some(restored);
             request
         } else if let Some(build) = &build {

@@ -209,8 +209,11 @@ The Primary must have drained its FM route and prove one of two cases:
 - **Removal not started:** retirement is committed with `idleRemoved: false`.
   The Primary retains the exact successful build, reports A.2 as a Ready
   Idle and has no removal record. The successor sends the first `RemoveReplica`.
-- **Removal completed:** the Primary retains the exact request and successful
-  result. The successor replays it, whether or not `idleRemoved: true` committed.
+- **Removal completed:** the Primary verifies the original FM and RAP
+  operations and the opened endpoint. The successor retries the frozen
+  request, whether or not `idleRemoved: true` committed. An absent Idle
+  [echoes that request](../docs/replica-manager/failed-idle-retirement.md#fube-r26)
+  without another application removal.
 
 Only a matching successful reply in the new generation and a parent status
 commit permit cleanup. Routing stays disabled through A.3 admission.
@@ -226,8 +229,10 @@ After vacancy, the successor can recover an empty slot, staged resources,
 or an allocated but unbound A.3. It preserves any issued A.3 identity.
 Once A.3 is bound, use the build or admission restart flag instead.
 
-An in-flight or failed native removal, an undelivered reply, or a missing Pod
-without a committed cleanup checkpoint remains unsupported.
+An in-flight or failed native removal, an unsent reply, or a missing Pod
+without a committed cleanup checkpoint remains unsupported. The
+[KinD grant probe](../kuberic-kind-tests/README.md#unsent-removal-reply-grant-probe)
+does not enable replay of a queued reply in production.
 
 ## Restart before the admission status commit
 

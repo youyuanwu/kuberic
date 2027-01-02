@@ -93,13 +93,18 @@ pub(super) fn completed_build(remote: &ra::RemoteIdle, body: &AddReplica) -> boo
 
 fn completed_idle_removal(remote: &ra::RemoteIdle, request: &RemoveReplica) -> bool {
     remote.target == request.replica.node
-        && remote
-            .removal
-            .as_ref()
-            .and_then(|r| r.fm_request.as_deref())
-            == Some(request)
+        && remote.removal.as_ref().is_some_and(|r| {
+            r.fm_request.as_deref() == Some(request)
+                && r.fm_operation
+                    .zip(r.rap_operation)
+                    .is_some_and(|(fm, rap)| fm < rap)
+        })
         && remote.remove_reply().is_some_and(|reply| {
             kuberic_fm::matches_idle_removal(&request.unit, &request.replica, &reply)
+                && remote.reply.as_ref().is_some_and(|opened| {
+                    opened.error == 0
+                        && opened.replica.replication_endpoint == reply.replica.replication_endpoint
+                })
         })
 }
 
@@ -225,6 +230,8 @@ fn removed_idle() -> (RemoveReplica, ra::RemoteIdle) {
             body: request.clone().into(),
             replica: dropped,
             fm_request: Some(request.clone().into()),
+            fm_operation: Some(2),
+            rap_operation: Some(3),
             result: Some(0),
             detail: Default::default(),
         }),
@@ -280,6 +287,9 @@ fn idle_replay_requires_a_completed_removal_of_the_exact_opened_idle() {
     changed.replica.state = NativeReplicaState::Ready;
     changed.replica.replication_endpoint = "opened".into();
     assert!(!completed_idle_removal(&remote, &changed));
+    let mut echo_only = remote.clone();
+    echo_only.removal.as_mut().unwrap().rap_operation = None;
+    assert!(!completed_idle_removal(&echo_only, &request));
     for result in [None, Some(-1)] {
         remote.removal.as_mut().unwrap().result = result;
         assert!(!completed_idle_removal(&remote, &request));

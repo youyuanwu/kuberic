@@ -131,7 +131,7 @@ before restarting, with an earlier replacement now serving as Primary.
 
 ## Restart during Idle retirement
 
-### Unsent removal reply (negative probe)
+### Unsent removal reply (grant probe)
 
 Use a fresh dedicated cluster with the environment from [Run](#run).
 This probe is separate from `just kind-test`: a blocked set retains its
@@ -148,9 +148,11 @@ original FM or after the promoted Primary's Ready build was accepted.
 Hold the Primary's `local-idle-removal` callback for that replica ID.
 Restart the operator and finish the callback only after the Primary's
 original FM route disconnects.
-Require the [native replay refusal](../docs/replica-manager/failed-idle-retirement.md#remaining-fube-boundary),
-the unsent reply still queued, unchanged voters and pending removal,
-disabled routing and no A.3. A timeout alone does not pass this probe.
+The [R26 probe](../docs/replica-manager/failed-idle-retirement.md#remaining-kuberic-boundary)
+requires `authorized: true` and `retained: true` for the same queued
+action. It stops before submitting a retry. Kuberic must keep the voters
+and pending removal unchanged, disable routing and refuse A.3. A timeout
+alone does not pass this probe.
 
 ### Recoverable retirement boundaries
 

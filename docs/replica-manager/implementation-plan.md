@@ -252,8 +252,14 @@ interruption of later repairs, switchover and teardown remain unsupported.
 covers the first dispatch against a successful Ready build and completed
 native removal through cleanup and vacancy, including a reserved but
 unbound A.3. Once A.3 is bound, the build and admission gates above apply.
-[In-flight removal and unsent replies](failed-idle-retirement.md#remaining-fube-boundary)
-remain unsupported.
+
+[Fube R26](failed-idle-retirement.md#fube-r26) supports idempotent
+removal and grants replay for an unsent result after verified Idle exit.
+Kuberic accepts a matching retry echo on a drained route. The
+[remaining work](failed-idle-retirement.md#remaining-kuberic-boundary)
+is to dispatch the successor's retry behind a held result, activate the
+route and qualify reassignment. In-flight and failed removals remain
+unsupported during production takeover.
 
 [The R10 recovery contract](fm-handover.md#r10-recovery-contract) provides typed bindings,
 membership-aware replay, fenced replacement and attach-first startup.
