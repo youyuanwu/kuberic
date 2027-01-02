@@ -148,6 +148,13 @@ The Kubernetes journeys use disposable pairs and logical routing throughout.
 - [x] **FM restart before Idle removal:** [KinD](../../kuberic-kind-tests/README.md#restart-during-idle-retirement)
   holds dispatch after the retirement commit. Require the original Ready
   build, no previous removal and a successful successor-generation reply.
+- [ ] **Unsent Idle removal reply:** [negative KinD probe](../../kuberic-kind-tests/README.md#unsent-removal-reply-negative-probe)
+  on fube `6e258b7`. Disconnect during the application removal callback,
+  then finish it on the surviving Primary. R12 refuses the held result.
+  After the [native replay extension](failed-idle-retirement.md#proposed-upstream-change),
+  require the successor's retry to receive a successful echo of its Ready
+  or InBuild descriptor without a second application removal. Commit the
+  matching removal before cleanup and A.3 allocation.
 - [x] **FM restart during Idle retirement:** [KinD](../../kuberic-kind-tests/README.md#restart-during-idle-retirement)
   interrupts the removal status write or holds cleanup of the failed Pod.
   Require exact successful native removal replay, unchanged voters and

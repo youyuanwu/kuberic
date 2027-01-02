@@ -252,8 +252,12 @@ interruption of later repairs, switchover and teardown remain unsupported.
 covers the first dispatch against a successful Ready build and completed
 native removal through cleanup and vacancy, including a reserved but
 unbound A.3. Once A.3 is bound, the build and admission gates above apply.
-[In-flight removal and unsent replies](failed-idle-retirement.md#remaining-fube-boundary)
-remain unsupported.
+[Removal completing after FM disconnect](failed-idle-retirement.md#remaining-fube-boundary)
+remains unsupported. The [negative KinD probe](../../kuberic-kind-tests/tests/idle_removal.rs)
+checks the refusal separately from successful lifecycle journeys. The
+[proposed fube change](failed-idle-retirement.md#proposed-upstream-change)
+follows SF: retry the pending removal and acknowledge an absent Idle
+with the incoming descriptor, not a copy of the first reply.
 
 [The R10 recovery contract](fm-handover.md#r10-recovery-contract) provides typed bindings,
 membership-aware replay, fenced replacement and attach-first startup.
