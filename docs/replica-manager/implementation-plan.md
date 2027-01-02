@@ -273,7 +273,7 @@ Keep the [acceptance order](fm-handover.md#acceptance-order) for extending cover
 The [unequal-progress journey](validation.md#required-variant-responsive-survivors-with-unequal-progress)
 qualifies native redirection, [interrupted promotion](reconfiguration.md#missing-promotion-peer-replies)
 and replay on both sides of the two-voter commit after one redirect. It does not
-recover an [undispatched redirect](reconfiguration.md#undispatched-redirect)
+recover an [undispatched redirect](redirect-handover.md)
 or select a candidate from inventory.
 
 **Host-side reply retirement remains unsupported.** The

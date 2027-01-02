@@ -205,7 +205,7 @@ The Kubernetes journeys use disposable pairs and logical routing throughout.
   no election traffic until takeover, one promotion and no logical replay.
   [Wire tests](../../kuberic-tests/tests/wire.rs) require dispatch permission
   and reject even matching inventories that change the failed endpoint.
-- [ ] **Undispatched redirect:** [R26 probe and upstream requirement](reconfiguration.md#undispatched-redirect).
+- [ ] **Undispatched redirect:** [R26 probe and R27 proposal](redirect-handover.md).
   The recommending RA cannot pass logical inventory readiness. After an
   upstream change, require the original recommendation and queried peer,
   no repeated first election and one new election at the accepted epoch.
