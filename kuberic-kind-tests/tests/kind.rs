@@ -622,6 +622,24 @@ fn removed_primary_fm_restart_replays_promotion_before_replacement() {
 
 #[test]
 #[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn redirected_promotion_fm_restart_after_the_two_voter_commit() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RedirectedRemovalFmRestart)
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn redirected_promotion_fm_restart_replays_the_selected_winner_without_another_election() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RedirectedPromotionFmRestart)
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
 fn pending_promotion_fm_restart_commits_the_original_winner_without_another_election() {
     Cluster::from_env()
         .unwrap()

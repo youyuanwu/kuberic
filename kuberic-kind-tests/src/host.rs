@@ -390,6 +390,8 @@ impl Cluster {
             "has(object.status.bindings) && object.status.bindings != null && object.status.bindings.exists(b, b.pair.nodeInstance == 2)"
         } else if scenario == Scenario::PendingVoterVacancyFmRestart {
             "has(object.status.pairRetirement) && object.status.pairRetirement != null && object.status.pairRetirement.vacated == true"
+        } else if scenario == Scenario::RedirectedPromotionFmRestart {
+            "object.status.configurationEpoch == 12884901892 && size(object.status.nativeAuthority.members) == 2"
         } else if scenario == Scenario::PendingPromotionFmRestart {
             "object.status.configurationEpoch == 8589934595 && size(object.status.nativeAuthority.members) == 2"
         } else if scenario == Scenario::PendingRemovalFmRestart {
@@ -521,7 +523,7 @@ impl Cluster {
             }
             eprintln!("{report}");
         }
-        if scenario == Scenario::UnequalProgress {
+        if scenario.unequal_progress() {
             self.hold_replication(namespace, &cohort)?;
         }
         self.apply(&json!({"apiVersion": "v1", "kind": "ConfigMap",
@@ -1125,7 +1127,7 @@ impl Cluster {
                         {
                             self.verify_node_access(namespace, &event, scenario)?;
                             node_access_verified = true;
-                        } else if scenario == Scenario::UnequalProgress
+                        } else if scenario.unequal_progress()
                             && event["event"] == "redirect_committed"
                             && !role_released
                         {
@@ -1243,7 +1245,7 @@ impl Cluster {
         );
         if application_fault {
             ensure!(
-                scenario != Scenario::UnequalProgress || role_released,
+                !scenario.unequal_progress() || role_released,
                 "missing native redirect"
             );
             ensure!(
@@ -1722,12 +1724,15 @@ impl Cluster {
             if matches!(
                 scenario,
                 Scenario::PendingPromotionFmRestart
+                    | Scenario::RedirectedPromotionFmRestart
+                    | Scenario::RedirectedRemovalFmRestart
                     | Scenario::PromotedActivationFmRestart
                     | Scenario::LostConfigurationReply(
                         ConfigurationCut::Promotion | ConfigurationCut::PromotedAdmission
                     )
             ) {
-                if index == 0 {
+                let winner = if scenario.unequal_progress() { 2 } else { 0 };
+                if index == winner {
                     ensure!(
                         status["primary_swap_stage"]
                             == if held == Some(ConfigurationCut::Promotion) {
@@ -1751,7 +1756,7 @@ impl Cluster {
                         "unexpected promotion stage or progress: {status}"
                     );
                     processes.push(status["failover_progress"].clone());
-                } else if index == 2 {
+                } else if index == 2 - winner {
                     ensure!(
                         status["replica_role"] == 3
                             && status["get_lsn_submissions"]
@@ -1926,12 +1931,27 @@ impl Cluster {
                 ensure!(count >= replay, "missing build replay: {status}");
                 processes.push((count - replay).into());
             } else if let Some(slot) = missing {
-                if scenario == Scenario::PendingPromotionFmRestart {
+                if matches!(
+                    scenario,
+                    Scenario::PendingPromotionFmRestart
+                        | Scenario::RedirectedPromotionFmRestart
+                        | Scenario::RedirectedRemovalFmRestart
+                ) {
                     ensure!(
                         status["get_lsn_submissions"].is_u64(),
                         "missing election count"
                     );
                     processes.push(status["get_lsn_submissions"].clone());
+                    if scenario.unequal_progress() {
+                        ensure!(
+                            status["primary_callbacks"] == u64::from(index == 2)
+                                && status["logical_replays"] == 0
+                                && (index != 2
+                                    || status["failover_progress"]
+                                        == json!({"local":1,"remote":[0]})),
+                            "redirected election or role changed: {status}"
+                        );
+                    }
                 }
                 if matches!(
                     scenario,
@@ -1966,7 +1986,11 @@ impl Cluster {
                             "operator fault preceded native failover completion: {status}"
                         );
                     }
-                    0x2_0000_0003_i64
+                    if scenario.unequal_progress() {
+                        0x3_0000_0004_i64
+                    } else {
+                        0x2_0000_0003_i64
+                    }
                 } else {
                     0x1_0000_0003_i64
                 };
@@ -2544,7 +2568,7 @@ fn scenario_resources(
             .find(|item| item["kind"] == "Deployment")
             .context("missing operator")?;
         if scenario.repairs_pair() {
-            if scenario == Scenario::UnequalProgress {
+            if scenario.unequal_progress() {
                 deployment["spec"]["template"]["spec"]["containers"][0]["env"]
                     .as_array_mut()
                     .context("operator environment")?
@@ -2615,6 +2639,7 @@ fn scenario_resources(
                         Scenario::PendingRemovalFmRestart =>
                             "--experimental-pending-removal-restart",
                         Scenario::PendingPromotionFmRestart
+                        | Scenario::RedirectedPromotionFmRestart
                         | Scenario::CatchupFmRestart(_)
                         | Scenario::PeerPromotionFmRestart(_)
                         | Scenario::ActivePromotionFmRestart =>

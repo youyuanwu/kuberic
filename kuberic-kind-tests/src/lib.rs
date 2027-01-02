@@ -134,6 +134,8 @@ pub enum Scenario {
     StaggeredShutdown,
     DisposablePairs,
     UnequalProgress,
+    RedirectedPromotionFmRestart,
+    RedirectedRemovalFmRestart,
     RetryIdle {
         cut: IdleCut,
         promoted: bool,
@@ -173,6 +175,15 @@ pub enum Scenario {
 }
 
 impl Scenario {
+    fn unequal_progress(self) -> bool {
+        matches!(
+            self,
+            Self::UnequalProgress
+                | Self::RedirectedPromotionFmRestart
+                | Self::RedirectedRemovalFmRestart
+        )
+    }
+
     fn unsent_add(self) -> bool {
         matches!(
             self,
@@ -330,6 +341,7 @@ impl Scenario {
                         ..
                     }
                     | Self::PendingPromotionFmRestart
+                    | Self::RedirectedPromotionFmRestart
                     | Self::BuildFmRestart
             )
     }
@@ -347,7 +359,9 @@ impl Scenario {
     fn retains_voter_pod(self) -> bool {
         matches!(
             self,
-            Self::RemovedPrimaryFmRestart | Self::RemovedSecondaryFmRestart
+            Self::RemovedPrimaryFmRestart
+                | Self::RemovedSecondaryFmRestart
+                | Self::RedirectedRemovalFmRestart
         )
     }
 
@@ -374,7 +388,9 @@ impl Scenario {
                 .is_some_and(|cut| !cut.admission())
             || matches!(
                 self,
-                Self::PendingRemovalFmRestart | Self::PendingPromotionFmRestart
+                Self::PendingRemovalFmRestart
+                    | Self::PendingPromotionFmRestart
+                    | Self::RedirectedPromotionFmRestart
             )
     }
 
@@ -396,8 +412,10 @@ impl Scenario {
             | Self::VoterFinalizerFmRestart
             | Self::VacatedVoterFmRestart => Some(0),
             Self::RemovedPrimaryFmRestart
+            | Self::RedirectedRemovalFmRestart
             | Self::PendingVoterVacancyFmRestart
             | Self::PendingPromotionFmRestart
+            | Self::RedirectedPromotionFmRestart
             | Self::ActivePromotionFmRestart
             | Self::CatchupFmRestart(_)
             | Self::PeerPromotionFmRestart(_) => Some(1),
@@ -458,6 +476,8 @@ impl Scenario {
             Self::StaggeredShutdown => "staggered-shutdown",
             Self::DisposablePairs => "disposable-pairs",
             Self::UnequalProgress => "unequal-progress",
+            Self::RedirectedPromotionFmRestart => "redirected-promotion-fm-restart",
+            Self::RedirectedRemovalFmRestart => "redirected-removal-fm-restart",
             Self::RetryIdle {
                 restart: IdleRestart::Admitted,
                 ..

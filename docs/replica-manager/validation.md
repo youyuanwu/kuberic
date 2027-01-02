@@ -183,7 +183,8 @@ The Kubernetes journeys use disposable pairs and logical routing throughout.
   write. Require the same bound retry, one copy and a single admission before
   promoting A.3.
 - [x] **FM restart with one removed pair:** [KinD](../../kuberic-kind-tests/README.md#restart-with-two-survivors)
-  holds the failed Pod after Secondary removal or completed Primary failover.
+  holds the failed Pod after Secondary removal or completed Primary failover
+  to either the first candidate or the redirected winner.
   It restarts the operator, checks the committed Primary and both surviving
   processes, and requires one admission followed by successful promotion of
   the rebuilt member and further writes.
@@ -201,8 +202,10 @@ The Kubernetes journeys use disposable pairs and logical routing throughout.
   Primary routing after repair and later promotion of the rebuilt member.
 - [x] **Primary promotion before status commit:** [KinD](../../kuberic-kind-tests/README.md#restart-during-the-promotion-status-commit)
   rejects the original owner's two-voter write after a completed swap.
-  Require the same winner, progress, endpoint and `GetLSN` counts across
-  takeover, followed by cold replacement, a second failover and writes.
+  Exercise both the first candidate and the redirected winner after
+  unequal progress. Require the same winner, progress, endpoint and
+  `GetLSN` counts across takeover, followed by cold replacement, a second
+  failover and writes.
 - [x] **Logical promotion recovery:** [KinD](../../kuberic-kind-tests/README.md#logical-promotion-recovery)
   interrupts the three peer replies, role change, catch-up installation
   and quorum wait. Require both survivors to finish the original swap,

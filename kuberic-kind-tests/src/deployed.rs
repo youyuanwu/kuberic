@@ -328,7 +328,7 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                 .status
                 .as_ref()
                 .and_then(|status| status.service_endpoint.clone());
-            let unequal = scenario == Scenario::UnequalProgress;
+            let unequal = scenario.unequal_progress();
             let cycles = if unequal {
                 [(1, 2), (2, 0)]
             } else if scenario.secondary_first() {
@@ -930,6 +930,7 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                     "restart advanced membership without a single successor admission");
                             }
                         } else if (pending_removal
+                            && (!unequal || redirected)
                             && status.phase == ControllerPhase::Reconfiguring)
                             || (!pending_removal
                                 && status.phase == ControllerPhase::Restoring

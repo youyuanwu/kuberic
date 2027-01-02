@@ -50,8 +50,8 @@ fn retained_request(state: &ra::EntityState) -> Result<&Configuration> {
     Ok(&completed.request)
 }
 
-// The new owner has no committed winner yet. Require the original candidate's
-// successful progress exchange, not a new GetLSN round or a role alone.
+// Require the nominated candidate's original progress exchange, not a new
+// GetLSN round or a role alone, on both sides of the promotion status commit.
 fn promotion_progress(result: &Configuration, local: &Replica, remote: &Replica) -> bool {
     result.replicas.0.len() == 2
         && [
@@ -1039,7 +1039,7 @@ impl Host {
             }
         } else {
             let request = retained_request(&state)?;
-            if recovery.pending_removal.is_some() && recovery.primary_removed() {
+            if recovery.primary_removed() {
                 let swap = state
                     .swap
                     .as_ref()

@@ -87,8 +87,8 @@ Each requires that flag, a fresh set and the current generated CRD:
 - `--experimental-removed-secondary-restart` covers the first completed
   Secondary removal with the original Primary still serving the quorum.
 - `--experimental-removed-primary-restart` covers the first completed
-  Primary failover to the original candidate. It does not resume an
-  interrupted election or a redirected promotion.
+  Primary failover to the original candidate or the other survivor after
+  one committed redirect. It does not resume an interrupted election.
 
 In either case, the two-member configuration must already be committed
 and the old binding must still identify the removed voter. The operator
@@ -131,18 +131,20 @@ an exact applied retry. A disabled Service does not revoke direct access.
 `--experimental-pending-promotion-restart` requires healthy FM restart.
 It is independent of the Secondary and committed-removal
 flags. The parent must still name the failed Primary, all three original
-voters and the first nominated candidate in the accepted loss. The retained
+voters and the exact nominated candidate in the accepted loss. The retained
 loss must include both old Primary endpoints and the original crash evidence.
 
 The successor requires a [completed native promotion](../docs/replica-manager/reconfiguration.md#pending-primary-promotion)
 with matching inventories, election progress and an exact replay from that
-candidate. It does not rerun the election or accept a redirected winner.
+candidate. It accepts the first candidate or the other survivor after
+one committed redirect at the next Primary epoch. It does not rerun the
+election, issue a missing redirect or accept further candidate changes.
 The failed Pod stays retained and routing stays disabled until the two-voter
 configuration and new Primary commit together.
 
 The original survivors can finish their
 in-progress [promotion exchanges, role change and catch-up](../kuberic-kind-tests/README.md#logical-promotion-recovery)
-while the new FM waits. The first candidate must still finish the original
+while the new FM waits. The nominated candidate must still finish the original
 swap before either Node can upload inventory. A pending callback or a
 queued peer reply is not a vote.
 
@@ -496,7 +498,10 @@ Scripted state/controller and native-Channel tests cover duplicate and
 invalid reports. The [KinD unequal-progress journey](../kuberic-kind-tests/README.md#unequal-progress-at-getlsn)
 also verifies a real RA recommendation, committed redirect before dispatch,
 catch-up, repair and subsequent failover to the formerly lagging survivor.
-FM restart during redirection remains outside this coverage.
+For restart after the redirected swap completes, use the [pending promotion
+flag](#restart-before-the-promotion-status-commit) before the two-voter
+status commit or the [removed Primary flag](#restart-after-pair-removal)
+afterward.
 
 ### Restoring redundancy
 

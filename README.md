@@ -193,7 +193,8 @@ In [KinD](kuberic-kind-tests/README.md#unequal-progress-at-getlsn), the first
 candidate's RA instead observes LSNs 0 and 1 and recommends the survivor
 with the acknowledged write. The operator commits the redirect before
 dispatch; the first candidate catches up and can lead after another failure.
-This does not cover an FM restart during redirection.
+The [promotion restart options](kuberic-operator/README.md#restart-before-the-promotion-status-commit)
+can replay a completed redirected swap before or after the two-voter status write.
 
 ### Replica restoration
 

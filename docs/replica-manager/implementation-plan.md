@@ -243,8 +243,8 @@ status](reconfiguration.md#completed-admission-with-pending-status) supports
 the first bound successor or its verified retry when all three native
 participants have completed T but its final status write was interrupted.
 [Activation](reconfiguration.md#interrupted-secondary-activation)
-must complete on the original peers before inventory. Candidate redirection,
-interruption of later repairs, switchover and teardown remain unsupported.
+must complete on the original peers before inventory. Interruption of later
+repairs, switchover and teardown remain unsupported.
 
 ### Remaining recovery blockers
 
@@ -271,8 +271,9 @@ The deployed [logical host](../../kuberic-node/src/logical.rs) uses the same
 Keep the [acceptance order](fm-handover.md#acceptance-order) for extending coverage.
 
 The [unequal-progress journey](validation.md#required-variant-responsive-survivors-with-unequal-progress)
-qualifies native redirection under the original FM. A restart during a
-redirected promotion is a separate recovery boundary.
+qualifies native redirection and [promotion replay](reconfiguration.md#pending-primary-promotion)
+on both sides of the two-voter commit after one redirect. It does not
+recover an undispatched redirect or select a candidate from inventory.
 
 **Host-side reply retirement remains unsupported.** The
 [review](validation.md#reply-retirement-review) separates a matching

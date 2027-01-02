@@ -509,11 +509,18 @@ impl Recovery {
             );
         }
         let (primary, mut epoch) = if self.primary_removed() || replacement == Some(original) {
-            // Only the first candidate is replayable; never infer a redirection.
-            let candidate = (0..3)
-                .find(|i| *i != original)
-                .context("missing failover candidate")?;
-            (candidate, initial_epoch + 0x1_0000_0001)
+            let mut survivors = (0..3).filter(|i| *i != original);
+            let first = survivors.next().context("missing failover candidate")?;
+            let promotion = initial_epoch + 0x1_0000_0001;
+            // The parent names the winner in the accepted Loss before the
+            // two-voter commit and in the completed configuration after it.
+            let redirect = promotion + 0x1_0000_0001;
+            if self.primary_removed() && self.expected.configuration_epoch == redirect {
+                let redirected = survivors.next().context("missing redirected candidate")?;
+                (redirected, redirect)
+            } else {
+                (first, promotion)
+            }
         } else if self.removed.is_some() || replacement.is_some() {
             (original, initial_epoch + 1)
         } else {

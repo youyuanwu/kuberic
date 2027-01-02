@@ -272,6 +272,15 @@ epoch before replacement. The host compares the promoted endpoint, both
 progress samples and `GetLSN` counts across restart and repair. A second
 Primary crash must promote the rebuilt member and preserve writes.
 
+`redirected_promotion_fm_restart` first forces [unequal progress](#unequal-progress-at-getlsn).
+After the committed redirect to C and its completed swap, either reject
+the original owner's two-voter write at `0x3_0000_0004` or let it commit
+and withhold Pod deletion. Restart the operator with the failed Primary
+still bound. Require unchanged survivor processes, election samples,
+`GetLSN` counts and Primary callback counts. C must be committed before
+cleanup and admission at `0x3_0000_0005`. B catches up and becomes
+Primary after C's host exits.
+
 ## Logical FM recovery
 
 `pending_launch_fm_restart` blocks publication of A.2's ConfigMap or the
