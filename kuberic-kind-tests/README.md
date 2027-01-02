@@ -131,6 +131,17 @@ before restarting, with an earlier replacement now serving as Primary.
 
 ## Restart during Idle retirement
 
+### Unsent Add reply
+
+`unsent_idle_add_fm_restart` holds the successful A.2 `AddReplicaReply`
+on the Primary **before** transport claims it. Kill A.2, commit retirement
+and restart before the first Remove. With the original Primary, hold RAP
+until the successor route is active in InDrop with the Add gone and no
+removal reply yet. After promotion, let RAP finish normally. Both cases
+require [removal instead of Add replay](../docs/replica-manager/failed-idle-retirement.md#unsent-add-reply).
+Only A.3 may add a build callback and a written Add reply. Verify promotion,
+continued writes and normal teardown.
+
 ### Unsent removal reply
 
 With the [owned cluster](#run), run both Primary histories:

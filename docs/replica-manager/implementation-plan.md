@@ -260,6 +260,8 @@ Kuberic accepts a matching retry echo on a drained route or after
 For [InDrop](failed-idle-retirement.md#pending-removal-at-takeover),
 Kuberic retries the original Dropped/down FM request after cancellation
 or RAP failure. It requires fresh RAP success, not an inventory echo.
+For a [held Add result after Idle exit](failed-idle-retirement.md#unsent-add-reply),
+the successor removes the failed replica instead of retrying its build.
 
 [The R10 recovery contract](fm-handover.md#r10-recovery-contract) provides typed bindings,
 membership-aware replay, fenced replacement and attach-first startup.
@@ -276,7 +278,8 @@ two responsive voters with different progress. Do not treat it as an RA defect.
 [review](validation.md#reply-retirement-review) separates a matching
 native result from proof of delivery ownership. Never discard or retarget
 a result in the host. Only the logical owner can supersede an eligible
-unsubmitted reply after a matching applied retry.
+unsubmitted reply after an applied exact retry or, for a failed Idle's
+held Add, the matching removal.
 
 ### Qualified dispatch and replay
 

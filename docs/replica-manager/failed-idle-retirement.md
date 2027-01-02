@@ -4,7 +4,8 @@
 [logical FM routing](../../kuberic-operator/README.md#logical-fm-routing).
 Kuberic pins [fube R26](#fube-r26) for idempotent removal retries.
 [FM restart during retirement](#fm-restart-during-retirement) is opt-in.
-It covers a drained route or one [unsent removal reply](#unsent-removal-reply).
+It covers a drained route, one [unsent Add reply](#unsent-add-reply)
+or one [unsent removal reply](#unsent-removal-reply).
 
 After voter A.1 exits, B and C complete removal or failover at epoch E.
 B is the Primary. A.2 starts empty on the same Node ID and dies during
@@ -241,7 +242,7 @@ does not let the successor skip replay.
    owner and disable routing before negotiating with B and C only.
 2. Both survivors must retain the removal of A.1 and the binding of A.2.
    Both inventories must agree on B and C at E. B's FM route must be drained
-   except for the single successful removal result described below.
+   except for a single eligible Add or removal result described below.
    If B retains a successful removal, require the exact original request
    and no Idle in either inventory. If removal never started, require
    `idleRemoved: false`, no native removal record and the exact opened
@@ -268,6 +269,26 @@ replay. If the A.3 allocation already committed, keep that identity in
 the repair record through replay and require the same allocation when
 binding the staged resources. Never roll the record back to A.2 or issue
 A.4. The launch configuration still waits for the binding commit.
+
+### Unsent Add reply
+
+If A.2 finished copy but B never submitted its successful `AddReplicaReply`,
+the successor must **remove A.2, not replay Add**. This differs from a
+reply already delivered to the old FM but not accepted. In both cases
+the parent has no Ready endpoint, `idleRemoved: false` and proof that
+A.2 exited. Only B reports the exact Ready Idle alongside the two voters.
+
+For the unsent case, [R24][remove-held-add] authorizes only the frozen
+Dropped/down `RemoveReplica` on the new generation using A.2's closed
+binding and the held action. Fube retires the obsolete Add only after the
+matching RA removal operation commits. The [host](../../kuberic-node/src/handover.rs)
+allows just that Idle to enter InDrop or disappear from the voted inventory.
+The two voters, their epoch and the original build history must not change.
+
+The route can activate in InDrop with **no queued reply**, or with the
+new successful `RemoveReplicaReply`. There is no second A.2 copy or Add
+reply. Activation still does not authorize cleanup. Require the successful
+RAP result at the opened endpoint and the parent removal commit as usual.
 
 ### Unsent removal reply
 
@@ -321,6 +342,7 @@ Ready format cannot be rewritten during takeover.
 
 [copy-handover]: ../../fube/docs/cluster/ExternalRaDispatch.md#r22-fm-takeover-during-unfinished-repair-copy
 [in-drop]: ../../fube/docs/cluster/ExternalRaDispatch.md#r23-fm-retry-of-a-pending-idle-removal
+[remove-held-add]: ../../fube/docs/cluster/ExternalRaDispatch.md#r24-fm-removal-instead-of-add-replay
 [fm-owned]: ../../fube/docs/cluster/ExternalRaDispatch.md#r25-fm-owned-repair-retirement
 [lifecycle]: https://learn.microsoft.com/en-us/azure/service-fabric/service-fabric-concepts-replica-lifecycle#replicas-of-stateful-services
 [snapshot]: https://github.com/microsoft/service-fabric/commit/3cccfcae4eac60f990e5fb31152d8aa93930619d

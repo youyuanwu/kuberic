@@ -154,7 +154,8 @@ does not contain the live evidence needed to reconstruct the request.
    Keep the voted RA state in memory until activation. A local timer or receipt
    may temporarily make the Node busy: wait for it to drain within the original
    deadline, checking that the committed state and binding are unchanged. Never
-   consume a generation update or confirm the upload while busy. During admission, a
+   consume a generation update, confirm the upload or read a recovery
+   retry while busy. During admission, a
    late, exact `Activate` or `ActivateReply` retry for the completed replacement
    is not a new transition. Keep it in the original peer's receive slot until
    activation, then submit it unchanged for the RA's stale-generation check.
@@ -174,7 +175,9 @@ does not contain the live evidence needed to reconstruct the request.
    voter loss or [Idle removal](failed-idle-retirement.md#unsent-removal-reply).
    Use the closed binding for the specific loss. Signal readiness before the FM retries.
    Require the applied retry and matching fresh result before `activate_fm`
-   exposes it for sending. For a drained Node there is no action ID to
+   exposes it for sending. For a [held Add after verified Idle exit](failed-idle-retirement.md#unsent-add-reply),
+   only the exact removal may supersede Add. Activation can precede the
+   RAP reply, but cleanup cannot. For a drained Node there is no action ID to
    authorize. `LogicalNode` can activate a drained binding directly; the FM must
    still restrict dispatch to the exact recovery request until it validates
    the response. Preserve the [written-but-unprocessed case](reconfiguration.md#configuration-reply-written-but-not-processed).

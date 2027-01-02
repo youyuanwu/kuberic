@@ -544,6 +544,7 @@ impl Cluster {
         let mut restart = None;
         let mut recovered = false;
         let unsent_removal = scenario.retirement_restart() == Some(IdleRestart::UnsentRemoval);
+        let hold_successor_remove = scenario.unsent_add() && scenario.secondary_first();
         let fail_removal = matches!(
             scenario,
             Scenario::RetryIdle {
@@ -623,6 +624,19 @@ impl Cluster {
                                     continue;
                                 }
                                 check_copy_build(&cohort, &report)?;
+                            } else if scenario.unsent_add() {
+                                let status = self.inspect_survivor(namespace, &cohort, primary)?;
+                                let idle = &cohort.bindings[victim].pair.replica;
+                                if !status["remote_builds"].as_array().is_some_and(|builds| {
+                                    builds.iter().any(|b| {
+                                        b["replica_id"] == idle.replica_id
+                                            && b["replica_instance"] == idle.replica_instance
+                                            && b["ready"] == true
+                                            && b["queued_replies"] == 1
+                                    })
+                                }) {
+                                    continue;
+                                }
                             } else {
                                 let logs = self.kubectl(&[
                                     "-n",
@@ -636,7 +650,7 @@ impl Cluster {
                                     continue;
                                 }
                             }
-                            if unsent_removal || fail_removal {
+                            if unsent_removal || fail_removal || hold_successor_remove {
                                 self.repair_barrier(
                                     namespace,
                                     &cohort,
@@ -933,7 +947,40 @@ impl Cluster {
                             let cmd =
                                 ["-n", namespace, "exec", "deployment/kuberic-operator", "--"];
                             self.kubectl(&[&cmd[..], &["/bin/kill", "-KILL", &pid]].concat())?;
-                            if copying_at_restart {
+                            if hold_successor_remove {
+                                let until = Instant::now() + Duration::from_secs(12);
+                                loop {
+                                    let report = self.repair_barrier(
+                                        namespace,
+                                        &cohort,
+                                        removal_primary,
+                                        false,
+                                        false,
+                                        Barrier::IdleRemoval,
+                                    )?;
+                                    let status = &report["status"];
+                                    if report["held"] == true
+                                        && status["logical_replays"] == 1
+                                        && status["logical_route"] == "Active"
+                                    {
+                                        break;
+                                    }
+                                    ensure!(
+                                        Instant::now() < until,
+                                        "missed activation in InDrop: {report}"
+                                    );
+                                    std::thread::sleep(Duration::from_millis(20));
+                                }
+                                self.repair_barrier(
+                                    namespace,
+                                    &cohort,
+                                    removal_primary,
+                                    false,
+                                    true,
+                                    Barrier::IdleRemoval,
+                                )?;
+                                role_released = true;
+                            } else if copying_at_restart {
                                 self.wait_copy_cancelled(namespace, &cohort, removal_primary, 2)?;
                                 copy_released = true;
                             } else if release_during_negotiation {
@@ -1176,6 +1223,7 @@ impl Cluster {
         ensure!(
             (!scenario.restarts_fm() || recovered)
                 && ((!unsent_removal
+                    && !hold_successor_remove
                     && scenario.activation_slots().is_none()
                     && scenario.promotion_barrier().is_none()
                     && scenario.lost_configuration().is_none())
@@ -1432,7 +1480,7 @@ impl Cluster {
                     }
                 );
                 ensure!(
-                    status["fm_quiescent"] == true
+                    status["fm_quiescent"] == !scenario.unsent_add()
                         && status["remote_builds"]
                             .as_array()
                             .is_some_and(|builds| builds.iter().any(|b| b["replica_id"]
@@ -1445,19 +1493,34 @@ impl Cluster {
                                 })
                                 && b["ready"] == !copying
                                 && b["removal_started"] == false
-                                && b["queued_replies"] == 0)),
+                                && b["queued_replies"] == u64::from(scenario.unsent_add()))),
                     "missed the unremoved repair Idle: {status}"
                 );
             }
-            if scenario.retirement_restart() == Some(IdleRestart::UnsentRemoval) {
+            if scenario.unsent_add()
+                || scenario.retirement_restart() == Some(IdleRestart::UnsentRemoval)
+            {
                 let primary = index == usize::from(scenario.secondary_first());
                 ensure!(
                     status["logical_replays"] == u64::from(primary && generation == 2)
-                        && status["control_pending"]["fm_replies"] == 0
+                        && status["control_pending"]["fm_replies"]
+                            == u64::from(scenario.unsent_add() && primary && generation == 1)
                         && status["control_pending"]["uncertain"] == 0
                         && status["control_pending"]["in_flight"] == false,
                     "unexpected held removal replay or delivery at slot {index}: {status}"
                 );
+                if scenario.unsent_add() && primary {
+                    // Only A.3 may add a build callback or a written Add reply.
+                    for field in ["build_callbacks", "build_reply_writes"] {
+                        let count = status[field].as_u64().context("missing Add counter")?;
+                        processes.push(
+                            count
+                                .checked_sub(u64::from(generation == 2))
+                                .context("missing A.3 build or result")?
+                                .into(),
+                        );
+                    }
+                }
             }
             if scenario.retirement_restart() == Some(IdleRestart::InDrop) {
                 let pending = &status["pending_idle_removal"];
@@ -2026,7 +2089,16 @@ impl Cluster {
             let [_, second] = Self::peer_order(&cohort, scenario)?;
             self.hold_peer_until_disconnect(namespace, &cohort, second, index, instance)?;
         }
-        if matches!(
+        if scenario.unsent_add() && event["cycle"] == 0 {
+            self.repair_barrier(
+                namespace,
+                &cohort,
+                1 - index,
+                true,
+                false,
+                Barrier::UnsentAdd,
+            )?;
+        } else if matches!(
             scenario,
             Scenario::RetryIdle {
                 cut: IdleCut::Copy,
@@ -2244,6 +2316,7 @@ impl Cluster {
         }
         match barrier {
             Barrier::Copy => {}
+            Barrier::UnsentAdd => arguments.push("--unsent-add"),
             Barrier::IdleRemoval => arguments.push("--idle-removal"),
             Barrier::FailIdleRemoval => arguments.extend(["--idle-removal", "--fail-removal"]),
             Barrier::BuildReplay => arguments.push("--build-replay"),

@@ -121,6 +121,7 @@ pub async fn probe_node_authority(
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Barrier {
     Copy,
+    UnsentAdd,
     IdleRemoval,
     FailIdleRemoval,
     BuildReplay,
@@ -173,6 +174,23 @@ pub fn copy_barrier(
         }
     }
     let config = resources::runner_config(cohort, node_index)?;
+    if barrier == Barrier::UnsentAdd {
+        let gate = config.run_directory.join("kind-AddReplicaReply.block");
+        ensure!(
+            hold && node_index < 2
+                && status["fm_instance"] == 1
+                && status["logical_route"] == "Active"
+                && status["control_pending"]["fm_replies"] == 0
+                && !gate.try_exists()?,
+            "not the original survivor before repair: {status}"
+        );
+        std::fs::write(gate, b"hold generation-one Add before claim")?;
+        return Ok(serde_json::json!({
+            "event": "copy_barrier", "set_uid": cohort.allocation.resource_uid,
+            "pod_uid": cohort.bindings[node_index].pod_uid, "node_index": node_index,
+            "held": false, "status": status,
+        }));
+    }
     if let Barrier::PeerReply(cut) = barrier {
         let fm = cohort.fm_config()?;
         let gate = config
@@ -251,12 +269,24 @@ pub fn copy_barrier(
             held.exists() && std::fs::read_to_string(&held)? == idle.replica.replica_id.to_string();
         if release {
             let fail = barrier == Barrier::FailIdleRemoval;
+            let successor = !fail && status["fm_instance"] == 2;
+            let generation = if successor { 2 } else { 1 };
             ensure!(
                 reached
-                    && status["logical_route"] == if fail { "Active" } else { "Disconnected" }
-                    && status["generations"]["send"] == 1
-                    && status["generations"]["receive"] == 1,
-                "unexpected original FM route at removal release: {status}"
+                    && status["logical_route"]
+                        == if fail || successor {
+                            "Active"
+                        } else {
+                            "Disconnected"
+                        }
+                    && status["generations"]["send"] == generation
+                    && status["generations"]["receive"] == generation
+                    && (!successor
+                        || (status["logical_replays"] == 1
+                            && status["pending_idle_removal"]["replica_id"]
+                                == idle.replica.replica_id
+                            && status["control_pending"]["fm_replies"] == 0)),
+                "unexpected FM route at removal release: {status}"
             );
             if fail {
                 std::fs::write(work.join("local-idle-removal.fail"), b"fail first removal")?;
@@ -310,6 +340,7 @@ pub fn copy_barrier(
             Barrier::ConfigurationReplay(_) => ("local-current-configuration", "End"),
             Barrier::Activation => ("local-secondary-role", "Secondary"),
             Barrier::Copy
+            | Barrier::UnsentAdd
             | Barrier::IdleRemoval
             | Barrier::FailIdleRemoval
             | Barrier::BuildReplay

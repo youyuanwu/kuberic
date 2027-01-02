@@ -56,6 +56,8 @@ enum Operation {
         node_index: usize,
     },
     CopyBarrier {
+        #[arg(long, requires = "hold", conflicts_with_all = ["idle_removal", "activation", "promotion", "build_replay", "configuration_replay", "catchup", "peer_reply"])]
+        unsent_add: bool,
         #[arg(long, conflicts_with_all = ["activation", "promotion", "build_replay", "configuration_replay", "catchup", "peer_reply"])]
         idle_removal: bool,
         #[arg(long, requires_all = ["idle_removal", "release"])]
@@ -138,6 +140,7 @@ async fn main() -> Result<()> {
             );
         }
         Operation::CopyBarrier {
+            unsent_add,
             idle_removal,
             fail_removal,
             peer_reply,
@@ -159,7 +162,9 @@ async fn main() -> Result<()> {
                     node_index,
                     hold,
                     release,
-                    if fail_removal {
+                    if unsent_add {
+                        driver::Barrier::UnsentAdd
+                    } else if fail_removal {
                         driver::Barrier::FailIdleRemoval
                     } else if idle_removal {
                         driver::Barrier::IdleRemoval

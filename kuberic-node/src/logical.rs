@@ -1,6 +1,7 @@
 //! Kubernetes grants and evidence for fube's exclusive logical FM route.
 use fube_node::control::{
     controlled::{BindingId, RouteEvent, RoutePhase},
+    dispatch::ActionKind,
     LogicalNode,
 };
 use fube_ra::protocol::NativeReplicaRole;
@@ -129,10 +130,23 @@ impl Host {
         if phase != RoutePhase::Reconciling {
             return Err("logical replay route changed".into());
         }
-        if !node.inventory_ready() || node.control().pending_fm_replies().count() < 2 {
+        if !node.inventory_ready() {
             return Ok(());
         }
         let round = self.coordination.as_mut().ok_or("missing replay grant")?;
+        if round.retiring_add() {
+            // Fube retires the obsolete Add at Remove commit. RAP may still
+            // be pending, so there need not be a replacement reply yet.
+            if node
+                .control()
+                .pending_fm_replies()
+                .any(|r| r.action().kind == ActionKind::AddReplicaReply)
+            {
+                return Ok(());
+            }
+        } else if node.control().pending_fm_replies().count() < 2 {
+            return Ok(());
+        }
         if !round.authorized(binding)? {
             return Ok(());
         }
@@ -244,13 +258,22 @@ pub(super) fn prepare_replay(
                 let remote = state
                     .remote_idle(&request.replica.node)
                     .ok_or("missing retired Idle")?;
-                if idle.before.repair.as_ref().and_then(|r| r.idle_removed) != Some(false)
-                    || !handover::completed_idle_removal(remote, &request)
-                    || !remote
-                        .remove_reply()
-                        .is_some_and(|body| reply.matches_remove_replica(&body))
-                {
-                    return Err("held removal differs from the pending Idle retirement".into());
+                if idle.before.repair.as_ref().and_then(|r| r.idle_removed) != Some(false) {
+                    return Err("held reply after committed Idle retirement".into());
+                }
+                let matches = match reply.action().kind {
+                    ActionKind::AddReplicaReply => handover::exited_add(remote, &request)
+                        .is_some_and(|body| reply.matches_add_replica(&body)),
+                    ActionKind::RemoveReplicaReply => {
+                        handover::completed_idle_removal(remote, &request)
+                            && remote
+                                .remove_reply()
+                                .is_some_and(|body| reply.matches_remove_replica(&body))
+                    }
+                    _ => false,
+                };
+                if !matches {
+                    return Err("held result differs from the pending Idle retirement".into());
                 }
             }
             Replay::Build => {

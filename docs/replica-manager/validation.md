@@ -159,6 +159,10 @@ The Kubernetes journeys use disposable pairs and logical routing throughout.
   interrupts the original FM after copy cancellation or an injected RAP
   failure. Require a pending removal with no queued success, a fresh
   successor retry and removal acceptance before cleanup and promotion.
+- [x] **Remove instead of replaying a dead Idle's Add:** [KinD](../../kuberic-kind-tests/README.md#unsent-add-reply)
+  holds one successful Add before send under both Primary histories.
+  Require one supersession, no A.2 rebuild or Add delivery, and no cleanup
+  until removal commits. Exercise activation while RAP is still pending.
 - [x] **Production replay of an unsent removal:** [KinD](../../kuberic-kind-tests/README.md#unsent-removal-reply)
   finishes the application callback after disconnect under both Primary
   histories. Require one replay on the Primary without another application

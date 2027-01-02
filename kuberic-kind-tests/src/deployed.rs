@@ -531,7 +531,8 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                 if matches!(
                                     cut,
                                     crate::IdleRestart::InDrop | crate::IdleRestart::UnsentRemoval
-                                ) {
+                                ) || scenario.unsent_add()
+                                {
                                     ensure!(
                                         if repair.idle_removed == Some(true) {
                                             native.owner.holder_id != owner.holder_id

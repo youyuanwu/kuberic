@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use fube_node::control::{
     controlled::{BindingId, PendingWork},
-    dispatch::Destination,
+    dispatch::{ActionKind, Destination},
     wire::{self, Link},
     ControlledNode,
 };
@@ -187,6 +187,50 @@ fn pending_idle_removal(remote: &ra::RemoteIdle, request: &RemoveReplica) -> Opt
     (removal.replica == opened).then_some(opened)
 }
 
+pub(super) fn exited_add(
+    remote: &ra::RemoteIdle,
+    request: &RemoveReplica,
+) -> Option<AddReplicaReply> {
+    if !request.replica.replication_endpoint.is_empty()
+        || remote.fm_operation.is_none()
+        || !completed_build(remote, &original_add(request))
+    {
+        return None;
+    }
+    remote.add_reply()
+}
+
+// A held Add is the one replay that changes the inventory. Keep the entire
+// vote fixed except for that Idle's transition to InDrop or removal.
+fn applied_add_removal(
+    before: &ra::EntityState,
+    after: &ra::EntityState,
+    request: &RemoveReplica,
+) -> Option<()> {
+    let target = &request.replica.node;
+    let remote = after.remote_idle(target)?;
+    let removal = remote.removal.as_ref()?;
+    let mut expected = before.clone();
+    let old = expected
+        .remote_idles
+        .iter_mut()
+        .find(|r| &r.target == target)?;
+    let ready = exited_add(old, request)?;
+    if removal.body != before.body || removal.fm_operation? <= old.fm_operation? {
+        return None;
+    }
+    old.ready = false;
+    old.removal = Some(removal.clone());
+    let replicas = &mut expected.configuration.as_mut()?.replicas.0;
+    let index = replicas.iter().position(|r| *r == ready.replica)?;
+    if completed_idle_removal(remote, request) {
+        replicas.remove(index);
+    } else {
+        replicas[index] = pending_idle_removal(remote, request)?;
+    }
+    (expected == *after).then_some(())
+}
+
 pub(super) fn success(body: &Configuration) -> ConfigurationReply {
     ConfigurationReply {
         unit: body.unit.clone(),
@@ -365,6 +409,30 @@ fn pending_removal_requires_the_original_open_and_unfinished_fm_operation() {
 }
 
 #[test]
+fn only_an_unaccepted_ready_add_can_be_retired_by_the_down_request() {
+    let (mut request, mut remote) = removed_idle();
+    let removal = remote.removal.take();
+    remote.ready = true;
+    remote.build = Some(ra::RemoteBuild {
+        body: AddInstance::default().into(),
+        result: Some(0),
+        refresh_pending: false,
+        detail: Default::default(),
+    });
+    let ready = exited_add(&remote, &request).unwrap();
+    assert_eq!(ready.replica.state, NativeReplicaState::Ready);
+    assert_eq!(ready.replica.replication_endpoint, "opened");
+    request.replica.replication_endpoint = "opened".into();
+    assert!(exited_add(&remote, &request).is_none());
+    request.replica.replication_endpoint.clear();
+    request.replica.instance += 1;
+    assert!(exited_add(&remote, &request).is_none());
+    request.replica.instance -= 1;
+    remote.removal = removal;
+    assert!(exited_add(&remote, &request).is_none());
+}
+
+#[test]
 fn build_replay_needs_the_exact_terminal_success_even_for_an_opened_idle() {
     let mut request = AddReplica::default();
     request.replica.up = true;
@@ -538,12 +606,35 @@ enum Exchange {
     Connected(Readiness),
     Confirming(BoxFuture<'static, Result<()>>),
     Confirmed,
+    RetiringAdd,
 }
 
 impl Coordination {
+    pub(super) fn retiring_add(&self) -> bool {
+        matches!(self.exchange, Exchange::RetiringAdd)
+    }
+
     pub(super) fn check_inventory(&self, node: &ControlledNode) -> Result<()> {
         if let Some(voted) = &self.inventory {
             let snapshot = node.snapshot();
+            if self.retiring_add() && !snapshot.fenced && snapshot.committed != voted.committed {
+                let before = voted
+                    .committed
+                    .as_deref()
+                    .ok_or("missing Ready Idle vote")?;
+                let after = snapshot
+                    .committed
+                    .as_deref()
+                    .ok_or("missing removal state")?;
+                let request = self
+                    .recovery
+                    .retiring_idle()
+                    .ok_or("missing retirement")?
+                    .request(before.body.unit.clone(), before.body.service.clone())
+                    .map_err(err)?;
+                return applied_add_removal(before, after, &request)
+                    .ok_or_else(|| "unexpected inventory change during Add retirement".into());
+            }
             if snapshot.fenced || snapshot.committed != voted.committed {
                 return Err("committed inventory changed after readiness".into());
             }
@@ -889,6 +980,14 @@ impl Host {
                     state.body.replica.current_role == NativeReplicaRole::Primary
                 }) && node.pending_fm_replies().next().is_some()
                 {
+                    if replay == Replay::IdleRemoval
+                        && node
+                            .pending_fm_replies()
+                            .next()
+                            .is_some_and(|r| r.action().kind == ActionKind::AddReplicaReply)
+                    {
+                        round.exchange = Exchange::RetiringAdd;
+                    }
                     self.handover = Handover::Replay(replay);
                 } else {
                     node.activate_fm(round.binding)?;

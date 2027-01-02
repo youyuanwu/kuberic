@@ -1041,12 +1041,7 @@ impl Recovery {
         };
         // Cancellation and failed RAP removal leave InDrop without an ACK.
         // Only a fresh RAP success can complete these unfinished operations.
-        let unfinished = opened_idle.is_some_and(|r| {
-            matches!(
-                r.state,
-                NativeReplicaState::InBuild | NativeReplicaState::Dropped
-            )
-        });
+        let unfinished = opened_idle.is_some();
         let deadline = Instant::now() + Duration::from_millis(config.operation_timeout_ms);
         let incoming = loop {
             ensure!(

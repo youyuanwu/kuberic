@@ -11,6 +11,7 @@ pub mod host;
 )]
 pub enum IdleCut {
     Copy,
+    Unsent,
     Queued,
     Ready,
 }
@@ -19,6 +20,7 @@ impl IdleCut {
     fn argument(self) -> &'static str {
         match self {
             Self::Copy => "copy",
+            Self::Unsent => "unsent",
             Self::Queued => "queued",
             Self::Ready => "ready",
         }
@@ -170,6 +172,17 @@ pub enum Scenario {
 }
 
 impl Scenario {
+    fn unsent_add(self) -> bool {
+        matches!(
+            self,
+            Self::RetryIdle {
+                cut: IdleCut::Unsent,
+                restart: IdleRestart::BeforeRemove,
+                ..
+            }
+        )
+    }
+
     fn retirement_restart(self) -> Option<IdleRestart> {
         match self {
             Self::RetryIdle {

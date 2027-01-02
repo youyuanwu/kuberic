@@ -48,9 +48,10 @@ second failed Idle.
 Fube owns the FM connection and keeps eligible peer work running while
 the operator is absent. Before changing generation, the successor waits
 for every required Node's [inventory readiness](../docs/replica-manager/fm-handover.md#recovery-barrier).
-After LFUM confirmation, one completed, unsent build, Idle removal or configuration
-reply can be superseded **only** by an applied exact retry with a matching
-result. A missing peer requires a verified, committed loss and the exact
+After LFUM confirmation, a completed, unsent result normally requires an
+applied exact retry with a matching result. For a [dead repair Idle](../docs/replica-manager/failed-idle-retirement.md#unsent-add-reply),
+the successor must remove it instead of replaying Add.
+A missing peer requires a verified, committed loss and the exact
 closed predecessor binding. A failed write, missing participant or expired
 grant never authorizes replay or a new assignment.
 
@@ -208,8 +209,9 @@ The Primary must prove one of three cases:
 
 - **Removal not started:** retirement is committed with `idleRemoved: false`.
   The Primary reports the exact opened A.2 as Ready or still copying,
-  has no removal record and has drained its FM route. The successor sends
-  the first `RemoveReplica`. If that only cancels copy, the FM retries
+  has no removal record and has drained its FM route or holds one
+  unsubmitted successful Add reply for A.2. The successor sends the
+  first `RemoveReplica`, never another Add for A.2. If that only cancels copy, the FM retries
   within the recovery deadline. Cancellation never authorizes cleanup.
 - **Removal pending:** after cancellation or RAP failure, the Primary
   reports [InDrop](../docs/replica-manager/failed-idle-retirement.md#pending-removal-at-takeover)
