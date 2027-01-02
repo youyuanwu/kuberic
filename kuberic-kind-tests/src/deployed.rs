@@ -410,7 +410,6 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                 let mut removed_idle = false;
                 let retirement = scenario.retirement_restart().filter(|_| cycle == 0);
                 let mut retirement_held = false;
-                let mut pending_retirement: Option<kuberic_api::KubericSetStatus> = None;
                 let mut staged = None;
                 let mut loss: Option<kuberic_operator::KubericSetStatus> = None;
                 let mut removal_committed = false;
@@ -421,54 +420,6 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                 let promoted = loop {
                     let current = sets.get(&name).await?;
                     let status = current.status.as_ref().context("failover status")?;
-                    if let Some(before) = &pending_retirement {
-                        let native = status
-                            .native_authority
-                            .as_ref()
-                            .context("lost retirement authority")?;
-                        let mut expected = before
-                            .native_authority
-                            .clone()
-                            .context("missing retirement authority")?;
-                        let takeover = native.owner != expected.owner;
-                        if takeover {
-                            ensure!(
-                                native.owner.holder_id != expected.owner.holder_id
-                                    && kuberic_api::successor_of(
-                                        &native.owner,
-                                        &cohort.allocation.fm
-                                    ),
-                                "unexpected removal owner"
-                            );
-                            expected.owner = native.owner.clone();
-                        }
-                        ensure!(
-                            current.uid().as_deref() == Some(&uid)
-                                && native == &expected
-                                && status.cohort() == before.cohort()
-                                && status.configuration_epoch == before.configuration_epoch
-                                && status.failed_replacement == before.failed_replacement
-                                && status.pair_retirement == before.pair_retirement
-                                && status.service_endpoint.is_none(),
-                            "unacknowledged removal changed repair or placement: {status:?}"
-                        );
-                        if status.phase == ControllerPhase::Blocked {
-                            let service =
-                                services.get(&resources::write_service_name(&name)).await?;
-                            ensure!(
-                                takeover
-                                    && service.spec.context("client Service")?.selector
-                                        == Some(resources::disabled_selector(&current)?),
-                                "missing fenced refusal"
-                            );
-                            println!(
-                                "{}",
-                                serde_json::json!({"event":"idle_removal_blocked",
-                                "set_uid":uid, "reason":status.reason, "cohort":status.cohort()})
-                            );
-                            return Ok(());
-                        }
-                    }
                     ensure!(
                         current.uid().as_deref() == Some(&uid)
                             && status.phase != ControllerPhase::Blocked,
@@ -575,9 +526,21 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                         serde_json::json!({"event":"restart_ready", "cohort":current_cohort, "set_uid":uid})
                                     );
                                     retirement_held = true;
-                                    if cut == crate::IdleRestart::UnsentRemoval {
-                                        pending_retirement = Some(status.clone());
-                                    }
+                                }
+                                if cut == crate::IdleRestart::UnsentRemoval {
+                                    ensure!(
+                                        if repair.idle_removed == Some(true) {
+                                            native.owner.holder_id != owner.holder_id
+                                        } else {
+                                            repair.idle_removed == Some(false)
+                                                && !failed.cleanup_started
+                                                && !failed.vacated
+                                                && binding == &failed.binding
+                                                && repair.successor.as_ref()
+                                                    == Some(&binding.pair.replica)
+                                        },
+                                        "Idle cleanup or reassignment preceded replay acceptance"
+                                    );
                                 }
                                 if native.owner.holder_id != owner.holder_id {
                                     ensure!(

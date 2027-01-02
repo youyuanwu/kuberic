@@ -91,7 +91,7 @@ pub(super) fn completed_build(remote: &ra::RemoteIdle, body: &AddReplica) -> boo
         })
 }
 
-fn completed_idle_removal(remote: &ra::RemoteIdle, request: &RemoveReplica) -> bool {
+pub(super) fn completed_idle_removal(remote: &ra::RemoteIdle, request: &RemoveReplica) -> bool {
     remote.target == request.replica.node
         && remote.removal.as_ref().is_some_and(|r| {
             r.fm_request.as_deref() == Some(request)

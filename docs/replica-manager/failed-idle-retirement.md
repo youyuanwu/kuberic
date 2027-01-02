@@ -3,8 +3,8 @@
 **Automatic for KubericSets under the original live operator.** See
 [logical FM routing](../../kuberic-operator/README.md#logical-fm-routing).
 Kuberic pins [fube R26](#fube-r26) for idempotent removal retries.
-[FM restart during retirement](#fm-restart-during-retirement) is opt-in
-and still requires a drained original FM route.
+[FM restart during retirement](#fm-restart-during-retirement) is opt-in.
+It covers a drained route or one [unsent removal reply](#unsent-removal-reply).
 
 After voter A.1 exits, B and C complete removal or failover at epoch E.
 B is the Primary. A.2 starts empty on the same Node ID and dies during
@@ -240,7 +240,8 @@ does not let the successor skip replay.
    Retain A.1's removal epoch and placement separately. Fence the old
    owner and disable routing before negotiating with B and C only.
 2. Both survivors must retain the removal of A.1 and the binding of A.2.
-   Both inventories must agree on B and C at E. B's FM route must be drained.
+   Both inventories must agree on B and C at E. B's FM route must be drained
+   except for the single successful removal result described below.
    If B retains a successful removal, require the exact original request
    and no Idle in either inventory. If removal never started, require
    `idleRemoved: false`, the exact completed build, no native removal record
@@ -262,33 +263,30 @@ the repair record through replay and require the same allocation when
 binding the staged resources. Never roll the record back to A.2 or issue
 A.4. The launch configuration still waits for the binding commit.
 
-### Remaining Kuberic boundary
+### Unsent removal reply
 
-**Replay authorization is not replay completion.** The [KinD grant
-probe](../../kuberic-kind-tests/README.md#unsent-removal-reply-grant-probe)
-kills A.2 after build and holds the application's removal callback for
-replica 31 until the Primary observes the generation-one FM disconnect.
-This leaves one successful, unsubmitted `RemoveReplicaReply`. After
-inventory upload, the `kind-faults` Node calls
-`authorize_replay_after_peer_exit` with the closed A.2 binding and that
-action.
+If RAP finishes after the original FM disconnects, B can retain one
+unsubmitted Dropped `RemoveReplicaReply` while `idleRemoved: false`.
+After inventory upload the [host](../../kuberic-node/src/logical.rs)
+matches it to the completed removal and calls
+`authorize_replay_after_peer_exit` with the action and A.2's closed
+binding. Authorization keeps the reply queued. A mixed backlog or
+uncertain delivery cannot take this path.
 
-| Primary | Frozen request | Voter configuration epoch | R12 grant | R26 grant |
-|---|---|---|---|---|
-| Original | InBuild, Add result not accepted | `0x1_0000_0003` | Refused | Authorized, action retained |
-| Promoted | Ready, Add result accepted | `0x2_0000_0003` | Refused | Authorized, action retained |
+The [successor FM](../../kuberic-fm/src/recovery.rs) waits for both
+survivors to confirm upload consumption before sending one frozen
+`RemoveReplica`. B stays in `Reconciling` until fube can verify the
+applied retry and its fresh echo. Activation supersedes the held Dropped
+result and exposes only the echo for dispatch. Neither activation nor a
+local write substitutes for FM acceptance and the `idleRemoved` commit.
 
-R12 returned `expected one committed successful RAP result`. With R26,
-both [probe journeys](../../kuberic-kind-tests/tests/idle_removal.rs)
-report `authorized: true` and `retained: true` in generation 2. The
-[host](../../kuberic-node/src/logical.rs#L239-L285) still stops before
-submitting the retry. Production builds do not request this grant.
-Routing stays disabled, `idleRemoved` stays false, and neither voter
-changes. Kuberic does not reserve A.3.
+| [KinD journey](../../kuberic-kind-tests/README.md#unsent-removal-reply) | Frozen request echoed on retry | Voter epoch until admission |
+|---|---|---|
+| Original Primary, Add result not accepted | InBuild without endpoint | `0x1_0000_0003` |
+| Promoted Primary, Add result accepted | Ready with endpoint | `0x2_0000_0003` |
 
-In contrast, a [lost status write after delivery](../../kuberic-kind-tests/README.md#restart-during-idle-retirement)
-leaves the original route drained. The successor can retry, validate the
-echo and commit removal before cleanup and reassignment.
+A lost status write after delivery leaves the original route drained.
+The FM sends the same retry, but there is no held action to supersede.
 
 ## Acceptance gates
 

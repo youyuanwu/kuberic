@@ -244,10 +244,6 @@ pub fn copy_barrier(
         );
         if hold {
             ensure!(!gate.exists() && !held.exists(), "already armed removal");
-            std::fs::write(
-                config.run_directory.join("kind-idle-removal.probe"),
-                b"probe replay",
-            )?;
             std::fs::write(&gate, b"hold Idle removal")?;
         }
         let reached =
@@ -260,8 +256,13 @@ pub fn copy_barrier(
                     && status["generations"]["receive"] == 1,
                 "missed the original FM disconnect: {status}"
             );
-            std::fs::write(released, b"finish Idle removal")?;
+            // The FM retry must echo the request without a second RAP callback.
+            std::fs::write(
+                work.join("local-idle-removal-retry.block"),
+                b"unexpected retry",
+            )?;
             std::fs::remove_file(gate)?;
+            std::fs::write(released, b"finish Idle removal")?;
         }
         return Ok(serde_json::json!({
             "event": "copy_barrier", "set_uid": cohort.allocation.resource_uid,

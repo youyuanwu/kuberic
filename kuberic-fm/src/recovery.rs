@@ -1005,7 +1005,8 @@ impl Recovery {
         let mut retiring = None;
         let delivery = if self.retiring_idle().is_some() {
             let (_, node, voters) = self.repair_voters(config, &inventories, false)?;
-            // A Ready Idle in the Primary's inventory still needs its first Remove.
+            // The consumption barrier includes authorization of any held result.
+            // Send one Remove here, whether it is a first dispatch or a replay.
             let completed = inventories[primary_index].len() == voters.replicas.0.len();
             let (restored, request) =
                 state.restore_retiring_idle(self, descriptions.clone(), node, voters, completed)?;

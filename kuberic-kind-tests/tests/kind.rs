@@ -76,6 +76,32 @@ fn before_idle_remove_fm_restart_after_queued_build() {
 
 #[test]
 #[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn unsent_idle_removal_fm_restart_after_promotion() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RetryIdle {
+            cut: IdleCut::Ready,
+            promoted: true,
+            restart: IdleRestart::UnsentRemoval,
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn unsent_idle_removal_fm_restart_under_original_primary() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RetryIdle {
+            cut: IdleCut::Queued,
+            promoted: false,
+            restart: IdleRestart::UnsentRemoval,
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
 fn idle_retirement_fm_restart_before_removal_commit() {
     Cluster::from_env()
         .unwrap()

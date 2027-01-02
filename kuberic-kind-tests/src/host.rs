@@ -366,11 +366,6 @@ impl Cluster {
             }
             bail!("{error:#}; failed namespace retained: {namespace}");
         }
-        if scenario.retirement_restart() == Some(IdleRestart::UnsentRemoval) {
-            // A blocked set cannot finalize. This separate probe owns a disposable cluster.
-            eprintln!("Blocked removal evidence retained in {namespace} until cluster deletion");
-            return Ok(());
-        }
         self.kubectl(&[
             "delete",
             "namespace",
@@ -1144,56 +1139,6 @@ impl Cluster {
         if matches!(scenario, Scenario::RetryIdle { .. }) {
             ensure!(idle_crashed, "missing replacement crash");
         }
-        if unsent_removal {
-            let blocked = events
-                .iter()
-                .find(|event| event["event"] == "idle_removal_blocked")
-                .context("missing blocked retirement")?;
-            let cohort: kuberic_operator::FrozenCohort =
-                serde_json::from_value(blocked["cohort"].clone())?;
-            let primary = usize::from(scenario.secondary_first());
-            ensure!(
-                restart.is_some()
-                    && role_released
-                    && blocked["set_uid"] == cohort.allocation.resource_uid
-                    && original_operator.as_ref() == Some(&self.operator_uid(namespace, 1)?),
-                "missing interrupted removal or operator restart"
-            );
-            self.original_pod(namespace, &cohort, 2)?;
-            let status = self.inspect_survivor(namespace, &cohort, primary)?;
-            let logs = self.kubectl(&[
-                "-n",
-                namespace,
-                "logs",
-                &cohort.allocation.nodes[primary].pod_name,
-                "-c",
-                "node",
-            ])?;
-            let probe = logs
-                .lines()
-                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-                .find(|entry| {
-                    entry["event"] == "idle_removal_replay_probe" && entry["fm_instance"] == 2
-                })
-                .context("missing native replay probe")?;
-            let idle = &cohort.bindings[1 - primary].pair.replica;
-            ensure!(
-                probe["authorized"] == true
-                    && probe["retained"] == true
-                    && probe["replica_id"] == idle.replica_id
-                    && probe["replica_instance"] == idle.replica_instance
-                    && probe["epoch"] == status["replica_epoch"]["configuration"]
-                    && status["generations"]["send"] == 2
-                    && status["generations"]["receive"] == 2
-                    && status["control_pending"]["fm_replies"] == 1
-                    && status["control_pending"]["uncertain"] == 0
-                    && status["control_pending"]["in_flight"] == false
-                    && status["logical_replays"] == 0,
-                "unexpected removal replay: {probe}; {status}"
-            );
-            eprintln!("{probe}");
-            return Ok(());
-        }
         let completed = events
             .iter()
             .find(|event| {
@@ -1214,7 +1159,8 @@ impl Cluster {
         );
         ensure!(
             (!scenario.restarts_fm() || recovered)
-                && ((scenario.activation_slots().is_none()
+                && ((!unsent_removal
+                    && scenario.activation_slots().is_none()
                     && scenario.promotion_barrier().is_none()
                     && scenario.lost_configuration().is_none())
                     || role_released),
@@ -1474,6 +1420,16 @@ impl Cluster {
                                 && b["removal_started"] == false
                                 && b["queued_replies"] == 0)),
                     "missed the unremoved Ready Idle: {status}"
+                );
+            }
+            if scenario.retirement_restart() == Some(IdleRestart::UnsentRemoval) {
+                let primary = index == usize::from(scenario.secondary_first());
+                ensure!(
+                    status["logical_replays"] == u64::from(primary && generation == 2)
+                        && status["control_pending"]["fm_replies"] == 0
+                        && status["control_pending"]["uncertain"] == 0
+                        && status["control_pending"]["in_flight"] == false,
+                    "unexpected held removal replay or delivery at slot {index}: {status}"
                 );
             }
             if let Some(barrier) = scenario.promotion_barrier() {

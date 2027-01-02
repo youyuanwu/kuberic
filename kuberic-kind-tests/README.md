@@ -131,28 +131,23 @@ before restarting, with an earlier replacement now serving as Primary.
 
 ## Restart during Idle retirement
 
-### Unsent removal reply (grant probe)
+### Unsent removal reply
 
-Use a fresh dedicated cluster with the environment from [Run](#run).
-This probe is separate from `just kind-test`: a blocked set retains its
-finalizers, so the namespace remains for inspection until cluster deletion.
+With the [owned cluster](#run), run both Primary histories:
 
 ```sh
-just create-kind-cluster
-cargo test --locked -p kuberic-kind-tests --test idle_removal -- --ignored --nocapture
-just delete-kind-cluster
+cargo test --locked -p kuberic-kind-tests --test kind unsent_idle_removal_fm_restart -- --ignored --nocapture
 ```
 
 Kill A.2 before admission, either with its Add result waiting at the
 original FM or after the promoted Primary's Ready build was accepted.
 Hold the Primary's `local-idle-removal` callback for that replica ID.
 Restart the operator and finish the callback only after the Primary's
-original FM route disconnects.
-The [R26 probe](../docs/replica-manager/failed-idle-retirement.md#remaining-kuberic-boundary)
-requires `authorized: true` and `retained: true` for the same queued
-action. It stops before submitting a retry. Kuberic must keep the voters
-and pending removal unchanged, disable routing and refuse A.3. A timeout
-alone does not pass this probe.
+original FM route disconnects. Block any second application removal.
+Require [one held-result replay](../docs/replica-manager/failed-idle-retirement.md#unsent-removal-reply)
+on the Primary only, an empty reply queue and a successor removal commit
+before cleanup. Admit A.3, promote it on the next failure, verify reads
+and writes, and require normal teardown.
 
 ### Recoverable retirement boundaries
 

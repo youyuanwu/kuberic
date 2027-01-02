@@ -18,7 +18,7 @@ Standalone Nodes use [`ControlledNode`](fube-node-api.md).
 | [Exact replay][replay] can supersede one held successful build or final configuration result. | The host authorizes the held action on the candidate binding. The [core][supersede] requires the applied retry and its matching result. Reconnection, matching bytes or a write alone do not prove completion. |
 | [R10 replay after peer exit][exited] admits one fenced loss for a completed volatile 3/2 configuration. | Kuberic verifies physical exit and committed loss. An absent link alone is insufficient. |
 | [R10 process tests][cases] cover termination, recovery, replacement and another FM route loss. | The two embedded survivors use a test FM ledger. Kuberic separately exercises [real Pods and operator restart](../../kuberic-kind-tests/README.md#logical-fm-recovery). |
-| [R26 distinguishes the first removal from a retry](../../fube/docs/cluster/ExternalRaDispatch.md#r26-idempotent-removal-across-fm-handover). | [Retirement takeover](failed-idle-retirement.md#fm-restart-during-retirement) still requires a drained route in production. The FM must accept removal before reassignment. |
+| [R26 distinguishes the first removal from a retry](../../fube/docs/cluster/ExternalRaDispatch.md#r26-idempotent-removal-across-fm-handover). | [Retirement takeover](failed-idle-retirement.md#unsent-removal-reply) can supersede one held Dropped result with the exact retry echo. The FM must accept removal before reassignment. |
 
 Keep these contracts. Do not add a second router, a host queue-discard
 operation or a persistent outbox. See [Kuberic integration](#kuberic-integration).
@@ -170,8 +170,9 @@ does not contain the live evidence needed to reconstruct the request.
 4. **Reconcile and activate.** Validate all inventories against committed
    membership, pending intent and repair lineage. For one eligible held
    result use `authorize_replay(binding, action)` with all peers live, or
-   the [peer-exit path](#replay-after-a-confirmed-exit) only for the
-   completed loss transition. Signal readiness before the FM retries.
+   the [peer-exit path](#replay-after-a-confirmed-exit) for the completed
+   voter loss or [Idle removal](failed-idle-retirement.md#unsent-removal-reply).
+   Use the closed binding for the specific loss. Signal readiness before the FM retries.
    Require the applied retry and matching fresh result before `activate_fm`
    exposes it for sending. For a drained Node there is no action ID to
    authorize. `LogicalNode` can activate a drained binding directly; the FM must
