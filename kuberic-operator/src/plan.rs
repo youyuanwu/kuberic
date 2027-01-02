@@ -480,12 +480,23 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
     );
     let status = set.status.as_ref().context("missing accepted status")?;
     let cohort = status.cohort();
+    let launch_slot = status
+        .pending_launch()
+        .and_then(|r| allocation.nodes.iter().position(|n| n.node_id == r.node_id));
     let recovery = if observation.fm.is_none() && authority.projection().completed.is_some() {
         Some(kuberic_api::restart_recovery(set)?)
     } else {
         None
     };
-    let removed = recovery.as_ref().and_then(|r| r.removed.as_ref());
+    let removed = recovery.as_ref().and_then(kuberic_fm::Recovery::exited);
+    let cleanup_slot = removed
+        .filter(|_| status.cleanup_binding().is_some())
+        .and_then(|exit| {
+            allocation
+                .nodes
+                .iter()
+                .position(|n| n.node_id == exit.placement.identity.id)
+        });
     if let Some(cohort) = &cohort {
         if let Some(nodes) = crate::teardown::process_nodes(observation, cohort)? {
             ensure!(
@@ -513,6 +524,9 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
         );
     }
     for (index, pod) in observation.pods.iter().enumerate() {
+        if cleanup_slot == Some(index) {
+            continue;
+        }
         if let Some(pod) = pod {
             metadata(&pod.metadata, set, allocation, false)?;
             let desired = resources::pod(set, allocation, index)?;
@@ -523,7 +537,7 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
                     && pod.labels().get(NODE_ID) == Some(&allocation.nodes[index].node_id)
                     && pod.status.as_ref().is_none_or(|status| {
                         (removed.is_some_and(|r| {
-                            r.termination.placement.identity.id == allocation.nodes[index].node_id
+                            r.placement.identity.id == allocation.nodes[index].node_id
                         }) || !matches!(status.phase.as_deref(), Some("Failed" | "Succeeded")))
                             && status.container_statuses.as_ref().is_none_or(|containers| {
                                 containers
@@ -535,7 +549,11 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
             );
         }
     }
-    for map in observation.config_maps.iter().flatten() {
+    for (index, map) in observation.config_maps.iter().enumerate() {
+        let Some(map) = map else { continue };
+        if cleanup_slot == Some(index) {
+            continue;
+        }
         metadata(&map.metadata, set, allocation, false)?;
         ensure!(
             map.binary_data.as_ref().is_none_or(BTreeMap::is_empty),
@@ -548,6 +566,20 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
     if let Some(cohort) = &cohort {
         ensure!(cohort.bindings.len() == 3, "incomplete frozen Pod bindings");
         for (index, binding) in cohort.bindings.iter().enumerate() {
+            if cleanup_slot == Some(index) {
+                let exit = crate::pairs::cleanup_exit(
+                    set,
+                    cohort,
+                    index,
+                    observation.pods[index].as_ref(),
+                    observation.config_maps[index].as_ref(),
+                )?;
+                ensure!(
+                    observation.pair_exit.as_ref() == Some(&exit),
+                    "missing committed pair exit"
+                );
+                continue;
+            }
             let pod = observation.pods[index]
                 .as_ref()
                 .context("original Pod is missing; replacement is unsupported")?;
@@ -567,6 +599,16 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
                     && pod.labels().get(POD_UID) == Some(&binding.pod_uid),
                 "original Pod/ConfigMap UID or Pod IP changed"
             );
+            if launch_slot == Some(index) {
+                let previous = status
+                    .vacated_binding()
+                    .context("missing launch predecessor")?;
+                ensure!(
+                    pod.annotations().get(resources::REPLACES) == Some(&previous.pod_uid)
+                        && map.annotations().get(resources::REPLACES) == Some(&previous.pod_uid),
+                    "pending launch changed the retired binding"
+                );
+            }
         }
         cohort.fm_config()?;
     } else {
@@ -587,14 +629,16 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
     if let Some(plan) = crate::access::provision(observation)? {
         return Ok(plan);
     }
-    if let Some(index) = observation.config_maps.iter().position(Option::is_none) {
-        return Ok(Plan::CreateConfigMap(index));
-    }
-    if observation.service.is_none() {
-        return Ok(Plan::CreateService);
-    }
-    if let Some(index) = observation.pods.iter().position(Option::is_none) {
-        return Ok(Plan::CreatePod(index));
+    if cleanup_slot.is_none() {
+        if let Some(index) = observation.config_maps.iter().position(Option::is_none) {
+            return Ok(Plan::CreateConfigMap(index));
+        }
+        if observation.service.is_none() {
+            return Ok(Plan::CreateService);
+        }
+        if let Some(index) = observation.pods.iter().position(Option::is_none) {
+            return Ok(Plan::CreatePod(index));
+        }
     }
     let Some(cohort) = cohort else {
         for (index, pod) in observation.pods.iter().enumerate() {
@@ -635,6 +679,9 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
         return Ok(Plan::Freeze(bindings));
     };
     for (index, pod) in observation.pods.iter().enumerate() {
+        if cleanup_slot == Some(index) {
+            continue;
+        }
         let pod = pod.as_ref().context("missing original Pod")?;
         if !pod
             .finalizers()
@@ -670,28 +717,26 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
                 "recovery requires a committed fenced successor"
             );
             for (index, map) in observation.config_maps.iter().enumerate() {
+                if cleanup_slot == Some(index) {
+                    continue;
+                }
+                let map = map.as_ref().context("missing recovery configuration")?;
                 ensure!(
-                    resources::matches_config(
-                        map.as_ref().context("missing survivor configuration")?,
-                        &cohort,
-                        index
-                    )?,
+                    resources::matches_config(map, &cohort, index)?
+                        || (launch_slot == Some(index)
+                            && map.immutable != Some(true)
+                            && map.data.as_ref().is_none_or(BTreeMap::is_empty)),
                     "changed recovery configuration"
                 );
                 let pod = observation.pods[index]
                     .as_ref()
                     .context("missing survivor")?;
-                if let Some(removed) = recovery.removed.as_ref().filter(|r| {
-                    r.termination.placement.identity.id == allocation.nodes[index].node_id
-                }) {
+                if let Some(removed) = recovery
+                    .exited()
+                    .filter(|r| r.placement.identity.id == allocation.nodes[index].node_id)
+                {
                     let exit = crate::processes::PodProcesses::confirmed_removal(
-                        pod,
-                        &cohort,
-                        status
-                            .pair_retirement
-                            .as_ref()
-                            .context("missing retirement")?,
-                        removed,
+                        pod, &cohort, status, removed,
                     )?;
                     ensure!(
                         observation.pair_exit.as_ref() == Some(&exit),
@@ -733,6 +778,15 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
         );
         return Ok(Plan::StartFm(cohort));
     };
+    if (launch_slot.is_some() || status.pending_node_up().is_some())
+        && report.status.phase == Phase::Recovering
+    {
+        ensure!(
+            status.phase == ControllerPhase::Recovering && report.native_work.is_none(),
+            "unexpected native work before replacement launch"
+        );
+        return Ok(Plan::Wait);
+    }
     for (index, map) in observation.config_maps.iter().enumerate() {
         let map = map.as_ref().context("missing ConfigMap")?;
         if resources::matches_config(map, &cohort, index)? {
@@ -743,6 +797,41 @@ pub(crate) fn bootstrap(observation: &Observation, settings: &Settings) -> Resul
             "frozen node configuration changed"
         );
         return Ok(Plan::ConfigureNode(index));
+    }
+    if let Some(retired) = status.pending_launch().or_else(|| status.pending_node_up()) {
+        let index = allocation
+            .nodes
+            .iter()
+            .position(|n| n.node_id == retired.node_id)
+            .context("missing replacement slot")?;
+        let pair = report
+            .status
+            .pair_replacement
+            .as_ref()
+            .context("missing launch assignment")?;
+        ensure!(
+            report.status.phase == Phase::Restoring
+                && report.status.configuration_epoch == status.configuration_epoch
+                && pair.replacement == cohort.fm_config()?.nodes[index]
+                && crate::projection::routing_matches(
+                    observation,
+                    &resources::disabled_selector(set)?
+                )?,
+            "unconfirmed replacement launch"
+        );
+        if status.pending_node_up().is_some() && status.phase == ControllerPhase::Restoring {
+            return Ok(native_work_plan(observation)?.unwrap_or(Plan::Wait));
+        }
+        ensure!(
+            report.native_work.is_none() && report.status.bootstrapped_nodes == 2,
+            "native work preceded bootstrap authorization"
+        );
+        let mut next = status.clone();
+        let retired = next.pair_retirement.as_mut().unwrap();
+        retired.launch_pending = false;
+        retired.node_up_pending = true;
+        next.phase = ControllerPhase::Restoring;
+        return Ok(Plan::Status(Box::new(next)));
     }
     if report.status.phase == Phase::Recovering {
         ensure!(
@@ -960,6 +1049,57 @@ pub(crate) fn native_work_plan(observation: &Observation) -> Result<Option<Plan>
     );
     let authority = AuthorityView::new(&observation.set)?;
     #[cfg(feature = "kind-faults")]
+    if observation.set.status.as_ref().is_some_and(|s| {
+        s.native_authority
+            .as_ref()
+            .is_some_and(|a| a.owner.generation == 1)
+    }) {
+        let cut = std::env::var("KUBERIC_TEST_HOLD_BOOTSTRAP").unwrap_or_default();
+        let pending = observation
+            .set
+            .status
+            .as_ref()
+            .unwrap()
+            .pending_node_up()
+            .is_some();
+        let retry = proposal
+            .before()
+            .repair
+            .as_ref()
+            .is_some_and(|r| r.idle_removed == Some(true));
+        if (pending && !retry && proposal.is_replacement_node_up() && cut == "node-up")
+            || (proposal.completes_replacement_bootstrap()
+                && ((pending && retry && cut == "replica-up")
+                    || (!pending && !retry && cut == "lost-reply")
+                    || (!pending && retry && cut == "lost-retry-reply")))
+        {
+            eprintln!("holding fresh replacement {cut} before acceptance");
+            return Ok(Some(Plan::Wait));
+        }
+    }
+    #[cfg(feature = "kind-faults")]
+    if proposal.starts_repair_build()
+        && observation
+            .set
+            .status
+            .as_ref()
+            .and_then(|s| s.native_authority.as_ref())
+            .is_some_and(|a| a.owner.generation == 1)
+        && proposal
+            .status()
+            .pair_replacement
+            .as_ref()
+            .is_some_and(|pair| {
+                std::env::var("KUBERIC_TEST_HOLD_BEFORE_BUILD")
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    == Some(pair.replacement.identity.instance)
+            })
+    {
+        eprintln!("holding first repair AddReplica before dispatch");
+        return Ok(Some(Plan::Wait));
+    }
+    #[cfg(feature = "kind-faults")]
     if observation.pair_exit.is_none()
         && proposal.supersedable_idle_work()
         && proposal.before().repair.as_ref().is_some_and(|r| {
@@ -1001,6 +1141,16 @@ pub(crate) fn native_work_plan(observation: &Observation) -> Result<Option<Plan>
         return Ok(Some(Plan::Status(Box::new(status))));
     }
     let canonical = authority.projection();
+    #[cfg(feature = "kind-faults")]
+    if matches!(
+        proposal.pair_event(),
+        Some(kuberic_fm::PairEvent::RetireIdle { .. })
+    ) && canonical == proposal.after()
+        && std::env::var_os("KUBERIC_TEST_HOLD_BEFORE_REMOVE").is_some()
+    {
+        eprintln!("holding committed retirement before RemoveReplica");
+        return Ok(Some(Plan::Wait));
+    }
     let must_withdraw = observation.set.metadata.deletion_timestamp.is_some()
         || matches!(
             canonical.accepted,

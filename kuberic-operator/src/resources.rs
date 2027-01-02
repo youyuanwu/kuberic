@@ -115,11 +115,15 @@ pub(crate) fn config_map_name(set: &KubericSet, node: usize, base: &str) -> Resu
     } else {
         pair.node_instance
     };
-    Ok(if instance == 1 {
+    Ok(incarnation_config_map_name(base, instance))
+}
+
+pub(crate) fn incarnation_config_map_name(base: &str, instance: u64) -> String {
+    if instance == 1 {
         base.into()
     } else {
         format!("{base}-i{instance}")
-    })
+    }
 }
 
 pub fn config_map(set: &KubericSet, allocation: &Allocation, node: usize) -> Result<ConfigMap> {

@@ -433,6 +433,7 @@ impl Host {
     }
 
     pub(super) async fn close_channels(&mut self, deadline: Instant) -> Result<()> {
+        self.replacement.stop_listening();
         if let Err(error) = self.observe_channels(true) {
             self.fail(error);
         }

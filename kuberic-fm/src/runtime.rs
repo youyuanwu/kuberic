@@ -360,17 +360,34 @@ async fn drive(
                 "FM recovery deadline".to_string()
             }
         })??;
-        if let Some(before) = recovery.pending_admission.or(recovery.pending_removal) {
+        let needs_bootstrap =
+            recovery.pending_build.is_some() && recovered.status().bootstrapped_nodes == 2;
+        let replayed = if let Some(idle) = recovery.retiring_idle() {
+            Some((
+                idle.before.clone(),
+                crate::native::NativeDecision::ReplayedIdle(Box::new(idle.exit.clone())),
+            ))
+        } else {
+            recovery
+                .pending_admission
+                .or(recovery.pending_removal)
+                .map(|before| {
+                    let decision = match recovery.removed {
+                        Some(removed) => {
+                            crate::native::NativeDecision::ReplayedRemoval(Box::new(removed))
+                        }
+                        None => crate::native::NativeDecision::ReplayedAdmission,
+                    };
+                    (*before, decision)
+                })
+        };
+        if let Some((before, decision)) = replayed {
             // Replay proved execution. The parent still holds C and T until
             // the reconciler commits the result and releases this barrier.
-            let decision = match recovery.removed {
-                Some(removed) => crate::native::NativeDecision::ReplayedRemoval(Box::new(removed)),
-                None => crate::native::NativeDecision::ReplayedAdmission,
-            };
             let proposal = NativeProposal::new(
                 acceptance.next()?,
                 config,
-                *before,
+                before,
                 recovered.authority_projection(),
                 recovered.status(),
                 None,
@@ -396,8 +413,9 @@ async fn drive(
             finish_native(permit, result)?;
         }
         *state = recovered;
-        // Keep any removed slot closed until the accepted replacement event.
-        admitted.fill(true);
+        // A bound but unregistered successor still has to bootstrap. A removed
+        // slot stays closed until an accepted replacement event.
+        admitted = std::array::from_fn(|i| !needs_bootstrap || links[i].is_some());
     }
     tokio::pin!(shutdown);
     loop {

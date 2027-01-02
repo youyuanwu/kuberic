@@ -1,4 +1,5 @@
 use anyhow::{ensure, Context, Result};
+use k8s_openapi::api::core::v1::{ConfigMap, Pod};
 use kube::ResourceExt;
 use kuberic_fm::{PairEvent, PairReplacement, PairTermination, Phase};
 
@@ -62,7 +63,9 @@ pub(crate) fn failed_replacement(
         || set.metadata.deletion_timestamp.is_some()
         || !matches!(
             status.phase,
-            crate::ControllerPhase::Restoring | crate::ControllerPhase::Blocked
+            crate::ControllerPhase::Restoring
+                | crate::ControllerPhase::Blocked
+                | crate::ControllerPhase::Recovering
         )
     {
         return None;
@@ -81,13 +84,14 @@ pub(crate) fn failed_replacement(
     if binding.pod_uid != exit.pod_uid
         || map.uid().as_ref() != Some(&binding.config_map_uid)
         || !resources::matches_config(map, &cohort, index).ok()?
-        || &crate::processes::PodProcesses::confirmed_exit(pod, &cohort, index, container_id)
+        || &crate::processes::PodProcesses::confirmed_exit(pod, &cohort, index, container_id, false)
             .ok()?
             != exit
     {
         return None;
     }
     Some(kuberic_api::FailedReplacement {
+        cleanup_started: false,
         vacated: false,
         binding: binding.clone(),
         removal_epoch: retired.removal_epoch?,
@@ -95,6 +99,129 @@ pub(crate) fn failed_replacement(
         host_pid: exit.host_pid,
         application_pid: exit.application_pid,
     })
+}
+
+pub(crate) fn cleanup_exit(
+    set: &crate::KubericSet,
+    cohort: &FrozenCohort,
+    index: usize,
+    pod: Option<&Pod>,
+    map: Option<&ConfigMap>,
+) -> Result<crate::PairExit> {
+    let status = set.status.as_ref().context("missing cleanup authority")?;
+    let exit = crate::processes::PodProcesses::cleanup_exit(status)?;
+    let binding = &cohort.bindings[index];
+    ensure!(binding.pod_uid == exit.pod_uid, "foreign cleanup slot");
+    if status.vacated_binding() != Some(binding) {
+        // The Pod is released first. Until vacancy commits, no staged
+        // successor can stand in for either of its original resources.
+        if let Some(map) = map {
+            metadata(&map.metadata, set, &cohort.allocation, pod.is_none())?;
+            ensure!(
+                map.uid().as_ref() == Some(&binding.config_map_uid)
+                    && map.binary_data.as_ref().is_none_or(|d| d.is_empty())
+                    && resources::matches_config(map, cohort, index)?,
+                "retired pair configuration changed during cleanup"
+            );
+        }
+        if let Some(pod) = pod {
+            metadata(&pod.metadata, set, &cohort.allocation, true)?;
+            let desired = resources::pod(set, &cohort.allocation, index)?;
+            ensure!(
+                map.is_some()
+                    && pod.labels().get(resources::POD_UID) == Some(&binding.pod_uid)
+                    && pod.labels().get(resources::NODE_ID)
+                        == Some(&cohort.allocation.nodes[index].node_id)
+                    && pod.status.as_ref().and_then(|s| s.pod_ip.as_ref()) == Some(&binding.ip)
+                    && pod_spec_matches(
+                        pod.spec.as_ref().context("missing failed Pod spec")?,
+                        desired.spec.as_ref().context("missing desired Pod spec")?
+                    )
+                    && crate::processes::PodProcesses::confirmed_exit(
+                        pod,
+                        cohort,
+                        index,
+                        exit.container_id
+                            .as_deref()
+                            .context("missing cleanup container")?,
+                        true
+                    )? == exit,
+                "retired pair exit changed during cleanup"
+            );
+        }
+        return Ok(exit);
+    }
+    let allocated = status
+        .native_authority
+        .as_ref()
+        .and_then(|a| a.repair.as_ref())
+        .and_then(|r| r.successor.as_ref())
+        .is_some_and(|s| s != &binding.pair.replica);
+    ensure!(
+        !allocated || pod.is_some(),
+        "allocated replacement lost its staged Pod"
+    );
+    for object in pod
+        .map(|p| &p.metadata)
+        .into_iter()
+        .chain(map.map(|m| &m.metadata))
+    {
+        metadata(object, set, &cohort.allocation, false)?;
+        ensure!(
+            object
+                .annotations
+                .as_ref()
+                .and_then(|a| a.get(resources::REPLACES))
+                == Some(&exit.pod_uid),
+            "staged replacement changed its predecessor"
+        );
+    }
+    if let Some(map) = map {
+        ensure!(
+            map.uid().is_some_and(|uid| uid != binding.config_map_uid)
+                && map.immutable != Some(true)
+                && map.data.as_ref().is_none_or(|d| d.is_empty())
+                && map.binary_data.as_ref().is_none_or(|d| d.is_empty()),
+            "replacement configuration was published before binding"
+        );
+    }
+    if let Some(pod) = pod {
+        let uid = pod.uid().context("missing staged Pod UID")?;
+        ensure!(
+            map.is_some()
+                && uid != exit.pod_uid
+                && pod.finalizers().is_empty()
+                && pod.labels().get(resources::NODE_ID)
+                    == Some(&cohort.allocation.nodes[index].node_id)
+                && pod
+                    .labels()
+                    .get(resources::POD_UID)
+                    .is_none_or(|label| *label == uid)
+                && pod_spec_matches(
+                    pod.spec.as_ref().context("missing staged Pod spec")?,
+                    resources::pod(set, &cohort.allocation, index)?
+                        .spec
+                        .as_ref()
+                        .context("missing desired Pod spec")?
+                )
+                && pod.status.as_ref().is_none_or(|s| !matches!(
+                    s.phase.as_deref(),
+                    Some("Failed" | "Succeeded")
+                ) && s
+                    .container_statuses
+                    .as_ref()
+                    .is_none_or(|cs| cs.iter().all(|c| c.restart_count == 0)))
+                && (!allocated
+                    || (pod.labels().get(resources::POD_UID) == Some(&uid)
+                        && pod
+                            .status
+                            .as_ref()
+                            .and_then(|s| s.pod_ip.as_ref())
+                            .is_some())),
+            "invalid staged replacement Pod"
+        );
+    }
+    Ok(exit)
 }
 
 pub(crate) fn plan(observation: &Observation, settings: &Settings) -> Result<Option<Plan>> {
@@ -214,10 +341,16 @@ pub(crate) fn plan(observation: &Observation, settings: &Settings) -> Result<Opt
         let pair = &binding.pair;
         ensure!(
             !deleting
-                && status.phase == crate::ControllerPhase::Restoring
                 && native.accepted.is_none()
-                && native.owner.instance == allocation.fm.instance
-                && native.owner.generation == allocation.fm.generation
+                && ((status.phase == crate::ControllerPhase::Restoring
+                    && native.owner.instance == allocation.fm.instance
+                    && native.owner.generation == allocation.fm.generation)
+                    || (failed.is_some()
+                        && kuberic_api::successor_of(&native.owner, &allocation.fm)
+                        && matches!(
+                            status.phase,
+                            crate::ControllerPhase::Recovering | crate::ControllerPhase::Restoring
+                        )))
                 && pair.node_instance == 2
                 && failed.is_none_or(|f| f.binding == *binding),
             "replacement replica {}/{} on {} exited during repair",
@@ -257,6 +390,22 @@ pub(crate) fn plan(observation: &Observation, settings: &Settings) -> Result<Opt
         "recovery requires the live process owner and no normal cleanup receipts"
     );
     let exit = exit.context("missing physical pair termination proof")?;
+    if !deleting
+        && status.cleanup_binding() == Some(binding)
+        && status.vacated_binding() == Some(binding)
+    {
+        // A reservation must not fall back to creating new resources after takeover.
+        ensure!(
+            cleanup_exit(
+                set,
+                &cohort,
+                index,
+                observation.pods[index].as_ref(),
+                observation.config_maps[index].as_ref()
+            )? == *exit,
+            "staged replacement changed the committed exit"
+        );
+    }
     let removed = idle
         && status
             .native_authority
@@ -301,22 +450,55 @@ pub(crate) fn plan(observation: &Observation, settings: &Settings) -> Result<Opt
     );
     if report.status.phase == Phase::Recovering {
         let replay = kuberic_api::restart_recovery(set)?;
-        let removed = replay
-            .removed
-            .as_ref()
-            .context("missing retained removal")?;
+        let terminated = replay.exited().context("missing retained removal")?;
         if let Some(work) = &report.native_work {
-            let confirmed = crate::processes::PodProcesses::confirmed_removal(
-                observation.pods[index]
-                    .as_ref()
-                    .context("missing retained Pod")?,
-                &cohort,
-                retired.context("missing retirement")?,
-                removed,
-            )?;
+            let confirmed = if status.cleanup_binding() == Some(binding) {
+                cleanup_exit(
+                    set,
+                    &cohort,
+                    index,
+                    observation.pods[index].as_ref(),
+                    observation.config_maps[index].as_ref(),
+                )?
+            } else {
+                crate::processes::PodProcesses::confirmed_removal(
+                    observation.pods[index]
+                        .as_ref()
+                        .context("missing retained Pod")?,
+                    &cohort,
+                    status,
+                    terminated,
+                )?
+            };
+            if let Some(idle) = replay.retiring_idle() {
+                let mut expected = idle.before.clone();
+                expected
+                    .repair
+                    .as_mut()
+                    .context("missing Idle retirement")?
+                    .idle_removed = Some(true);
+                ensure!(
+                    &confirmed == exit
+                        && work.replayed_idle() == Some(terminated)
+                        && work.after() == &expected
+                        && ((status.phase == crate::ControllerPhase::Recovering
+                            && work.before() == &idle.before)
+                            || (status.phase == crate::ControllerPhase::Restoring
+                                && idle.before == expected)),
+                    "Idle replay changed the failed assignment or voter configuration"
+                );
+                ensure!(
+                    crate::projection::routing_matches(
+                        observation,
+                        &resources::disabled_selector(set)?
+                    )?,
+                    "Idle retirement recovery requires disabled routing"
+                );
+                return native_work_plan(observation);
+            }
             ensure!(
                 &confirmed == exit
-                    && work.replayed_removal() == Some(removed)
+                    && work.replayed_removal() == replay.removed.as_ref()
                     && work.after().completed.as_ref() == Some(&replay.expected)
                     && work.after().repair == work.before().repair
                     && work.after().accepted.is_none()
@@ -452,6 +634,36 @@ pub(crate) fn plan(observation: &Observation, settings: &Settings) -> Result<Opt
     let pod = observation.pods[index].as_ref();
     let map = observation.config_maps[index].as_ref();
     if !failed.map_or(retired.vacated, |f| f.vacated) {
+        if !idle && !retired.cleanup_started && !deleting {
+            if let Some(container) = &retired.container_id {
+                let pod = pod.context("voter disappeared before cleanup")?;
+                if pod.status.as_ref().and_then(|s| s.phase.as_deref()) == Some("Running") {
+                    return Ok(Some(Plan::Wait));
+                }
+                let mut next = status.clone();
+                next.pair_retirement.as_mut().unwrap().cleanup_started = true;
+                ensure!(
+                    crate::processes::PodProcesses::cleanup_exit(&next)? == *exit
+                        && crate::processes::PodProcesses::confirmed_exit(
+                            pod, &cohort, index, container, false
+                        )? == *exit,
+                    "voter cleanup differs from verified termination"
+                );
+                return Ok(Some(Plan::Status(Box::new(next))));
+            }
+        }
+        if let Some(failed) = failed.filter(|f| !f.cleanup_started) {
+            ensure!(
+                removed && failed_replacement(observation).as_ref() == Some(failed),
+                "cannot start cleanup without the original failed Idle and native removal"
+            );
+            let mut next = status.clone();
+            next.failed_replacement
+                .as_mut()
+                .context("missing failed Idle")?
+                .cleanup_started = true;
+            return Ok(Some(Plan::Status(Box::new(next))));
+        }
         if let Some(pod) = pod {
             metadata(&pod.metadata, set, allocation, true)?;
             ensure!(
@@ -591,6 +803,10 @@ pub(crate) fn plan(observation: &Observation, settings: &Settings) -> Result<Opt
         "changed FM assignment"
     );
     let mut next = status.clone();
+    if retired.cleanup_started && !deleting {
+        next.pair_retirement.as_mut().unwrap().launch_pending = true;
+        next.service_endpoint = None;
+    }
     next.bindings.as_mut().unwrap()[index] = Binding {
         pod_uid: uid,
         config_map_uid: map.uid().context("unidentified replacement map")?,

@@ -14,6 +14,29 @@ use crate::{
     PeerCut, Scenario,
 };
 
+fn staged_replacement(
+    pod: Option<Pod>,
+    map: Option<ConfigMap>,
+    repair: &kuberic_api::NativeRepairIntent,
+) -> Result<(String, String, kuberic_api::NativeReplicaIdentity)> {
+    let pod = pod.context("missing staged Pod")?;
+    let map = map.context("missing staged map")?;
+    ensure!(
+        map.data.as_ref().is_none_or(|d| d.is_empty())
+            && map.binary_data.as_ref().is_none_or(|d| d.is_empty())
+            && map.immutable != Some(true),
+        "replacement launched before binding"
+    );
+    Ok((
+        pod.uid().context("missing staged Pod UID")?,
+        map.uid().context("missing staged ConfigMap UID")?,
+        repair
+            .successor
+            .clone()
+            .context("missing reserved replica")?,
+    ))
+}
+
 pub async fn run(scenario: Scenario) -> Result<()> {
     kuberic_api::tls::ring_provider()
         .install_default()
@@ -315,7 +338,7 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                     ("continued", "write-final", "final"),
                     ("final", "write 4", "write-4"),
                 ]
-            } else if scenario.restart_after_repair() {
+            } else if scenario.repairs_before_restart() == 1 {
                 [
                     ("acknowledged", "write-more", "continued"),
                     ("final", "write 4", "write-4"),
@@ -331,17 +354,19 @@ pub async fn run(scenario: Scenario) -> Result<()> {
             {
                 let secondary = scenario.secondary_first() && cycle == 0;
                 let missing = scenario.removed_slot() == Some(victim) && cycle == 0;
+                let reserved =
+                    missing && matches!(scenario, Scenario::ReservedReplacementFmRestart { .. });
                 let pending_removal = missing && scenario.pending_removal();
                 let activation =
                     scenario.activation_slots() == Some((victim, primary)) && cycle == 0;
-                let interrupt_build = scenario.replays_build() && cycle == 0;
+                let interrupt_build = scenario.recovers_build() && cycle == 0;
                 let lost_admission = cycle == 0
                     && scenario
                         .lost_configuration()
                         .is_some_and(|cut| cut.admission());
                 let interrupt_admission = interrupt_build
                     || lost_admission
-                    || (scenario == Scenario::AdmissionFmRestart && cycle == 0)
+                    || (scenario.replays_admission() && cycle == 0)
                     || activation;
                 let admission_epoch = if secondary {
                     0x1_0000_0004
@@ -383,6 +408,10 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                 let mut removal = None;
                 let mut idle = None;
                 let mut removed_idle = false;
+                let retirement = scenario.retirement_restart().filter(|_| cycle == 0);
+                let mut retirement_held = false;
+                let mut pending_retirement: Option<kuberic_api::KubericSetStatus> = None;
+                let mut staged = None;
                 let mut loss: Option<kuberic_operator::KubericSetStatus> = None;
                 let mut removal_committed = false;
                 let mut admission: Option<kuberic_operator::KubericSetStatus> = None;
@@ -392,6 +421,54 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                 let promoted = loop {
                     let current = sets.get(&name).await?;
                     let status = current.status.as_ref().context("failover status")?;
+                    if let Some(before) = &pending_retirement {
+                        let native = status
+                            .native_authority
+                            .as_ref()
+                            .context("lost retirement authority")?;
+                        let mut expected = before
+                            .native_authority
+                            .clone()
+                            .context("missing retirement authority")?;
+                        let takeover = native.owner != expected.owner;
+                        if takeover {
+                            ensure!(
+                                native.owner.holder_id != expected.owner.holder_id
+                                    && kuberic_api::successor_of(
+                                        &native.owner,
+                                        &cohort.allocation.fm
+                                    ),
+                                "unexpected removal owner"
+                            );
+                            expected.owner = native.owner.clone();
+                        }
+                        ensure!(
+                            current.uid().as_deref() == Some(&uid)
+                                && native == &expected
+                                && status.cohort() == before.cohort()
+                                && status.configuration_epoch == before.configuration_epoch
+                                && status.failed_replacement == before.failed_replacement
+                                && status.pair_retirement == before.pair_retirement
+                                && status.service_endpoint.is_none(),
+                            "unacknowledged removal changed repair or placement: {status:?}"
+                        );
+                        if status.phase == ControllerPhase::Blocked {
+                            let service =
+                                services.get(&resources::write_service_name(&name)).await?;
+                            ensure!(
+                                takeover
+                                    && service.spec.context("client Service")?.selector
+                                        == Some(resources::disabled_selector(&current)?),
+                                "missing fenced refusal"
+                            );
+                            println!(
+                                "{}",
+                                serde_json::json!({"event":"idle_removal_blocked",
+                                "set_uid":uid, "reason":status.reason, "cohort":status.cohort()})
+                            );
+                            return Ok(());
+                        }
+                    }
                     ensure!(
                         current.uid().as_deref() == Some(&uid)
                             && status.phase != ControllerPhase::Blocked,
@@ -426,6 +503,95 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                         .contains_key(&cohort.allocation.nodes[victim].node_id),
                                 "Idle loss changed membership or publication"
                             );
+                            if let Some(cut) = retirement {
+                                let committed = !matches!(
+                                    cut,
+                                    crate::IdleRestart::BeforeRemove
+                                        | crate::IdleRestart::UnsentRemoval
+                                        | crate::IdleRestart::PendingRemoval
+                                );
+                                let vacant = matches!(
+                                    cut,
+                                    crate::IdleRestart::Vacated | crate::IdleRestart::Reserved
+                                );
+                                let reserved = cut == crate::IdleRestart::Reserved;
+                                let cleanup = matches!(
+                                    cut,
+                                    crate::IdleRestart::PodFinalizer
+                                        | crate::IdleRestart::ConfigMapDeletion
+                                        | crate::IdleRestart::PendingVacancy
+                                );
+                                let repair = native
+                                    .repair
+                                    .as_ref()
+                                    .context("missing failed Idle repair")?;
+                                if !retirement_held
+                                    && repair.idle_removed == Some(committed)
+                                    && (!cleanup || failed.cleanup_started)
+                                    && failed.vacated == vacant
+                                    && (repair.successor.as_ref()
+                                        != Some(&failed.binding.pair.replica))
+                                        == reserved
+                                {
+                                    ensure!(
+                                        &native.owner == owner
+                                            && binding == &failed.binding
+                                            && repair.idle_ready_endpoint.is_some()
+                                                == matches!(
+                                                    scenario,
+                                                    Scenario::RetryIdle {
+                                                        cut: crate::IdleCut::Ready,
+                                                        ..
+                                                    }
+                                                )
+                                            && kuberic_api::restart_recovery(&current)?
+                                                .retiring_idle()
+                                                .is_some(),
+                                        "missed failed Idle restart point"
+                                    );
+                                    if vacant {
+                                        let slot = &cohort.allocation.nodes[victim];
+                                        let pod =
+                                            Api::<Pod>::namespaced(client.clone(), &namespace)
+                                                .get_opt(&slot.pod_name)
+                                                .await?;
+                                        let map = Api::<ConfigMap>::namespaced(
+                                            client.clone(),
+                                            &namespace,
+                                        )
+                                        .get_opt(&format!("{}-i3", slot.config_map_name))
+                                        .await?;
+                                        if reserved {
+                                            staged = Some(staged_replacement(pod, map, repair)?);
+                                        } else {
+                                            ensure!(
+                                                pod.is_none() && map.is_none(),
+                                                "missed empty slot"
+                                            );
+                                        }
+                                    }
+                                    println!(
+                                        "{}",
+                                        serde_json::json!({"event":"restart_ready", "cohort":current_cohort, "set_uid":uid})
+                                    );
+                                    retirement_held = true;
+                                    if cut == crate::IdleRestart::UnsentRemoval {
+                                        pending_retirement = Some(status.clone());
+                                    }
+                                }
+                                if native.owner.holder_id != owner.holder_id {
+                                    ensure!(
+                                        retirement_held
+                                            && kuberic_api::successor_of(
+                                                &native.owner,
+                                                &cohort.allocation.fm
+                                            )
+                                            && (!failed.vacated
+                                                || repair.idle_removed == Some(true)),
+                                        "unfenced Idle retirement takeover"
+                                    );
+                                }
+                            }
                             if !removed_idle
                                 && native.repair.as_ref().and_then(|r| r.idle_removed) == Some(true)
                             {
@@ -498,7 +664,9 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                                     || (interrupt_build
                                                         && status.phase
                                                             == ControllerPhase::Restoring
-                                                        && (resumed_admission
+                                                        && (scenario.first_build()
+                                                            || scenario.needs_bootstrap()
+                                                            || resumed_admission
                                                             || status.configuration_epoch
                                                                 == Some(admission_epoch)))))),
                                     "unfenced admission takeover: {status:?}"
@@ -522,12 +690,23 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                 }
                             }
                             if status.configuration_epoch == before.configuration_epoch {
+                                let mut retirement = before.pair_retirement.clone();
+                                if (scenario.pending_launch() || scenario.node_up_pending())
+                                    && native.owner != *owner
+                                    && status.pending_launch().is_none()
+                                {
+                                    let retired =
+                                        retirement.as_mut().context("missing launch retirement")?;
+                                    retired.launch_pending = false;
+                                    retired.node_up_pending = status.pending_node_up().is_some();
+                                }
                                 ensure!(
                                     native.members == original.members
                                         && (native.accepted == original.accepted
                                             || resumed_admission)
                                         && native.repair == original.repair
-                                        && status.pair_retirement == before.pair_retirement,
+                                        && status.failed_replacement == before.failed_replacement
+                                        && status.pair_retirement == retirement,
                                     "lost committed intent before replay"
                                 );
                             } else {
@@ -544,9 +723,12 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                             }
                         } else if (interrupt_build
                             && native.accepted.is_none()
-                            && status
-                                .cohort()
-                                .is_some_and(|c| c.bindings[victim] != cohort.bindings[victim]))
+                            && status.pending_launch().is_some() == scenario.pending_launch()
+                            && status.pending_node_up().is_some() == scenario.node_up_pending()
+                            && status.cohort().is_some_and(|c| {
+                                c.bindings[victim].pair.node_instance
+                                    == if retry_idle { 3 } else { 2 }
+                            }))
                             || matches!(
                                 native.accepted,
                                 Some(kuberic_api::AcceptedNativeIntent::AdmitRepair { .. })
@@ -556,10 +738,20 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                             ensure!(
                                 native.owner == *owner
                                     && native.members.len() == 2
+                                    && (!retry_idle
+                                        || (removed_idle
+                                            && replay.idle_retirement.is_some()
+                                            && replay.exited().is_none()
+                                            && status
+                                                .failed_replacement
+                                                .as_ref()
+                                                .is_some_and(|f| f.vacated)))
                                     && replay.expected.primary_node_id
                                         == cohort.allocation.nodes[primary].node_id
                                     && if interrupt_build {
                                         replay.pending_build.is_some()
+                                            && replay.launch_pending == scenario.pending_launch()
+                                            && replay.node_up_pending == scenario.node_up_pending()
                                             && replay.expected.configuration_epoch
                                                 == admission_epoch - 1
                                     } else {
@@ -639,6 +831,13 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                     release_role = false;
                                 }
                             } else if status.configuration_epoch == Some(*epoch) {
+                                if let Some((_, _, identity)) = &staged {
+                                    ensure!(
+                                        native.repair.as_ref().and_then(|r| r.successor.as_ref())
+                                            == Some(identity),
+                                        "takeover changed the committed reservation"
+                                    );
+                                }
                                 if pending_removal && !removal_committed {
                                     let before =
                                         loss.as_ref().context("missing interrupted loss")?;
@@ -647,6 +846,10 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                         .clone()
                                         .context("missing predecessor")?;
                                     expected.removal_epoch = Some(*epoch);
+                                    expected.cleanup_started = status
+                                        .pair_retirement
+                                        .as_ref()
+                                        .is_some_and(|r| r.cleanup_started);
                                     ensure!(
                                         !release_role
                                             && native.owner != *owner
@@ -699,6 +902,18 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                             && status.phase == ControllerPhase::Reconfiguring)
                             || (!pending_removal
                                 && status.phase == ControllerPhase::Restoring
+                                && (!scenario.voter_cleanup()
+                                    || status.pair_retirement.as_ref().is_some_and(|r| {
+                                        r.cleanup_started
+                                            && r.vacated
+                                                == (reserved
+                                                    || scenario == Scenario::VacatedVoterFmRestart)
+                                            && (!reserved
+                                                || native
+                                                    .repair
+                                                    .as_ref()
+                                                    .is_some_and(|r| r.successor.is_some()))
+                                    }))
                                 && native.members.len() == 2)
                         {
                             let replay = kuberic_api::restart_recovery(&current)?;
@@ -718,6 +933,26 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                                 "missed original pair removal"
                             );
                             let mut survivors = native.members.clone();
+                            if reserved {
+                                let slot = &cohort.allocation.nodes[victim];
+                                let pod = Api::<Pod>::namespaced(client.clone(), &namespace)
+                                    .get_opt(&slot.pod_name)
+                                    .await?;
+                                let map = Api::<ConfigMap>::namespaced(client.clone(), &namespace)
+                                    .get_opt(&format!("{}-i2", slot.config_map_name))
+                                    .await?;
+                                let staged_pair = staged_replacement(
+                                    pod,
+                                    map,
+                                    native.repair.as_ref().context("missing repair")?,
+                                )?;
+                                ensure!(
+                                    replay.reserved_successor == Some((&staged_pair.2).into())
+                                        && replay.pending_build.is_none(),
+                                    "staged replacement was treated as bound"
+                                );
+                                staged = Some(staged_pair);
+                            }
                             if pending_removal {
                                 ensure!(
                                     survivors.len() == 3
@@ -793,10 +1028,28 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                 let next = status.cohort().context("missing new cohort")?;
                 let old = &cohort.bindings[victim];
                 let new = &next.bindings[victim];
+                if let Some((pod, map, replica)) = staged {
+                    ensure!(
+                        pod == new.pod_uid
+                            && map == new.config_map_uid
+                            && replica == new.pair.replica,
+                        "recovery replaced the staged reservation"
+                    );
+                }
                 if retry_idle && cycle == 0 {
                     let idle = idle.context("missing A.2")?;
                     ensure!(
                         removed_idle
+                            && (retirement.is_none()
+                                || (retirement_held
+                                    && status.native_authority.as_ref().is_some_and(|a| a
+                                        .owner
+                                        .holder_id
+                                        != owner.holder_id
+                                        && kuberic_api::successor_of(
+                                            &a.owner,
+                                            &cohort.allocation.fm
+                                        ))))
                             && status.failed_replacement.is_none()
                             && new.pod_uid != idle.pod_uid
                             && new.config_map_uid != idle.config_map_uid
@@ -882,7 +1135,7 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                     .status
                     .as_ref()
                     .and_then(|status| status.service_endpoint.clone());
-                if missing || interrupt_admission {
+                if missing || interrupt_admission || retirement.is_some() {
                     println!(
                         "{}",
                         serde_json::json!({"event":"restart_complete","cohort":cohort,"set_uid":uid})
@@ -897,8 +1150,13 @@ pub async fn run(scenario: Scenario) -> Result<()> {
                     })
                 );
                 await_host_restoration(&client, &namespace, cycle, &uid).await?;
-                if scenario.restart_after_repair() && cycle == 0 {
-                    restart(&promoted, "continued", "write-final", "final").await?;
+                if scenario.repairs_before_restart() == cycle + 1 {
+                    let (write, value) = if cycle == 0 {
+                        ("write-final", "final")
+                    } else {
+                        ("write 4", "write-4")
+                    };
+                    restart(&promoted, after, write, value).await?;
                 }
             }
         }

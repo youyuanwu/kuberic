@@ -87,12 +87,27 @@ This does not extend Kuberic's single-successor authority policy.
 ### Recovery barrier
 
 The [successor FM](../../kuberic-fm/src/recovery.rs) accepts every required
-native session **before** proposing a generation. A completed removal needs
-both survivors; build and admission also need the bound replacement. Only a
-Node that applied the proposal and settled its reply opens a temporary
-[readiness connection](../../kuberic-fm/src/readiness.rs) to the same Service.
-This ordering separates the two protocols without changing native framing,
-opening another port or guessing a Node's identity from arrival order.
+native session **before** proposing a generation. A completed removal or
+[pending launch](reconfiguration.md#bound-replacement-waiting-for-launch)
+needs both survivors. During [fresh registration](reconfiguration.md#interrupted-replacement-registration)
+each voter must finish registering its exact replacement peer before
+negotiation. The replacement waits for both voter confirmations before
+dialing the successor. After
+registration, build and admission also need the bound replacement.
+
+For a bound build with registration accepted, the replacement's first
+connection is a temporary [attachment check](reconfiguration.md#final-replicaup-reply-lost-after-commit)
+on the same Service. An attached Node opens its native session only after
+confirmation. An unattached host keeps its challenge channel until both
+voters finish recovery. No missing session is treated as an empty inventory.
+If the Service refuses the initial TCP connection before the successor
+listener is ready, either host may retry within its original deadline
+after rereading the same parent grant. Once connected, the attachment
+exchange is never retried.
+
+Each native participant opens its [inventory readiness connection](../../kuberic-fm/src/readiness.rs)
+only after applying the proposal and settling its reply. This ordering
+keeps native framing unchanged without opening another port.
 
 1. The FM checks each connection's source IP against a unique participating
    slot. It challenges each Node separately. The Node re-reads the parent

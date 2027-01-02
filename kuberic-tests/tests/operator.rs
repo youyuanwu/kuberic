@@ -262,7 +262,7 @@ async fn idle_retirement_with_status_retries() {
         application_pid: 43,
     };
     let original = fixture.set().await.status.unwrap().cohort().unwrap();
-    *fixture.processes.exit.lock().await = Some(exit(&original, "original"));
+    fixture.exit_pair(0).await;
     let loss = fixture.command().await;
     fixture.fm.complete(&loss).await;
     fixture.drive().await;
@@ -367,6 +367,28 @@ async fn idle_retirement_with_status_retries() {
         )
         .await;
     commit(&pod).await;
+    step().await.unwrap();
+    commit(&pod).await;
+    let cleaning = fixture.controller.observe(NAME).await.unwrap();
+    let failed = cleaning
+        .set
+        .status
+        .as_ref()
+        .unwrap()
+        .failed_replacement
+        .as_ref()
+        .unwrap();
+    assert!(failed.cleanup_started && !failed.vacated);
+    assert!(cleaning.pods[0]
+        .as_ref()
+        .unwrap()
+        .metadata
+        .deletion_timestamp
+        .is_none());
+    assert_eq!(
+        evaluate(&cleaning, &support::settings()),
+        Plan::DeletePod(0)
+    );
     fixture.drive().await;
     fixture
         .api
@@ -393,6 +415,138 @@ async fn idle_retirement_with_status_retries() {
         original.bindings[0]
     );
     fixture.api.check();
+}
+
+#[tokio::test]
+async fn replacement_launch_waits_for_the_exact_binding_and_release_commit() {
+    use kuberic_operator::{evaluate, Plan};
+
+    let fixture = Fixture::new().await;
+    fixture.serving().await;
+    let original = fixture.set().await.status.unwrap().cohort().unwrap();
+    let name = &original.allocation.nodes[0].pod_name;
+    fixture.exit_pair(0).await;
+    let removal = fixture.command().await;
+    fixture.fm.complete(&removal).await;
+    fixture.drive().await;
+    fixture
+        .api
+        .finalize(NAMESPACE, Kind::Pod, name, &original.bindings[0].pod_uid);
+    fixture.drive().await;
+    let pods = Api::<Pod>::namespaced(fixture.client.clone(), NAMESPACE);
+    let fresh = pods.get(name).await.unwrap();
+    support::publish_ip(&fixture.client, &fresh, "127.0.0.5", true).await;
+    let mut staged = fixture.controller.observe(NAME).await.unwrap();
+    for _ in 0..12 {
+        let plan = evaluate(&staged, &support::settings());
+        if staged
+            .set
+            .status
+            .as_ref()
+            .unwrap()
+            .pending_launch()
+            .is_some()
+            && matches!(plan, Plan::Status(_))
+        {
+            break;
+        }
+        assert!(
+            fixture
+                .controller
+                .apply(&staged, plan)
+                .await
+                .unwrap()
+                .changed
+        );
+        staged = fixture.controller.observe(NAME).await.unwrap();
+    }
+    let bound = staged.set.status.as_ref().unwrap();
+    assert!(bound.pending_launch().is_some());
+    assert_eq!(bound.vacated_binding(), Some(&original.bindings[0]));
+    assert_eq!(
+        staged.config_maps[0].as_ref().unwrap().immutable,
+        Some(true)
+    );
+    let plan = evaluate(&staged, &support::settings());
+    assert!(matches!(&plan, Plan::Status(next) if next.pending_launch().is_none()));
+    let mut changed = staged.clone();
+    changed.pods[0]
+        .as_mut()
+        .unwrap()
+        .annotations_mut()
+        .remove(resources::REPLACES);
+    assert!(matches!(
+        evaluate(&changed, &support::settings()),
+        Plan::Blocked(_)
+    ));
+    fixture.api.conflict_next(Kind::Set, true);
+    assert!(fixture.controller.apply(&staged, plan).await.is_err());
+    assert_eq!(fixture.set().await.status, staged.set.status);
+    fixture.api.lose_next_response(Kind::Set, true);
+    assert!(fixture.controller.reconcile(NAME).await.unwrap().changed);
+    let released = fixture.set().await.status.unwrap();
+    assert!(released.pending_launch().is_none());
+    assert!(released.pending_node_up().is_some());
+    assert_eq!(released.bindings, bound.bindings);
+    assert_eq!(fixture.fm.queued_commands().await, 0);
+    Box::pin(check_bootstrap_commit(&fixture)).await;
+    fixture.api.check();
+}
+
+async fn check_bootstrap_commit(fixture: &Fixture) {
+    use fube_ra::protocol::*;
+    use kuberic_operator::{evaluate, Plan};
+
+    let config = fixture
+        .set()
+        .await
+        .status
+        .unwrap()
+        .cohort()
+        .unwrap()
+        .fm_config()
+        .unwrap();
+    fixture
+        .deliver(0, &kuberic_tests::fm::node_up(&config, 0))
+        .await
+        .unwrap();
+    assert!(fixture
+        .set()
+        .await
+        .status
+        .unwrap()
+        .pending_node_up()
+        .is_some());
+    let empty = replica_up_message(
+        &ReplicaUp {
+            last: true,
+            ..Default::default()
+        },
+        Owner::Fm,
+    )
+    .unwrap();
+    fixture.fm.deliver(0, &empty).await;
+    let observed = fixture.controller.observe(NAME).await.unwrap();
+    let plan = evaluate(&observed, &support::settings());
+    assert!(matches!(&plan, Plan::Status(next) if next.pending_node_up().is_none()));
+    fixture.api.conflict_next(Kind::Set, true);
+    assert!(fixture.controller.apply(&observed, plan).await.is_err());
+    assert_eq!(fixture.set().await.status, observed.set.status);
+    assert!(fixture.fm.response().await.is_none());
+    fixture.api.lose_next_response(Kind::Set, true);
+    assert!(fixture.controller.reconcile(NAME).await.unwrap().changed);
+    assert!(fixture
+        .set()
+        .await
+        .status
+        .unwrap()
+        .pending_node_up()
+        .is_none());
+    assert!(fixture.fm.response().await.is_none());
+    assert_eq!(fixture.fm.queued_commands().await, 0);
+    fixture.drive().await;
+    assert!(fixture.fm.response().await.is_some());
+    assert_eq!(fixture.fm.queued_commands().await, 1);
 }
 
 #[tokio::test]

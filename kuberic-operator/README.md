@@ -62,9 +62,10 @@ pending work is volatile. A Pod that exits still needs a fresh replacement.
 
 `--experimental-healthy-fm-restart` is off by default. Use one operator
 replica. The qualified case is **one abrupt
-operator process exit** after initial admission or the first completed
-pair repair, with all three current Pods running, no requested role change,
-no outstanding repair and no deletion.
+operator process exit** after initial admission or one or more completed
+pair repairs, with all three current Pods running, no requested role change,
+no outstanding repair and no deletion. This includes a committed A.3
+admission after a failed Idle, not a restart during its retirement or retry.
 
 The successor claims the next FM instance and generation by parent status
 CAS. It disables routing, fences the existing children, redirects the owned
@@ -88,14 +89,22 @@ Each requires that flag, a fresh set and the current generated CRD:
   Primary failover to the original candidate. It does not resume an
   interrupted election or a redirected promotion.
 
-In either case, the two-member configuration must already be committed,
-the failed Pod and ConfigMap retained and no replacement allocated.
-Neither flag covers an absent Pod or worker loss.
+In either case, the two-member configuration must already be committed
+and the old binding must still identify the removed voter. The operator
+rechecks kubelet and supervisor evidence before committing
+`pairRetirement.cleanupStarted`.
+Without that checkpoint, takeover requires the original failed Pod and
+ConfigMap. With it, the new owner can resume Pod finalization, ConfigMap
+deletion or a vacated slot. Worker loss alone is not termination proof.
 
-The new owner rechecks kubelet and supervisor evidence before claiming the
-next term. Both surviving Nodes must report the same completed two-member
-configuration. The current Primary must replay its exact native result before
-the controller can release the failed Pod and resume cold replacement.
+If the first replacement identity is already reserved, takeover requires
+the staged Pod and empty ConfigMap. The FM preserves the reservation while
+replaying the two-voter configuration. The Node cannot launch until its
+Pod binding commits. A bound replacement uses the build or admission path instead.
+
+Both surviving Nodes must report the same completed two-member configuration.
+The current Primary must replay its exact native result before the controller
+can resume cleanup or cold replacement.
 See the [replay contract](../docs/replica-manager/reconfiguration.md#completed-pair-removal).
 
 ## Restart before the Secondary removal status commit
@@ -146,20 +155,41 @@ another election or replacement.
 
 ## Restart after copy, before admission
 
-`--experimental-build-restart` requires `--experimental-healthy-fm-restart`. Use it
-when the first replacement has completed native copy but the operator
-exited before committing `admitRepair`. The two voters and the bound Idle
-must still be running. Neither removal nor admission restart flags are needed.
+`--experimental-build-restart` requires `--experimental-healthy-fm-restart`.
+Both voters and the bound replacement Pod must still be running. Neither
+removal nor admission restart flags are needed.
 
-If the bound Idle exits before `admitRepair`, only the original live FM can retry.
+While `pairRetirement.launchPending` is true, the replacement has not been
+authorized to start NodeUp. The new FM can [recover the two voters](../docs/replica-manager/reconfiguration.md#bound-replacement-waiting-for-launch)
+on either side of ConfigMap publication and release the same binding.
+Launch release sets `pairRetirement.nodeUpPending`. A replacement still
+connecting to the voters can finish those connections during recovery.
+It must wait for `Restoring` before dialing the successor. If both peer links
+are established but the FM connection fails before the final empty
+ReplicaUp reply is authorized, the same process can [repeat registration](../docs/replica-manager/reconfiguration.md#interrupted-replacement-registration)
+once under the successor. If the [final reply is lost after that checkpoint clears](../docs/replica-manager/reconfiguration.md#final-replicaup-reply-lost-after-commit),
+the replacement must confirm it is still waiting for the reply and has
+not created its RA. An attached Node uses logical handover instead.
+
+Before the first `AddReplica`, the new FM can [start the build](../docs/replica-manager/reconfiguration.md#before-the-first-build)
+if the replacement finished NodeUp, its RA is empty and the Primary has
+no record of the new build. For A.3, the Primary must also retain A.2's
+successful Open and completed removal.
+
+After native copy, the same flag covers the first replacement or its bound
+retry if the operator exited before committing `admitRepair`.
+
+If the bound Idle exits before `admitRepair`, the build flag does not apply.
 `status.failedReplacement` records a [verified physical exit](../docs/replica-manager/reconfiguration.md#replacement-loss-during-copy)
 separately from `status.pairRetirement`. A disconnect alone leaves this field
 absent. Neither a restart nor another allocation is authorized by the record.
 
-The successor disables routing and checks all three inventories. The Primary
+For completed copy, the successor disables routing and checks all three inventories. The Primary
 must retain the exact successful build and return the same `AddReplicaReply`.
-Only then can normal repair commit the admission intent and serve through
-the two-member quorum. An opened Idle or active copy is insufficient; see
+Only then can normal repair commit the admission intent. For A.3, the
+successor preserves the original voter loss and A.2's completed removal;
+routing stays disabled until A.3 admission. An opened Idle or active copy
+is insufficient; see
 the [replay contract](../docs/replica-manager/reconfiguration.md#completed-build-before-admission).
 
 If the operator exits **during** copy, the original build can finish with
@@ -169,12 +199,42 @@ leaves the set `Blocked` and routing disabled. In the Primary's local
 `result: 0` with `queued_replies: 1` means successful copy, not admission.
 These diagnostics are not a recovery store.
 
+## Restart during Idle retirement
+
+Use `--experimental-idle-retirement-restart` with
+`--experimental-healthy-fm-restart` and the current generated CRD. The
+successor rechecks A.2's recorded physical exit and both live voters.
+The Primary must have drained its FM route and prove one of two cases:
+
+- **Removal not started:** retirement is committed with `idleRemoved: false`.
+  The Primary retains the exact successful build, reports A.2 as a Ready
+  Idle and has no removal record. The successor sends the first `RemoveReplica`.
+- **Removal completed:** the Primary retains the exact request and successful
+  result. The successor replays it, whether or not `idleRemoved: true` committed.
+
+Only a matching successful reply in the new generation and a parent status
+commit permit cleanup. Routing stays disabled through A.3 admission.
+
+Before requesting Pod deletion, the operator rechecks the exact failed
+container and commits `failedReplacement.cleanupStarted: true`. The same
+flag then covers a terminating Pod, a remaining ConfigMap, or both objects
+gone before the vacancy write. The successor verifies any remaining
+resources and replays removal before resuming cleanup. Only a committed
+`failedReplacement.vacated: true` allows A.3 allocation.
+
+After vacancy, the successor can recover an empty slot, staged resources,
+or an allocated but unbound A.3. It preserves any issued A.3 identity.
+Once A.3 is bound, use the build or admission restart flag instead.
+
+An in-flight or failed native removal, an undelivered reply, or a missing Pod
+without a committed cleanup checkpoint remains unsupported.
+
 ## Restart before the admission status commit
 
 `--experimental-admission-restart` requires `--experimental-healthy-fm-restart`. It does
 not require either removed-role flag. Use it for one specific crash window:
-the first replacement is bound, `admitRepair` is committed and native
-admission finished, but the parent still lists two members.
+the first replacement or its retry is bound, `admitRepair` is committed
+and native admission finished, but the parent still lists two members.
 
 The successor keeps the allocated replica and all three running Pods. It
 requires three matching inventories at the target epoch and exact replay

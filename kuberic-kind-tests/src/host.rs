@@ -12,13 +12,30 @@ use anyhow::{bail, ensure, Context, Result};
 use kube::{CustomResourceExt, ResourceExt};
 use serde_json::{json, Value};
 
-use crate::{driver::Barrier, CatchupCut, ConfigurationCut, IdleCut, PeerCut, Scenario};
+use crate::{
+    driver::Barrier, CatchupCut, ConfigurationCut, IdleCut, IdleRestart, PeerCut, Scenario,
+};
 
 #[derive(Clone, Debug)]
 pub struct Cluster {
     name: String,
     context: String,
     kubeconfig: PathBuf,
+}
+
+fn withhold_pod_deletion(rules: &mut Value) -> Result<()> {
+    for rule in rules.as_array_mut().context("operator rules")? {
+        if rule["resources"]
+            .as_array()
+            .is_some_and(|resources| resources.iter().any(|r| r == "pods"))
+        {
+            rule["verbs"]
+                .as_array_mut()
+                .context("Pod verbs")?
+                .retain(|v| v != "delete");
+        }
+    }
+    Ok(())
 }
 
 fn root() -> &'static Path {
@@ -349,6 +366,11 @@ impl Cluster {
             }
             bail!("{error:#}; failed namespace retained: {namespace}");
         }
+        if scenario.retirement_restart() == Some(IdleRestart::UnsentRemoval) {
+            // A blocked set cannot finalize. This separate probe owns a disposable cluster.
+            eprintln!("Blocked removal evidence retained in {namespace} until cluster deletion");
+            return Ok(());
+        }
         self.kubectl(&[
             "delete",
             "namespace",
@@ -360,28 +382,74 @@ impl Cluster {
     }
 
     fn hold_repair_commit(&self, namespace: &str, scenario: Scenario) -> Result<()> {
-        // Reject only the first owner's selected intent or membership CAS.
-        let cut = if scenario == Scenario::PendingPromotionFmRestart {
+        // Reject only the first owner's selected write.
+        let cut = if scenario.retirement_restart() == Some(IdleRestart::PendingRemoval) {
+            "has(object.status.nativeAuthority.repair) && object.status.nativeAuthority.repair != null && has(object.status.nativeAuthority.repair.idleRemoved) && object.status.nativeAuthority.repair.idleRemoved == true"
+        } else if scenario.retirement_restart() == Some(IdleRestart::PendingVacancy) {
+            "has(object.status.failedReplacement) && object.status.failedReplacement != null && has(object.status.failedReplacement.vacated) && object.status.failedReplacement.vacated == true"
+        } else if scenario.retirement_restart() == Some(IdleRestart::Reserved) {
+            "has(object.status.bindings) && object.status.bindings != null && object.status.bindings.exists(b, b.pair.nodeInstance == 3)"
+        } else if matches!(scenario, Scenario::ReservedReplacementFmRestart { .. }) {
+            "has(object.status.bindings) && object.status.bindings != null && object.status.bindings.exists(b, b.pair.nodeInstance == 2)"
+        } else if scenario == Scenario::PendingVoterVacancyFmRestart {
+            "has(object.status.pairRetirement) && object.status.pairRetirement != null && object.status.pairRetirement.vacated == true"
+        } else if scenario == Scenario::PendingPromotionFmRestart {
             "object.status.configurationEpoch == 8589934595 && size(object.status.nativeAuthority.members) == 2"
         } else if scenario == Scenario::PendingRemovalFmRestart {
             "object.status.configurationEpoch == 4294967299 && size(object.status.nativeAuthority.members) == 2"
-        } else if scenario == Scenario::BuildFmRestart {
+        } else if scenario.pending_launch() {
+            "has(object.status.bindings) && object.status.bindings != null && object.status.bindings.exists(b, b.pair.nodeInstance == 3) && has(object.status.pairRetirement) && object.status.pairRetirement != null && !has(object.status.pairRetirement.launchPending)"
+        } else if scenario.recovers_build() {
             "has(object.status.nativeAuthority.accepted) && object.status.nativeAuthority.accepted != null && object.status.nativeAuthority.accepted.kind == 'admitRepair'"
+        } else if scenario.secondary_first() {
+            "object.status.configurationEpoch == 4294967300"
         } else {
             "object.status.configurationEpoch == 8589934596"
+        };
+        let hold = match scenario {
+            Scenario::BeforeLaunchFmRestart => Some(IdleRestart::Launch),
+            Scenario::VoterFinalizerFmRestart => Some(IdleRestart::PodFinalizer),
+            Scenario::VacatedVoterFmRestart => Some(IdleRestart::Vacated),
+            _ => scenario.retirement_restart(),
+        };
+        let (rule, condition, expression) = match hold {
+            Some(IdleRestart::Launch) => (
+                json!({"apiGroups":[""],"apiVersions":["v1"],"operations":["UPDATE"],"resources":["configmaps"]}),
+                format!("request.namespace == '{namespace}' && request.name.endsWith('-i2') && has(object.immutable) && object.immutable"),
+                "object.metadata.annotations['operator.kuberic.io/writer-generation'] != '1'".to_string(),
+            ),
+            Some(IdleRestart::PodFinalizer) => (
+                json!({"apiGroups":[""],"apiVersions":["v1"],"operations":["UPDATE"],"resources":["pods"]}),
+                format!("request.namespace == '{namespace}' && has(oldObject.metadata.deletionTimestamp) && has(oldObject.metadata.annotations) && ('operator.kuberic.io/replaces' in oldObject.metadata.annotations) == {}", !scenario.voter_cleanup()),
+                "object.metadata.annotations['operator.kuberic.io/writer-generation'] != '1' || (has(object.metadata.finalizers) && 'operator.kuberic.io/cleanup-report' in object.metadata.finalizers)".to_string(),
+            ),
+            Some(IdleRestart::ConfigMapDeletion) => (
+                json!({"apiGroups":[""],"apiVersions":["v1"],"operations":["DELETE"],"resources":["configmaps"]}),
+                format!("request.namespace == '{namespace}' && request.name.endsWith('-i2')"),
+                "oldObject.metadata.annotations['operator.kuberic.io/writer-generation'] != '1'".to_string(),
+            ),
+            Some(IdleRestart::Vacated) => (
+                json!({"apiGroups":[""],"apiVersions":["v1"],"operations":["CREATE"],"resources":["configmaps"]}),
+                format!(
+                    "request.namespace == '{namespace}' && object.metadata.name.endsWith('-i{}')",
+                    if scenario.voter_cleanup() { 2 } else { 3 }
+                ),
+                "object.metadata.annotations['operator.kuberic.io/writer-generation'] != '1'"
+                    .to_string(),
+            ),
+            _ => (json!({"apiGroups":["operator.kuberic.io"],"apiVersions":["v1alpha2"],"operations":["UPDATE"],"resources":["kubericsets/status"]}),
+             format!("request.namespace == '{namespace}' && request.name == 'sample'"),
+             format!("!(has(object.status.configurationEpoch) && object.status.nativeAuthority.owner.generation == 1 && {cut})")),
         };
         self.apply(&json!({
             "apiVersion":"admissionregistration.k8s.io/v1", "kind":"ValidatingAdmissionPolicy",
             "metadata":{"name":namespace},
             "spec":{
                 "failurePolicy":"Fail",
-                "matchConstraints":{"resourceRules":[{
-                    "apiGroups":["operator.kuberic.io"],"apiVersions":["v1alpha2"],
-                    "operations":["UPDATE"],"resources":["kubericsets/status"]
-                }]},
-                "matchConditions":[{"name":"test-set","expression":format!("request.namespace == '{namespace}' && request.name == 'sample'")}],
+                "matchConstraints":{"resourceRules":[rule]},
+                "matchConditions":[{"name":"test-set","expression":condition}],
                 "validations":[{
-                    "expression":format!("!(has(object.status.configurationEpoch) && object.status.nativeAuthority.owner.generation == 1 && {cut})"),
+                    "expression":expression,
                     "message":"kuberic admission commit held"
                 }]
             }
@@ -480,7 +548,7 @@ impl Cluster {
         let mut node_access_verified = false;
         let mut restart = None;
         let mut recovered = false;
-        let missing = scenario.removed_slot();
+        let unsent_removal = scenario.retirement_restart() == Some(IdleRestart::UnsentRemoval);
         loop {
             let job: Value = serde_json::from_str(
                 &self.kubectl(&["-n", namespace, "get", "job", "driver", "-o", "json"])?,
@@ -556,6 +624,25 @@ impl Cluster {
                                 {
                                     continue;
                                 }
+                            }
+                            if unsent_removal {
+                                self.repair_barrier(
+                                    namespace,
+                                    &cohort,
+                                    primary,
+                                    true,
+                                    false,
+                                    Barrier::IdleRemoval,
+                                )?;
+                            }
+                            if scenario.retirement_restart() == Some(IdleRestart::Removed) {
+                                let mut rules = json!(kuberic_operator::deploy::role_rules());
+                                withhold_pod_deletion(&mut rules)?;
+                                self.apply(&json!({
+                                    "apiVersion":"rbac.authorization.k8s.io/v1", "kind":"Role",
+                                    "metadata":{"namespace":namespace,"name":"kuberic-operator"},
+                                    "rules": rules
+                                }))?;
                             }
                             self.original_pod(namespace, &cohort, victim)?;
                             let crash: Value = serde_json::from_str(&self.kubectl(&[
@@ -690,20 +777,46 @@ impl Cluster {
                             && event["event"] == "restart_ready"
                             && restart.is_none()
                         {
-                            if scenario.holds_repair_commit()
-                                && !self
+                            let marker = if scenario.retirement_restart()
+                                == Some(IdleRestart::BeforeRemove)
+                            {
+                                Some("holding committed retirement before RemoveReplica")
+                            } else if scenario.bootstrap_cut().is_some() {
+                                Some("holding fresh replacement")
+                            } else if scenario.first_build() {
+                                Some("holding first repair AddReplica before dispatch")
+                            } else if scenario.holds_repair_commit() {
+                                Some("kuberic admission commit held")
+                            } else {
+                                None
+                            };
+                            if let Some(marker) = marker {
+                                if !self
                                     .kubectl(&[
                                         "-n",
                                         namespace,
                                         "logs",
                                         "deployment/kuberic-operator",
                                     ])?
-                                    .contains("kuberic admission commit held")
-                            {
-                                continue;
+                                    .contains(marker)
+                                {
+                                    continue;
+                                }
                             }
                             let cohort: kuberic_operator::FrozenCohort =
                                 serde_json::from_value(event["cohort"].clone())?;
+                            if let Some(instance) = scenario.held_peer_instance() {
+                                let [first, second] = Self::peer_order(&cohort, scenario)?;
+                                if self.inspect_survivor(namespace, &cohort, second)?
+                                    ["held_peer_instance"]
+                                    != instance
+                                    || self.inspect_survivor(namespace, &cohort, first)?
+                                        ["peers_connected"]
+                                        != 2
+                                {
+                                    continue;
+                                }
+                            }
                             if let Some((fresh, _)) = scenario.activation_slots() {
                                 let report = self.repair_barrier(
                                     namespace,
@@ -773,7 +886,27 @@ impl Cluster {
                                 }
                                 check_copy_build(&cohort, &report)?;
                             }
-                            let held_reply = lost_build || scenario.lost_configuration().is_some();
+                            let removal_primary = usize::from(scenario.secondary_first());
+                            if unsent_removal {
+                                let report = self.repair_barrier(
+                                    namespace,
+                                    &cohort,
+                                    removal_primary,
+                                    false,
+                                    false,
+                                    Barrier::IdleRemoval,
+                                )?;
+                                if report["held"] != true {
+                                    continue;
+                                }
+                                ensure!(
+                                    report["status"]["control_pending"]["fm_replies"] == 0,
+                                    "removal already replied: {report}"
+                                );
+                            }
+                            let held_reply = lost_build
+                                || scenario.lost_configuration().is_some()
+                                || unsent_removal;
                             // Do not serialize independent Pod inspections and operator
                             // verification inside the application's copy callback.
                             let (operator, pid) = std::thread::scope(|scope| -> Result<_> {
@@ -786,8 +919,7 @@ impl Cluster {
                                 original_operator
                                     .as_ref()
                                     .is_none_or(|uid| uid == &operator)
-                                    && restored.len()
-                                        == usize::from(scenario.restart_after_repair()),
+                                    && restored.len() == scenario.repairs_before_restart(),
                                 "unexpected operator or repair count at restart"
                             );
                             original_operator = Some(operator);
@@ -811,11 +943,15 @@ impl Cluster {
                                 );
                                 copy_released = true;
                             } else if held_reply {
-                                let (slot, barrier) = scenario
-                                    .lost_configuration()
-                                    .map_or((1, Barrier::BuildReplay), |cut| {
-                                        (cut.primary(), Barrier::ConfigurationReplay(cut))
-                                    });
+                                let (slot, barrier) = if unsent_removal {
+                                    (removal_primary, Barrier::IdleRemoval)
+                                } else {
+                                    scenario
+                                        .lost_configuration()
+                                        .map_or((1, Barrier::BuildReplay), |cut| {
+                                            (cut.primary(), Barrier::ConfigurationReplay(cut))
+                                        })
+                                };
                                 let until = Instant::now() + Duration::from_secs(6);
                                 loop {
                                     let report = self.repair_barrier(
@@ -842,7 +978,9 @@ impl Cluster {
                                 copy_released |= lost_build;
                                 role_released |= !lost_build;
                             }
-                            if missing.is_some() && !scenario.pending_removal() {
+                            if scenario.retains_voter_pod()
+                                || scenario.retirement_restart() == Some(IdleRestart::Removed)
+                            {
                                 self.apply(&json!({
                                     "apiVersion":"rbac.authorization.k8s.io/v1", "kind":"Role",
                                     "metadata":{"namespace":namespace,"name":"kuberic-operator"},
@@ -986,7 +1124,8 @@ impl Cluster {
                     scenario,
                     Scenario::LostBuildReplyFmRestart | Scenario::RetryIdle { .. }
                 ) && !copy_released)
-                    || ((scenario.held_copy_slots().is_some()
+                    || ((unsent_removal
+                        || scenario.held_copy_slots().is_some()
                         || scenario.lost_configuration().is_some())
                         && !role_released));
             std::thread::sleep(if waiting_for_barrier {
@@ -1004,6 +1143,56 @@ impl Cluster {
             .collect::<std::result::Result<_, _>>()?;
         if matches!(scenario, Scenario::RetryIdle { .. }) {
             ensure!(idle_crashed, "missing replacement crash");
+        }
+        if unsent_removal {
+            let blocked = events
+                .iter()
+                .find(|event| event["event"] == "idle_removal_blocked")
+                .context("missing blocked retirement")?;
+            let cohort: kuberic_operator::FrozenCohort =
+                serde_json::from_value(blocked["cohort"].clone())?;
+            let primary = usize::from(scenario.secondary_first());
+            ensure!(
+                restart.is_some()
+                    && role_released
+                    && blocked["set_uid"] == cohort.allocation.resource_uid
+                    && original_operator.as_ref() == Some(&self.operator_uid(namespace, 1)?),
+                "missing interrupted removal or operator restart"
+            );
+            self.original_pod(namespace, &cohort, 2)?;
+            let status = self.inspect_survivor(namespace, &cohort, primary)?;
+            let logs = self.kubectl(&[
+                "-n",
+                namespace,
+                "logs",
+                &cohort.allocation.nodes[primary].pod_name,
+                "-c",
+                "node",
+            ])?;
+            let refusal = logs
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .find(|entry| {
+                    entry["event"] == "idle_removal_replay_probe" && entry["fm_instance"] == 2
+                })
+                .context("missing native replay refusal")?;
+            let idle = &cohort.bindings[1 - primary].pair.replica;
+            ensure!(
+                refusal["error"] == "expected one committed successful RAP result"
+                    && refusal["retained"] == true
+                    && refusal["replica_id"] == idle.replica_id
+                    && refusal["replica_instance"] == idle.replica_instance
+                    && refusal["epoch"] == status["replica_epoch"]["configuration"]
+                    && status["generations"]["send"] == 2
+                    && status["generations"]["receive"] == 2
+                    && status["control_pending"]["fm_replies"] == 1
+                    && status["control_pending"]["uncertain"] == 0
+                    && status["control_pending"]["in_flight"] == false
+                    && status["logical_replays"] == 0,
+                "unexpected removal replay: {refusal}; {status}"
+            );
+            eprintln!("{refusal}");
+            return Ok(());
         }
         let completed = events
             .iter()
@@ -1160,6 +1349,49 @@ impl Cluster {
         Ok(())
     }
 
+    fn peer_order(
+        cohort: &kuberic_operator::FrozenCohort,
+        scenario: Scenario,
+    ) -> Result<[usize; 2]> {
+        // Host::startup dials peers in ascending native Node ID order, not slot order.
+        let primary = usize::from(scenario.secondary_first());
+        let id = |i: usize| u128::from_str_radix(&cohort.allocation.nodes[i].node_id, 16);
+        Ok(if id(primary)? < id(2)? {
+            [primary, 2]
+        } else {
+            [2, primary]
+        })
+    }
+
+    fn hold_peer_until_disconnect(
+        &self,
+        namespace: &str,
+        cohort: &kuberic_operator::FrozenCohort,
+        index: usize,
+        victim: usize,
+        instance: u64,
+    ) -> Result<()> {
+        self.original_pod(namespace, cohort, index)?;
+        let gate = kuberic_operator::resources::runner_config(cohort, index)?
+            .run_directory
+            .join(format!(
+                "kind-peer-{}-{instance}.block",
+                cohort.allocation.nodes[victim].node_id
+            ));
+        self.kubectl(&[
+            "-n",
+            namespace,
+            "exec",
+            &cohort.allocation.nodes[index].pod_name,
+            "-c",
+            "node",
+            "--",
+            "touch",
+            gate.to_str().context("peer gate")?,
+        ])?;
+        Ok(())
+    }
+
     fn inspect_survivor(
         &self,
         namespace: &str,
@@ -1191,8 +1423,18 @@ impl Cluster {
         generation: i64,
         scenario: Scenario,
     ) -> Result<Vec<Value>> {
-        let missing = scenario.removed_slot();
-        let build = scenario.replays_build();
+        let missing = scenario
+            .removed_slot()
+            .or_else(|| {
+                scenario
+                    .retirement_restart()
+                    .map(|_| usize::from(!scenario.secondary_first()))
+            })
+            .or_else(|| {
+                (scenario.needs_bootstrap() && generation == 1)
+                    .then(|| usize::from(!scenario.secondary_first()))
+            });
+        let build = scenario.recovers_build();
         let held = scenario.lost_configuration().filter(|_| generation == 1);
         let snapshots = std::thread::scope(|scope| {
             let inspections: Vec<_> = (0..cohort.allocation.nodes.len())
@@ -1215,6 +1457,25 @@ impl Cluster {
                 status["logical_route"] == "Active",
                 "logical owner not active: {status}"
             );
+            if scenario.retirement_restart() == Some(IdleRestart::BeforeRemove)
+                && generation == 1
+                && index == usize::from(scenario.secondary_first())
+            {
+                let idle = &cohort.bindings[1 - index].pair.replica;
+                ensure!(
+                    status["fm_quiescent"] == true
+                        && status["remote_builds"]
+                            .as_array()
+                            .is_some_and(|builds| builds.iter().any(|b| b["replica_id"]
+                                == idle.replica_id
+                                && b["replica_instance"] == idle.replica_instance
+                                && b["result"] == 0
+                                && b["ready"] == true
+                                && b["removal_started"] == false
+                                && b["queued_replies"] == 0)),
+                    "missed the unremoved Ready Idle: {status}"
+                );
+            }
             if let Some(barrier) = scenario.promotion_barrier() {
                 let candidate = index == 0;
                 // A candidate waiting for a held GetLSNReply can retry the
@@ -1468,7 +1729,12 @@ impl Cluster {
                     && status["host_replacement_count"] == 0
                     && status["control_unknown"] == false
                     && status["peers_connected"]
-                        == if missing.is_some() && generation == 1 {
+                        == if missing.is_some()
+                            && generation == 1
+                            && scenario.bootstrap_cut().is_none()
+                            && (scenario.held_peer_instance().is_none()
+                                || index == Self::peer_order(cohort, scenario)?[1])
+                        {
                             1
                         } else {
                             2
@@ -1503,6 +1769,27 @@ impl Cluster {
             }
             if build {
                 let primary = usize::from(scenario.secondary_first());
+                if (scenario.first_build() || scenario.needs_bootstrap()) && index == 1 - primary {
+                    let assigned = &cohort.bindings[index].pair.replica;
+                    ensure!(
+                        status["control_bootstrapped"] == true
+                            && if generation == 1 {
+                                status["replica_id"].is_null()
+                                    && status["replica_epoch"].is_null()
+                                    && status["fm_quiescent"] == true
+                            } else {
+                                status["replica_id"] == assigned.replica_id
+                                    && status["replica_instance"] == assigned.replica_instance
+                                    && status["replica_role"] == 3
+                                    && status["application_pid"].is_u64()
+                            },
+                        "expected the empty replacement followed by its first admission: {status}"
+                    );
+                    if !scenario.needs_bootstrap() {
+                        processes.push(status["node"].clone());
+                    }
+                    continue;
+                }
                 let role = if index == primary {
                     4
                 } else if index == 1 - primary && generation == 1 {
@@ -1521,8 +1808,7 @@ impl Cluster {
                         && status["replica_role"] == role,
                     "unexpected build or admission state: {status}"
                 );
-                // Compare both snapshots after accounting for exactly one
-                // successor AddReplica and one written reply on the Primary.
+                // A first dispatch also runs the application build, unlike replay.
                 let replay = i64::from(index == primary && generation == 2);
                 let held_replays = if scenario == Scenario::LostBuildReplyFmRestart {
                     replay
@@ -1536,11 +1822,16 @@ impl Cluster {
                 let builds = status["build_callbacks"]
                     .as_u64()
                     .context("missing application build count")?;
+                let fresh = scenario.first_build() || scenario.needs_bootstrap();
+                let first = u64::from(fresh && index == primary && generation == 2);
+                let expected_builds = if scenario.secondary_first() { 3 } else { 1 }
+                    + u64::from(matches!(scenario, Scenario::RetryIdle { .. }))
+                    - u64::from(fresh && generation == 1);
                 ensure!(
-                    index != primary || builds == if scenario.secondary_first() { 3 } else { 1 },
+                    index != primary || builds == expected_builds,
                     "missing original builds or repeated copy: {status}"
                 );
-                processes.push(builds.into());
+                processes.push((builds - first).into());
                 let count = status["build_reply_writes"]
                     .as_i64()
                     .context("missing build traffic count")?;
@@ -1718,6 +2009,13 @@ impl Cluster {
             "fault request changed original Serving authority"
         );
         self.original_pod(namespace, &cohort, index)?;
+        if let Some(instance) = scenario
+            .held_peer_instance()
+            .filter(|_| event["cycle"] == 0)
+        {
+            let [_, second] = Self::peer_order(&cohort, scenario)?;
+            self.hold_peer_until_disconnect(namespace, &cohort, second, index, instance)?;
+        }
         if matches!(
             scenario,
             Scenario::RetryIdle {
@@ -1900,6 +2198,7 @@ impl Cluster {
         }
         match barrier {
             Barrier::Copy => {}
+            Barrier::IdleRemoval => arguments.push("--idle-removal"),
             Barrier::BuildReplay => arguments.push("--build-replay"),
             Barrier::NegotiatingCopy => arguments.extend(["--build-replay", "--during-copy"]),
             Barrier::ConfigurationReplay(cut) => {
@@ -2093,7 +2392,7 @@ fn scenario_resources(
     ]});
     if !scripted {
         let mut installation = kuberic_operator::deploy::installation(namespace, image)?;
-        if scenario.removed_slot().is_some() && !scenario.pending_removal() {
+        if scenario.retains_voter_pod() {
             // Retain the failed Pod and crash evidence until the original operator is gone.
             let role = installation["items"]
                 .as_array_mut()
@@ -2101,17 +2400,7 @@ fn scenario_resources(
                 .iter_mut()
                 .find(|item| item["kind"] == "Role")
                 .context("operator role")?;
-            for rule in role["rules"].as_array_mut().context("operator rules")? {
-                if rule["resources"]
-                    .as_array()
-                    .is_some_and(|resources| resources.iter().any(|r| r == "pods"))
-                {
-                    rule["verbs"]
-                        .as_array_mut()
-                        .context("Pod verbs")?
-                        .retain(|v| v != "delete");
-                }
-            }
+            withhold_pod_deletion(&mut role["rules"])?;
         }
         let deployment = installation["items"]
             .as_array_mut()
@@ -2120,16 +2409,54 @@ fn scenario_resources(
             .find(|item| item["kind"] == "Deployment")
             .context("missing operator")?;
         if scenario.repairs_pair() {
-            if let Scenario::RetryIdle { cut, .. } = scenario {
+            if let Some(cut) = scenario.bootstrap_cut() {
                 deployment["spec"]["template"]["spec"]["containers"][0]["env"]
                     .as_array_mut()
                     .context("operator environment")?
-                    .push(json!({"name":"KUBERIC_TEST_IDLE_HOLD","value":cut.argument()}));
+                    .push(json!({"name":"KUBERIC_TEST_HOLD_BOOTSTRAP","value":cut}));
+            }
+            if scenario.first_build() {
+                let instance = if matches!(scenario, Scenario::RetryIdle { .. }) {
+                    "3"
+                } else {
+                    "2"
+                };
+                deployment["spec"]["template"]["spec"]["containers"][0]["env"]
+                    .as_array_mut()
+                    .context("operator environment")?
+                    .push(json!({"name":"KUBERIC_TEST_HOLD_BEFORE_BUILD","value":instance}));
+            }
+            if let Scenario::RetryIdle { cut, .. } = scenario {
+                let env = deployment["spec"]["template"]["spec"]["containers"][0]["env"]
+                    .as_array_mut()
+                    .context("operator environment")?;
+                env.push(json!({"name":"KUBERIC_TEST_IDLE_HOLD","value":cut.argument()}));
+                if scenario.retirement_restart() == Some(IdleRestart::BeforeRemove) {
+                    env.push(json!({"name":"KUBERIC_TEST_HOLD_BEFORE_REMOVE","value":"1"}));
+                }
             }
             deployment["spec"]["template"]["spec"]["containers"][0]["args"] = if scenario
-                .holds_repair_commit()
+                .retirement_restart()
+                .is_some()
+            {
+                json!([
+                    "run",
+                    "--experimental-healthy-fm-restart",
+                    "--experimental-idle-retirement-restart"
+                ])
+            } else if scenario.retains_voter_pod() || scenario.voter_cleanup() {
+                json!([
+                    "run",
+                    "--experimental-healthy-fm-restart",
+                    if scenario.secondary_first() {
+                        "--experimental-removed-secondary-restart"
+                    } else {
+                        "--experimental-removed-primary-restart"
+                    }
+                ])
+            } else if scenario.holds_repair_commit()
                 || scenario.activation_slots().is_some()
-                || scenario.replays_build()
+                || scenario.recovers_build()
                 || scenario.lost_configuration().is_some()
                 || scenario.promotion_barrier().is_some()
             {
@@ -2152,20 +2479,14 @@ fn scenario_resources(
                         | Scenario::ActivePromotionFmRestart =>
                             "--experimental-pending-promotion-restart",
                         Scenario::AdmissionFmRestart
+                        | Scenario::RetryIdle {
+                            restart: IdleRestart::Admission,
+                            ..
+                        }
                         | Scenario::ActivationFmRestart
                         | Scenario::PromotedActivationFmRestart =>
                             "--experimental-admission-restart",
                         _ => "--experimental-build-restart",
-                    }
-                ])
-            } else if scenario.removed_slot().is_some() {
-                json!([
-                    "run",
-                    "--experimental-healthy-fm-restart",
-                    if scenario == Scenario::RemovedPrimaryFmRestart {
-                        "--experimental-removed-primary-restart"
-                    } else {
-                        "--experimental-removed-secondary-restart"
                     }
                 ])
             } else if scenario.restarts_fm() {

@@ -28,7 +28,13 @@ struct PairTracker {
 }
 
 impl PairTracker {
-    fn observe(&mut self, pod: &Pod, cohort: &FrozenCohort, index: usize) -> Result<bool> {
+    fn observe(
+        &mut self,
+        pod: &Pod,
+        cohort: &FrozenCohort,
+        index: usize,
+        allow_cleanup: bool,
+    ) -> Result<bool> {
         let uid = &cohort.bindings[index].pod_uid;
         let spec = pod.spec.as_ref().context("missing pair Pod spec")?;
         ensure!(
@@ -97,8 +103,9 @@ impl PairTracker {
             return Ok(false);
         }
         ensure!(
-            pod.metadata.deletion_timestamp.is_none()
-                && pod.finalizers().iter().any(|f| f == FINALIZER)
+            ((pod.metadata.deletion_timestamp.is_none()
+                && pod.finalizers().iter().any(|f| f == FINALIZER))
+                || (allow_cleanup && pod.metadata.deletion_timestamp.is_some()))
                 && terminated.exit_code == 1
                 && terminated.signal.unwrap_or(0) == 0,
             "unverified abnormal container termination"
@@ -136,6 +143,76 @@ impl PairTracker {
 }
 
 impl PodProcesses {
+    /// Only the committed exit, native removal and cleanup intent together survive
+    /// deletion of the failed Pod. Absence is not termination evidence.
+    pub(crate) fn cleanup_exit(status: &crate::KubericSetStatus) -> Result<PairExit> {
+        let binding = status.cleanup_binding().context("missing cleanup intent")?;
+        let cohort = status.cohort().context("missing cleanup bindings")?;
+        let index = cohort
+            .bindings
+            .iter()
+            .position(|b| b == binding)
+            .context("retired pair was already rebound")?;
+        let authority = status
+            .native_authority
+            .as_ref()
+            .context("missing cleanup authority")?;
+        let repair = authority.repair.as_ref().context("missing repair")?;
+        let (container_id, host_pid, application_pid, epoch) =
+            if let Some(failed) = &status.failed_replacement {
+                ensure!(
+                    repair.idle_removed == Some(true),
+                    "unconfirmed Idle cleanup"
+                );
+                (
+                    &failed.container_id,
+                    failed.host_pid,
+                    failed.application_pid,
+                    failed.removal_epoch,
+                )
+            } else {
+                let retired = status
+                    .pair_retirement
+                    .as_ref()
+                    .context("missing retirement")?;
+                let replay = retired
+                    .removal_replay
+                    .as_ref()
+                    .context("missing voter removal")?;
+                ensure!(
+                    repair.successor.is_none() || retired.vacated,
+                    "replacement before vacancy"
+                );
+                (
+                    retired
+                        .container_id
+                        .as_ref()
+                        .context("missing voter container")?,
+                    replay.host_pid,
+                    replay.application_pid,
+                    retired
+                        .removal_epoch
+                        .context("voter removal not committed")?,
+                )
+            };
+        ensure!(
+            repair.node_id == cohort.allocation.nodes[index].node_id
+                && status.configuration_epoch == Some(epoch)
+                && authority.accepted.is_none()
+                && authority.members.len() == 2
+                && !authority.members.contains_key(&repair.node_id)
+                && !container_id.is_empty(),
+            "unconfirmed pair cleanup"
+        );
+        Ok(PairExit {
+            pod_uid: binding.pod_uid.clone(),
+            placement: cohort.fm_config()?.nodes[index].clone(),
+            container_id: Some(container_id.clone()),
+            host_pid,
+            application_pid,
+        })
+    }
+
     pub fn new(client: Client, namespace: &str) -> Self {
         Self {
             admission: BackendAdmission::default(),
@@ -146,15 +223,35 @@ impl PodProcesses {
         }
     }
 
-    pub(crate) fn retain_container(&mut self, retired: &crate::PairRetirement) -> Result<()> {
-        let id = retired
-            .container_id
+    fn retained_container(status: &crate::KubericSetStatus) -> Result<(&crate::Binding, &str)> {
+        if let Some(failed) = &status.failed_replacement {
+            ensure!(!failed.vacated, "failed Idle already vacated");
+            return Ok((&failed.binding, &failed.container_id));
+        }
+        let retired = status
+            .pair_retirement
             .as_ref()
-            .context("missing retained container")?;
+            .context("missing retirement")?;
+        ensure!(!retired.vacated, "predecessor already vacated");
+        Ok((
+            &retired.predecessor,
+            retired
+                .container_id
+                .as_deref()
+                .context("missing retained container")?,
+        ))
+    }
+
+    pub(crate) fn retain_container(&mut self, status: &crate::KubericSetStatus) -> Result<()> {
+        if status.cleanup_binding().is_some() {
+            self.pairs.get_mut().exit = Some(Self::cleanup_exit(status)?);
+            return Ok(());
+        }
+        let (binding, id) = Self::retained_container(status)?;
         self.pairs
             .get_mut()
             .running
-            .insert(retired.predecessor.pod_uid.clone(), id.clone());
+            .insert(binding.pod_uid.clone(), id.into());
         Ok(())
     }
 
@@ -187,23 +284,20 @@ impl PodProcesses {
     pub(crate) fn confirmed_removal(
         pod: &Pod,
         cohort: &FrozenCohort,
-        retired: &crate::PairRetirement,
-        removed: &kuberic_fm::RemovedPair,
+        status: &crate::KubericSetStatus,
+        termination: &kuberic_fm::PairTermination,
     ) -> Result<PairExit> {
+        let (binding, id) = Self::retained_container(status)?;
         let index = cohort
             .bindings
             .iter()
-            .position(|b| b == &retired.predecessor)
+            .position(|b| b == binding)
             .context("missing retained Pod binding")?;
-        let id = retired
-            .container_id
-            .as_ref()
-            .context("missing retained container")?;
-        let exit = Self::confirmed_exit(pod, cohort, index, id)?;
+        let exit = Self::confirmed_exit(pod, cohort, index, id, false)?;
         ensure!(
-            exit.placement == removed.termination.placement
-                && exit.host_pid == removed.termination.host_pid
-                && exit.application_pid == removed.termination.application_pid,
+            exit.placement == termination.placement
+                && exit.host_pid == termination.host_pid
+                && exit.application_pid == termination.application_pid,
             "retained supervisor evidence changed"
         );
         Ok(exit)
@@ -214,6 +308,7 @@ impl PodProcesses {
         cohort: &FrozenCohort,
         index: usize,
         container_id: &str,
+        allow_cleanup: bool,
     ) -> Result<PairExit> {
         let mut tracker = PairTracker::default();
         tracker
@@ -223,7 +318,7 @@ impl PodProcesses {
             pod.status
                 .as_ref()
                 .is_some_and(|s| s.phase.as_deref() == Some("Failed"))
-                && tracker.observe(pod, cohort, index)?,
+                && tracker.observe(pod, cohort, index, allow_cleanup)?,
             "pair is not verifiably terminated"
         );
         tracker.exit.context("missing retained exit")
@@ -377,7 +472,7 @@ impl ProcessApi for PodProcesses {
                         });
                         continue;
                     }
-                    match self.pairs.lock().await.observe(&pod, cohort, index) {
+                    match self.pairs.lock().await.observe(&pod, cohort, index, false) {
                         Ok(false) => {}
                         result => {
                             nodes.push(NodeCleanup {
@@ -528,6 +623,9 @@ mod tests {
             allocation,
         };
         let retired = crate::PairRetirement {
+            launch_pending: false,
+            node_up_pending: false,
+            cleanup_started: false,
             node_id: cohort.allocation.nodes[victim].node_id.clone(),
             container_id: Some("containerd://original".into()),
             predecessor: cohort.bindings[victim].clone(),
@@ -555,6 +653,7 @@ mod tests {
         }
         native.repair = Some(crate::NativeRepairIntent {
             idle_removed: None,
+            idle_ready_endpoint: None,
             node_id: retired.node_id.clone(),
             predecessor: crate::NativePredecessor {
                 replica_id: cohort.allocation.nodes[victim].replica_id,
@@ -602,22 +701,366 @@ mod tests {
     }
 
     #[test]
+    fn healthy_restart_checks_issued_ids_even_when_older_bindings_are_gone() {
+        let mut set = bound_replacement(0);
+        let status = set.status.as_mut().unwrap();
+        status.phase = crate::ControllerPhase::Serving;
+        status.pair_retirement = None;
+        status.configuration_epoch = Some(0x1_0000_0008);
+        let native = status.native_authority.as_mut().unwrap();
+        native.repair = None;
+        // Secondary repairs at slots 0, 2, 0. The last admission superseded ID 31.
+        for (slot, instance, id) in [(0, 3, 33), (2, 2, 32)] {
+            let binding = &mut status.bindings.as_mut().unwrap()[slot];
+            binding.pair.node_instance = instance;
+            binding.pair.replica.replica_id = id;
+            binding.pair.replica.replica_instance = id;
+            native.members.insert(
+                status.allocation.as_ref().unwrap().nodes[slot]
+                    .node_id
+                    .clone(),
+                binding.pair.replica.clone(),
+            );
+        }
+        kuberic_api::healthy_recovery(&set).unwrap();
+        for fault in 0..6 {
+            let mut changed = set.clone();
+            let status = changed.status.as_mut().unwrap();
+            let bindings = status.bindings.as_mut().unwrap();
+            match fault {
+                0 => status.configuration_epoch = Some(0x1_0000_000a),
+                1 => status.configuration_epoch = Some(0x1_0000_0007),
+                2 => bindings[0].pair.node_instance = u64::MAX,
+                3 => bindings[0].pair.node_instance = 2,
+                4 => bindings[0].pair.replica.replica_instance = 31,
+                _ => {
+                    let pair = &mut bindings[0].pair;
+                    pair.replica.replica_id = 34;
+                    pair.replica.replica_instance = 34;
+                    let node = &status.allocation.as_ref().unwrap().nodes[0].node_id;
+                    status
+                        .native_authority
+                        .as_mut()
+                        .unwrap()
+                        .members
+                        .insert(node.clone(), pair.replica.clone());
+                }
+            }
+            assert!(
+                kuberic_api::healthy_recovery(&changed).is_err(),
+                "fault {fault}"
+            );
+        }
+    }
+
+    fn retiring_set(victim: usize) -> crate::KubericSet {
+        let mut set = bound_replacement(victim);
+        let status = set.status.as_mut().unwrap();
+        let native = status.native_authority.as_mut().unwrap();
+        native.repair.as_mut().unwrap().idle_removed = Some(false);
+        status.failed_replacement = Some(Box::new(kuberic_api::FailedReplacement {
+            cleanup_started: false,
+            vacated: false,
+            binding: status.bindings.as_ref().unwrap()[victim].clone(),
+            removal_epoch: status.configuration_epoch.unwrap(),
+            container_id: "containerd://idle".into(),
+            host_pid: 20,
+            application_pid: 24,
+        }));
+        set
+    }
+
+    #[test]
+    fn interrupted_cleanup_requires_intent_and_checks_every_remaining_resource() {
+        let mut set = retiring_set(0);
+        let status = set.status.as_mut().unwrap();
+        status.failed_replacement.as_mut().unwrap().cleanup_started = true;
+        assert!(kuberic_api::restart_recovery(&set).is_err());
+        let status = set.status.as_mut().unwrap();
+        status
+            .native_authority
+            .as_mut()
+            .unwrap()
+            .repair
+            .as_mut()
+            .unwrap()
+            .idle_removed = Some(true);
+        check_interrupted_cleanup(&set);
+        let failed = set
+            .status
+            .as_mut()
+            .unwrap()
+            .failed_replacement
+            .as_mut()
+            .unwrap();
+        failed.cleanup_started = false;
+        assert!(PodProcesses::cleanup_exit(set.status.as_ref().unwrap()).is_err());
+        set.status
+            .as_mut()
+            .unwrap()
+            .failed_replacement
+            .as_mut()
+            .unwrap()
+            .vacated = true;
+        assert!(kuberic_api::restart_recovery(&set).is_err());
+
+        let mut set = removed_set(0);
+        assert!(PodProcesses::cleanup_exit(set.status.as_ref().unwrap()).is_err());
+        set.status
+            .as_mut()
+            .unwrap()
+            .pair_retirement
+            .as_mut()
+            .unwrap()
+            .cleanup_started = true;
+        check_interrupted_cleanup(&set);
+        set.status
+            .as_mut()
+            .unwrap()
+            .pair_retirement
+            .as_mut()
+            .unwrap()
+            .vacated = true;
+        let recovery = kuberic_api::restart_recovery(&set).unwrap();
+        assert!(recovery.removed.is_some() && recovery.pending_removal.is_none());
+        let status = set.status.as_mut().unwrap();
+        status.pair_retirement.as_mut().unwrap().removal_epoch = None;
+        assert!(PodProcesses::cleanup_exit(status).is_err());
+        assert!(kuberic_api::restart_recovery(&set).is_err());
+    }
+
+    fn check_interrupted_cleanup(set: &crate::KubericSet) {
+        let status = set.status.as_ref().unwrap();
+        let cohort = status.cohort().unwrap();
+        let binding = &cohort.bindings[0];
+        let exit = PodProcesses::cleanup_exit(status).unwrap();
+        let mut map = resources::config_map(set, &cohort.allocation, 0).unwrap();
+        map.metadata.uid = Some(binding.config_map_uid.clone());
+        map.immutable = Some(true);
+        map.data.as_mut().unwrap().insert(
+            "node.json".into(),
+            serde_json::to_string(&resources::runner_config(&cohort, 0).unwrap()).unwrap(),
+        );
+        let mut pod = resources::pod(set, &cohort.allocation, 0).unwrap();
+        pod.metadata.uid = Some(binding.pod_uid.clone());
+        pod.labels_mut()
+            .insert(resources::POD_UID.into(), binding.pod_uid.clone());
+        pod.metadata.deletion_timestamp =
+            Some(serde_json::from_str("\"2026-01-01T00:00:01Z\"").unwrap());
+        pod.metadata.finalizers = Some(vec![FINALIZER.into()]);
+        let report = serde_json::json!({
+            "resource_uid": cohort.allocation.resource_uid, "pod_uid":binding.pod_uid,
+            "deployment":cohort.allocation.deployment, "placement":exit.placement,
+            "host_pid":exit.host_pid, "application_pid":exit.application_pid,
+        });
+        pod.status = Some(
+            serde_json::from_value(serde_json::json!({
+                "phase":"Failed", "podIP":binding.ip, "containerStatuses":[{
+                    "name":"node","image":"node","imageID":"sample","ready":false,"restartCount":0,
+                    "containerID":exit.container_id,"state":{"terminated":{
+                        "containerID":exit.container_id,"exitCode":1,
+                        "finishedAt":"2026-01-01T00:00:00Z","message":report.to_string()
+                    }}
+                }]}
+            ))
+            .unwrap(),
+        );
+        let check = |pod: Option<&Pod>, map: Option<&k8s_openapi::api::core::v1::ConfigMap>| {
+            crate::pairs::cleanup_exit(set, &cohort, 0, pod, map)
+        };
+        assert_eq!(check(Some(&pod), Some(&map)).unwrap(), exit);
+        pod.metadata.finalizers = None;
+        assert_eq!(check(Some(&pod), Some(&map)).unwrap(), exit);
+        assert_eq!(check(None, Some(&map)).unwrap(), exit);
+        assert_eq!(check(None, None).unwrap(), exit);
+        assert!(check(Some(&pod), None).is_err());
+        pod.status
+            .as_mut()
+            .unwrap()
+            .container_statuses
+            .as_mut()
+            .unwrap()[0]
+            .restart_count = 1;
+        assert!(check(Some(&pod), Some(&map)).is_err());
+        map.metadata.uid = Some("foreign".into());
+        assert!(check(None, Some(&map)).is_err());
+    }
+
+    #[test]
+    fn vacant_restart_distinguishes_staging_from_a_committed_reservation() {
+        let mut voter = removed_set(0);
+        let retired = voter
+            .status
+            .as_mut()
+            .unwrap()
+            .pair_retirement
+            .as_mut()
+            .unwrap();
+        retired.cleanup_started = true;
+        retired.vacated = true;
+        check_staged_reservation(voter, 31);
+
+        let mut set = retiring_set(0);
+        let status = set.status.as_mut().unwrap();
+        status.failed_replacement.as_mut().unwrap().cleanup_started = true;
+        status.failed_replacement.as_mut().unwrap().vacated = true;
+        status
+            .native_authority
+            .as_mut()
+            .unwrap()
+            .repair
+            .as_mut()
+            .unwrap()
+            .idle_removed = Some(true);
+        check_staged_reservation(set, 32);
+    }
+
+    fn check_staged_reservation(mut set: crate::KubericSet, id: i64) {
+        let cohort = set.status.as_ref().unwrap().cohort().unwrap();
+        let mut map = resources::config_map(&set, &cohort.allocation, 0).unwrap();
+        map.metadata.uid = Some("retry-map".into());
+        let mut pod = resources::pod(&set, &cohort.allocation, 0).unwrap();
+        pod.metadata.uid = Some("retry-pod".into());
+        let vacancy = |set: &crate::KubericSet,
+                       pod: Option<&Pod>,
+                       map: Option<&k8s_openapi::api::core::v1::ConfigMap>| {
+            crate::pairs::cleanup_exit(set, &cohort, 0, pod, map)
+        };
+        let replay = kuberic_api::restart_recovery(&set).unwrap();
+        assert_eq!(
+            vacancy(&set, None, None).unwrap().placement,
+            replay.exited().unwrap().placement
+        );
+        vacancy(&set, None, Some(&map)).unwrap();
+        vacancy(&set, Some(&pod), Some(&map)).unwrap();
+        let status = set.status.as_mut().unwrap();
+        status
+            .native_authority
+            .as_mut()
+            .unwrap()
+            .repair
+            .as_mut()
+            .unwrap()
+            .successor = Some(crate::NativeReplicaIdentity {
+            replica_id: id,
+            replica_instance: id,
+        });
+        let replay = kuberic_api::restart_recovery(&set).unwrap();
+        if let Some(idle) = replay.retiring_idle() {
+            assert!(idle.vacated && replay.reserved_successor.is_none());
+        } else {
+            assert_eq!(replay.reserved_successor.unwrap().replica_id, id);
+            assert!(replay.removed.is_some() && replay.pending_removal.is_none());
+            for fault in 0..3 {
+                let mut changed = set.clone();
+                let status = changed.status.as_mut().unwrap();
+                let retired = status.pair_retirement.as_mut().unwrap();
+                match fault {
+                    0 => retired.vacated = false,
+                    1 => retired.cleanup_started = false,
+                    _ => {
+                        status
+                            .native_authority
+                            .as_mut()
+                            .unwrap()
+                            .repair
+                            .as_mut()
+                            .unwrap()
+                            .successor
+                            .as_mut()
+                            .unwrap()
+                            .replica_instance += 1
+                    }
+                }
+                assert!(kuberic_api::restart_recovery(&changed).is_err());
+            }
+        }
+        assert!(replay.pending_build.is_none());
+        assert!(vacancy(&set, None, None).is_err());
+        assert!(vacancy(&set, None, Some(&map)).is_err());
+        assert!(vacancy(&set, Some(&pod), None).is_err());
+        assert!(vacancy(&set, Some(&pod), Some(&map)).is_err());
+        pod.labels_mut()
+            .insert(resources::POD_UID.into(), "retry-pod".into());
+        pod.status = Some(serde_json::from_value(serde_json::json!({"podIP":"10.0.1.5"})).unwrap());
+        vacancy(&set, Some(&pod), Some(&map)).unwrap();
+        for fault in 0..5 {
+            let mut pod = pod.clone();
+            let mut map = map.clone();
+            match fault {
+                0 => pod.metadata.uid = Some(cohort.bindings[0].pod_uid.clone()),
+                1 => map.metadata.uid = Some(cohort.bindings[0].config_map_uid.clone()),
+                2 => map.immutable = Some(true),
+                3 => {
+                    map.data
+                        .as_mut()
+                        .unwrap()
+                        .insert("node.json".into(), "{}".into());
+                }
+                _ => {
+                    pod.annotations_mut().remove(resources::REPLACES);
+                }
+            }
+            assert!(
+                vacancy(&set, Some(&pod), Some(&map)).is_err(),
+                "fault {fault}"
+            );
+        }
+    }
+
+    #[test]
     fn second_binding_requires_the_first_idle_exit_removal_and_vacancy() {
         for victim in [0, 1] {
-            let mut set = bound_replacement(victim);
-            let status = set.status.as_mut().unwrap();
-            let native = status.native_authority.as_mut().unwrap();
-            native.repair.as_mut().unwrap().idle_removed = Some(false);
-            status.failed_replacement = Some(Box::new(kuberic_api::FailedReplacement {
-                vacated: false,
-                binding: status.bindings.as_ref().unwrap()[victim].clone(),
-                removal_epoch: status.configuration_epoch.unwrap(),
-                container_id: "containerd://idle".into(),
-                host_pid: 20,
-                application_pid: 24,
-            }));
+            let mut set = retiring_set(victim);
             let before = kuberic_api::validate_authority(&set).unwrap();
-            assert!(kuberic_api::restart_recovery(&set).is_err());
+            for removed in [false, true] {
+                let mut retained = set.clone();
+                let native = retained
+                    .status
+                    .as_mut()
+                    .unwrap()
+                    .native_authority
+                    .as_mut()
+                    .unwrap();
+                native.repair.as_mut().unwrap().idle_removed = Some(removed);
+                let recovery = kuberic_api::restart_recovery(&retained).unwrap();
+                assert!(kuberic_api::healthy_recovery(&retained).is_err());
+                assert!(!crate::runtime::RepairRecoveryPolicy::default().allows(&recovery));
+                let replay = recovery.retiring_idle().unwrap();
+                assert_eq!(
+                    replay.before,
+                    kuberic_api::validate_authority(&retained).unwrap()
+                );
+                assert_eq!(replay.exit.placement, replay.assignment.replacement);
+                assert_eq!(replay.assignment.predecessor.placement.identity.instance, 1);
+                assert_eq!(replay.exit.placement.identity.instance, 2);
+                for fault in 0..5 {
+                    let mut changed = retained.clone();
+                    let status = changed.status.as_mut().unwrap();
+                    let failed = status.failed_replacement.as_mut().unwrap();
+                    let repair = status
+                        .native_authority
+                        .as_mut()
+                        .unwrap()
+                        .repair
+                        .as_mut()
+                        .unwrap();
+                    match fault {
+                        0 => {
+                            failed.vacated = true;
+                            repair.idle_removed = Some(false);
+                        }
+                        1 => failed.container_id = "containerd://original".into(),
+                        2 => repair.idle_ready_endpoint = Some(String::new()),
+                        3 => status.pair_retirement.as_mut().unwrap().removal_replay = None,
+                        _ => status.phase = crate::ControllerPhase::Blocked,
+                    }
+                    assert!(
+                        kuberic_api::restart_recovery(&changed).is_err(),
+                        "fault {fault}"
+                    );
+                }
+            }
             let status = set.status.as_mut().unwrap();
             let repair = status
                 .native_authority
@@ -627,6 +1070,7 @@ mod tests {
                 .as_mut()
                 .unwrap();
             repair.idle_removed = Some(true);
+            status.failed_replacement.as_mut().unwrap().cleanup_started = true;
             status.failed_replacement.as_mut().unwrap().vacated = true;
             let binding = &mut status.bindings.as_mut().unwrap()[victim];
             binding.pod_uid = "third-pod".into();
@@ -638,6 +1082,32 @@ mod tests {
             pair.replica.replica_instance = 32;
             repair.successor = Some(pair.replica.clone());
             let after = kuberic_api::validate_authority(&set).unwrap();
+            let build = kuberic_api::restart_recovery(&set).unwrap();
+            assert!(build.exited().is_none());
+            assert!(build.retiring_idle().is_none());
+            assert_eq!(build.idle_retirement.as_ref().unwrap().before, after);
+            let assignment = build.pending_build.unwrap();
+            assert_eq!(assignment.predecessor.placement.identity.instance, 2);
+            assert_eq!(assignment.replacement.replica_id, 32);
+            let mut admitting = set.clone();
+            let status = admitting.status.as_mut().unwrap();
+            let epoch = status.configuration_epoch.unwrap() + 1;
+            status.native_authority.as_mut().unwrap().accepted =
+                Some(crate::AcceptedNativeIntent::AdmitRepair {
+                    configuration_epoch: epoch,
+                });
+            let admission = kuberic_api::restart_recovery(&admitting).unwrap();
+            assert!(admission.exited().is_none());
+            assert_eq!(admission.expected.configuration_epoch, epoch);
+            assert_eq!(
+                admission.pending_admission.as_ref().unwrap().completed,
+                after.completed
+            );
+            assert_eq!(
+                admission.expected.members[&assignment.replacement.identity.id].replica_id,
+                32
+            );
+            assert!(kuberic_api::healthy_recovery(&admitting).is_err());
             assert_eq!(before.completed, after.completed);
             assert_eq!(
                 before.repair.unwrap().predecessor,
@@ -680,6 +1150,7 @@ mod tests {
             let status = set.status.as_mut().unwrap();
             status.phase = crate::ControllerPhase::Blocked;
             status.failed_replacement = Some(Box::new(kuberic_api::FailedReplacement {
+                cleanup_started: false,
                 vacated: false,
                 binding: status.bindings.as_ref().unwrap()[victim].clone(),
                 removal_epoch: status.configuration_epoch.unwrap(),
@@ -714,6 +1185,45 @@ mod tests {
                     "fault {fault}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn launch_recovery_requires_a_vacated_predecessor_and_an_unadmitted_binding() {
+        let mut set = bound_replacement(0);
+        let retired = set
+            .status
+            .as_mut()
+            .unwrap()
+            .pair_retirement
+            .as_mut()
+            .unwrap();
+        retired.cleanup_started = true;
+        retired.launch_pending = true;
+        let launch = kuberic_api::restart_recovery(&set).unwrap();
+        assert!(launch.launch_pending);
+        assert_eq!(launch.build_peer().unwrap().identity.instance, 1);
+        assert_eq!(launch.first_build_target().unwrap().identity.instance, 2);
+        for fault in 0..5 {
+            let mut changed = set.clone();
+            let status = changed.status.as_mut().unwrap();
+            let retired = status.pair_retirement.as_mut().unwrap();
+            match fault {
+                0 => retired.cleanup_started = false,
+                1 => retired.vacated = false,
+                2 => status.bindings.as_mut().unwrap()[0] = retired.predecessor.clone(),
+                3 => status.service_endpoint = Some("premature".into()),
+                _ => {
+                    status.native_authority.as_mut().unwrap().accepted =
+                        Some(crate::AcceptedNativeIntent::AdmitRepair {
+                            configuration_epoch: status.configuration_epoch.unwrap() + 1,
+                        })
+                }
+            }
+            assert!(
+                kuberic_api::validate_authority(&changed).is_err(),
+                "fault {fault}"
+            );
         }
     }
 
@@ -957,7 +1467,6 @@ mod tests {
             .unwrap();
         let status = set.status.unwrap();
         let cohort = status.cohort().unwrap();
-        let retired = status.pair_retirement.unwrap();
         let report = serde_json::json!({
             "resource_uid": "set-uid", "pod_uid":"pod-0", "deployment":cohort.allocation.deployment,
             "placement":removed.termination.placement, "host_pid":19, "application_pid":23,
@@ -977,8 +1486,8 @@ mod tests {
             PodProcesses::confirmed_removal(
                 &serde_json::from_value(pod).unwrap(),
                 &cohort,
-                &retired,
-                &removed,
+                &status,
+                &removed.termination,
             )
         };
         verify(pod.clone()).unwrap();

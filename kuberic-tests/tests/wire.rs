@@ -56,15 +56,48 @@ async fn no_command(link: &Link) {
 
 #[tokio::test]
 async fn recovery_waits_for_every_grant_then_every_lfum_confirmation() {
-    recovery_round("holder").await;
+    recovery_round(RecoveryCase::Stable).await;
 }
 
 #[tokio::test]
 async fn a_stale_holder_on_the_last_source_cannot_release_inventory() {
-    recovery_round("former").await;
+    recovery_round(RecoveryCase::StaleHolder).await;
 }
 
-async fn recovery_round(last_holder: &str) {
+#[tokio::test]
+async fn empty_replacement_needs_matching_voters_and_permission_for_its_first_add() {
+    recovery_round(RecoveryCase::EmptyReplacement).await;
+    recovery_round(RecoveryCase::ConflictingPrimary).await;
+}
+
+#[tokio::test]
+async fn pending_launch_requires_two_voter_uploads_then_fresh_node_up_before_add() {
+    recovery_round(RecoveryCase::PendingLaunch).await;
+    recovery_round(RecoveryCase::PendingNodeUp).await;
+}
+
+#[tokio::test]
+async fn lost_final_reply_requires_the_unattached_host_and_both_voter_confirmations() {
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        recovery_round(RecoveryCase::LostReply),
+    )
+    .await
+    .unwrap();
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum RecoveryCase {
+    Stable,
+    StaleHolder,
+    EmptyReplacement,
+    ConflictingPrimary,
+    PendingLaunch,
+    PendingNodeUp,
+    LostReply,
+}
+
+async fn recovery_round(case: RecoveryCase) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut config = support::config();
     let std::net::SocketAddr::V4(address) = listener.local_addr().unwrap() else {
@@ -75,13 +108,40 @@ async fn recovery_round(last_holder: &str) {
     let mut original = State::new(config.clone()).unwrap();
     support::bootstrap(&mut original, &config);
     let replies = support::serving(&mut original);
-    let committed = decode_do_reconfiguration_reply(&replies[3].1).unwrap().0;
+    let initial = decode_do_reconfiguration_reply(&replies[3].1).unwrap().0;
+    let repairing = matches!(
+        case,
+        RecoveryCase::EmptyReplacement
+            | RecoveryCase::ConflictingPrimary
+            | RecoveryCase::PendingLaunch
+            | RecoveryCase::PendingNodeUp
+            | RecoveryCase::LostReply
+    );
+    let committed = if repairing {
+        let exit = support::pair_termination(&config, &initial, 0);
+        original.confirm_pair_termination(exit.clone()).unwrap();
+        let remove = original.reconcile(Duration::ZERO).unwrap().pop().unwrap();
+        let reply = support::completion(&remove.message);
+        original.observe(remove.node, &reply).unwrap();
+        let voters = decode_do_reconfiguration_reply(&reply).unwrap().0;
+        original
+            .begin_pair_repair(exit, voters.unit.current.configuration)
+            .unwrap();
+        config.nodes[0] = original.status().pair_replacement.unwrap().replacement;
+        voters
+    } else {
+        initial
+    };
     let recovery = kuberic_fm::Recovery {
+        launch_pending: case == RecoveryCase::PendingLaunch,
+        node_up_pending: case == RecoveryCase::PendingNodeUp,
+        reserved_successor: None,
+        idle_retirement: None,
         expected: original.status().completed_configuration.unwrap(),
         names: (1..=3).map(|i| format!("node{i}")).collect(),
         removed: None,
         pending_removal: None,
-        pending_build: None,
+        pending_build: original.status().pair_replacement.map(Box::new),
         pending_admission: None,
     };
     config.fm.generation += 1;
@@ -91,6 +151,7 @@ async fn recovery_round(last_holder: &str) {
             .unwrap()
     };
     let (invalidate, invalidated) = oneshot::channel();
+    let (work, mut proposals) = tokio::sync::mpsc::channel(1);
     let (status, mut observed) = watch::channel(State::new(config.clone()).unwrap().status());
     let fm = tokio::spawn(kuberic_fm::run_controlled(
         config.clone(),
@@ -101,7 +162,7 @@ async fn recovery_round(last_holder: &str) {
         kuberic_fm::NativeControl {
             recovery: Some((recovery.clone(), scope("holder"))),
             pair_events: Some(tokio::sync::mpsc::channel(1).1),
-            work: tokio::sync::mpsc::channel(1).0,
+            work,
             notify: std::sync::Arc::new(|| Ok(())),
         },
         move |value| {
@@ -109,10 +170,25 @@ async fn recovery_round(last_holder: &str) {
             Ok(())
         },
     ));
-    let first = connect(&config, 0, 1).await;
-    let primary = connect(&config, 1, 1).await;
-    no_command(&first).await;
-    let peers = [first, primary, connect(&config, 2, 1).await];
+    let mut unattached = None;
+    if recovery.checks_attachment(&config.nodes[0]) {
+        let channel = scope("holder").connect(&config.nodes[0]).await.unwrap();
+        if case == RecoveryCase::LostReply {
+            unattached = Some(tokio::spawn(
+                channel.awaiting_reply(async { Ok(()) }, async { Ok(()) }),
+            ));
+        } else {
+            channel.attached(async { Ok(()) }).await.unwrap();
+        }
+    }
+    let needs_bootstrap = recovery.needs_bootstrap() || unattached.is_some();
+    let start = usize::from(needs_bootstrap);
+    let mut peers = Vec::new();
+    for index in start..2 {
+        peers.push(connect(&config, index, config.nodes[index].identity.instance).await);
+    }
+    no_command(&peers[0]).await;
+    peers.push(connect(&config, 2, 1).await);
     let generation = config.generation().unwrap();
     for peer in &peers {
         let incoming = peer.receive(wire::deadline()).await.unwrap().unwrap();
@@ -130,10 +206,21 @@ async fn recovery_round(last_holder: &str) {
             .await
             .unwrap();
     }
+    let last_holder = if case == RecoveryCase::StaleHolder {
+        "former"
+    } else {
+        "holder"
+    };
     let mut last = scope(last_holder).connect(&config.nodes[2]).await.unwrap();
-    let mut first = scope("holder").connect(&config.nodes[0]).await.unwrap();
+    let mut first = if needs_bootstrap {
+        None
+    } else {
+        Some(scope("holder").connect(&config.nodes[0]).await.unwrap())
+    };
     let mut primary = scope("holder").connect(&config.nodes[1]).await.unwrap();
-    first.inventory(async { Ok(()) }).await.unwrap();
+    if let Some(first) = &mut first {
+        first.inventory(async { Ok(()) }).await.unwrap();
+    }
     primary.inventory(async { Ok(()) }).await.unwrap();
     no_command(&peers[0]).await;
     last.inventory(async { Ok(()) }).await.unwrap();
@@ -154,12 +241,12 @@ async fn recovery_round(last_holder: &str) {
         }
         return;
     }
-    for (index, peer) in peers.iter().enumerate() {
+    for (index, peer) in (start..3).zip(&peers) {
         assert_eq!(
             decode_generation_update(&receive(peer).await).unwrap().1,
             generation
         );
-        let upload = LfumUpload {
+        let mut upload = LfumUpload {
             generation: generation.number.clone(),
             node: decode_node_up(&support::node_up(&config, index))
                 .unwrap()
@@ -183,6 +270,18 @@ async fn recovery_round(last_holder: &str) {
                 ..Default::default()
             }]),
         };
+        if repairing && index == 0 {
+            upload.any_replica_found = false;
+            upload.units.0.clear();
+        }
+        if case == RecoveryCase::ConflictingPrimary && index == 1 {
+            let mut idle = upload.units.0[0].replicas.0[0].clone();
+            idle.description.current_role = NativeReplicaRole::Idle;
+            idle.description.node = config.nodes[0].identity.native().unwrap();
+            idle.description.id = config.nodes[0].replica_id;
+            idle.description.instance = config.nodes[0].replica_instance;
+            upload.units.0[0].replicas.0.push(idle);
+        }
         assert_eq!(
             peer.lfum_upload(wire::LfumUploadRequest::new(&upload).unwrap())
                 .await
@@ -190,17 +289,89 @@ async fn recovery_round(last_holder: &str) {
             Some(generation.clone())
         );
     }
-    first.consumed(async { Ok(()) }).await.unwrap();
+    if let Some(first) = first {
+        first.consumed(async { Ok(()) }).await.unwrap();
+    }
     primary.consumed(async { Ok(()) }).await.unwrap();
-    no_command(&peers[1]).await;
+    no_command(&peers[1 - start]).await;
+    assert!(unattached.as_ref().is_none_or(|task| !task.is_finished()));
     last.consumed(async { Ok(()) }).await.unwrap();
-    let replay = receive(&peers[1]).await;
-    assert_eq!(
-        decode_do_reconfiguration(&replay).unwrap().0,
-        recovery.replay(&config, &committed.replicas.0).unwrap()
-    );
-    peers[1].send(replies[3].1.clone()).await.unwrap();
-    wait_status(&mut observed, |s| s.phase == Phase::Serving).await;
+    if let Some(task) = unattached {
+        task.await.unwrap().unwrap();
+    }
+    if case == RecoveryCase::ConflictingPrimary {
+        let error = tokio::time::timeout(Duration::from_secs(3), fm)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("unexpected repair inventories"),
+            "{error:#}"
+        );
+        assert!(proposals.try_recv().is_err());
+        for peer in peers {
+            peer.close().await.unwrap();
+        }
+        return;
+    }
+    if needs_bootstrap {
+        wait_status(&mut observed, |s| {
+            s.phase == Phase::Restoring && s.bootstrapped_nodes == 2
+        })
+        .await;
+        assert!(proposals.try_recv().is_err());
+        let fresh = connect(&config, 0, config.nodes[0].identity.instance).await;
+        let up = decode_node_up(&support::node_up(&config, 0)).unwrap();
+        let (ack, ()) = tokio::join!(fresh.node_up(&up), async {
+            let work = proposals.recv().await.unwrap();
+            assert!(work.proposal.is_replacement_node_up());
+            assert!(!work.proposal.completes_replacement_bootstrap());
+            work.accept().await.unwrap();
+        });
+        assert_eq!(ack.unwrap().1, generation);
+        no_command(&peers[0]).await;
+        let empty = ReplicaUp {
+            last: true,
+            ..Default::default()
+        };
+        fresh
+            .send(replica_up_message(&empty, Owner::Fm).unwrap())
+            .await
+            .unwrap();
+        let work = proposals.recv().await.unwrap();
+        assert!(work.proposal.completes_replacement_bootstrap());
+        no_command(&fresh).await;
+        work.accept().await.unwrap();
+        assert_eq!(
+            decode_replica_up_reply(&receive(&fresh).await).unwrap().0,
+            empty
+        );
+        peers.insert(0, fresh);
+    }
+    if repairing {
+        let work = tokio::time::timeout(Duration::from_secs(3), proposals.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(work.proposal.starts_repair_build());
+        assert_eq!(work.proposal.before(), &original.authority_projection());
+        assert_eq!(work.proposal.after(), work.proposal.before());
+        no_command(&peers[1]).await;
+        work.accept().await.unwrap();
+        let add = decode_add_replica(&receive(&peers[1]).await).unwrap().0;
+        assert_eq!(add.replica.id, config.nodes[0].replica_id);
+        assert_eq!(add.replica.state, NativeReplicaState::InBuild);
+        assert_eq!(add.unit, committed.unit);
+    } else {
+        let replay = receive(&peers[1]).await;
+        assert_eq!(
+            decode_do_reconfiguration(&replay).unwrap().0,
+            recovery.replay(&config, &committed.replicas.0).unwrap()
+        );
+        peers[1].send(replies[3].1.clone()).await.unwrap();
+        wait_status(&mut observed, |s| s.phase == Phase::Serving).await;
+    }
     invalidate.send("test complete".into()).unwrap();
     assert!(fm
         .await

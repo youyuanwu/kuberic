@@ -157,7 +157,18 @@ pub(super) fn prepare_replay(
         return Err("logical upload has not settled".into());
     }
     let control = owner.control();
-    let state = control.snapshot().committed.ok_or("missing replay state")?;
+    let snapshot = control.snapshot();
+    let Some(state) = snapshot.committed else {
+        return if !snapshot.fenced
+            && replay == Replay::Build
+            && recovery.first_build_target() == Some(&config.node)
+            && control.pending().drained
+        {
+            Ok(())
+        } else {
+            Err("missing replay state".into())
+        };
+    };
     let primary = config.node.identity.id == recovery.expected.primary_node_id;
     if primary != state.fm_primary
         || primary != (state.body.replica.current_role == NativeReplicaRole::Primary)
@@ -170,12 +181,36 @@ pub(super) fn prepare_replay(
             .as_ref()
             .ok_or("missing repair assignment")?;
         let target = pair.replacement.identity.native()?;
-        let remote = state.remote_idle(&target).ok_or("missing retained Idle")?;
+        let Some(remote) = state.remote_idle(&target) else {
+            // A first dispatch is possible only before Open. An existing
+            // RemoteIdle without a successful result must never take this path.
+            let retired = recovery
+                .idle_retirement
+                .as_ref()
+                .map(|idle| idle.request(state.body.unit.clone(), state.body.service.clone()))
+                .transpose()
+                .map_err(crate::err)?;
+            return if recovery
+                .build_peer()
+                .is_some_and(|peer| config.peers.contains(peer))
+                && state
+                    .configuration
+                    .as_ref()
+                    .is_some_and(|c| c.replicas.0.len() == 2)
+                && handover::unstarted_build(&state.remote_idles, &target, retired.as_ref())
+                && control.pending().drained
+            {
+                Ok(())
+            } else {
+                Err("unverified first build or prior Idle removal".into())
+            };
+        };
         let request = remote
             .fm_request
             .as_deref()
             .ok_or("missing retained build")?;
-        if !config.peers.contains(&pair.replacement)
+        if recovery.needs_bootstrap()
+            || !config.peers.contains(&pair.replacement)
             || request.unit != state.body.unit
             || request.service != state.body.service
             || request.replica.id != pair.replacement.replica_id
@@ -201,6 +236,53 @@ pub(super) fn prepare_replay(
             return Err("ambiguous logical recovery result".into());
         }
         match replay {
+            Replay::IdleRemoval => {
+                #[cfg(feature = "kind-faults")]
+                if reply.action().kind
+                    == fube_node::control::dispatch::ActionKind::RemoveReplicaReply
+                    && config
+                        .run_directory
+                        .join("kind-idle-removal.probe")
+                        .try_exists()
+                        .map_err(crate::err)?
+                {
+                    let held = reply.action();
+                    drop(replies);
+                    let idle = &recovery
+                        .retiring_idle()
+                        .ok_or("missing retirement")?
+                        .exit
+                        .placement;
+                    let Some(Binding::Closed(closed)) = peers
+                        .iter()
+                        .find(|p| p.placement == *idle)
+                        .map(|p| p.binding)
+                    else {
+                        return Err("missing closed Idle binding".into());
+                    };
+                    // Probe the native grant only. Never submit a retry or activate this route.
+                    let result = owner.authorize_replay_after_peer_exit(
+                        binding,
+                        held.id,
+                        closed,
+                        &control_placement(idle)?,
+                    );
+                    let retained = owner
+                        .control()
+                        .pending_fm_replies()
+                        .any(|r| r.action() == held);
+                    crate::emit(
+                        &mut std::io::stderr().lock(),
+                        &serde_json::json!({
+                            "event": "idle_removal_replay_probe", "error": result.err(),
+                            "fm_instance": config.fm.identity.instance, "operation": held.operation,
+                            "replica_id": idle.replica_id, "replica_instance": idle.replica_instance,
+                            "epoch": state.body.unit.current.configuration, "retained": retained,
+                        }),
+                    )?;
+                }
+                return Err("Idle removal replay requires a drained original FM route".into());
+            }
             Replay::Build => {
                 if !build.is_some_and(|body| reply.matches_add_replica(&body)) {
                     return Err("held build differs from the assigned Idle".into());

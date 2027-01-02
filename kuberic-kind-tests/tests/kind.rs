@@ -1,12 +1,18 @@
 #![cfg(target_os = "linux")]
 
-use kuberic_kind_tests::{host::Cluster, CatchupCut, ConfigurationCut, IdleCut, PeerCut, Scenario};
+use kuberic_kind_tests::{
+    host::Cluster, CatchupCut, ConfigurationCut, IdleCut, IdleRestart, PeerCut, Scenario,
+};
 
 fn retry_idle(cut: IdleCut) {
     let cluster = Cluster::from_env().unwrap();
     for promoted in [false, true] {
         cluster
-            .scenario(Scenario::RetryIdle { cut, promoted })
+            .scenario(Scenario::RetryIdle {
+                cut,
+                promoted,
+                restart: IdleRestart::None,
+            })
             .unwrap();
     }
 }
@@ -27,6 +33,285 @@ fn retry_failed_idle_with_queued_reply() {
 #[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
 fn retry_failed_idle_before_admission() {
     retry_idle(IdleCut::Ready);
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn healthy_fm_restart_after_failed_idle_readmission() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RetryIdle {
+            cut: IdleCut::Ready,
+            promoted: true,
+            restart: IdleRestart::Admitted,
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn before_idle_remove_fm_restart_after_ready_build() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RetryIdle {
+            cut: IdleCut::Ready,
+            promoted: true,
+            restart: IdleRestart::BeforeRemove,
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn before_idle_remove_fm_restart_after_queued_build() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RetryIdle {
+            cut: IdleCut::Queued,
+            promoted: false,
+            restart: IdleRestart::BeforeRemove,
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn idle_retirement_fm_restart_before_removal_commit() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RetryIdle {
+            cut: IdleCut::Ready,
+            promoted: true,
+            restart: IdleRestart::PendingRemoval,
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn idle_retirement_fm_restart_after_removal_commit() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RetryIdle {
+            cut: IdleCut::Queued,
+            promoted: false,
+            restart: IdleRestart::Removed,
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn idle_cleanup_fm_restart_during_pod_finalization() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RetryIdle {
+            cut: IdleCut::Ready,
+            promoted: true,
+            restart: IdleRestart::PodFinalizer,
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn idle_cleanup_fm_restart_before_config_map_deletion() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RetryIdle {
+            cut: IdleCut::Queued,
+            promoted: false,
+            restart: IdleRestart::ConfigMapDeletion,
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn idle_cleanup_fm_restart_before_vacancy_commit() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RetryIdle {
+            cut: IdleCut::Queued,
+            promoted: true,
+            restart: IdleRestart::PendingVacancy,
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn vacant_idle_fm_restart_before_creating_retry_resources() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RetryIdle {
+            cut: IdleCut::Ready,
+            promoted: false,
+            restart: IdleRestart::Vacated,
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn vacant_idle_fm_restart_after_reserving_retry_before_binding() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RetryIdle {
+            cut: IdleCut::Queued,
+            promoted: true,
+            restart: IdleRestart::Reserved,
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn lost_replica_up_reply_fm_restart_after_replacement_status_commit() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::LostReplicaUpReplyFmRestart)
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn lost_replica_up_reply_fm_restart_after_retry_status_commit() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RetryIdle {
+            cut: IdleCut::Ready,
+            promoted: true,
+            restart: IdleRestart::LostReplicaUpReply,
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn peer_connection_fm_restart_with_one_replacement_link() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::PeerConnectionFmRestart)
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn peer_connection_fm_restart_with_one_retry_link() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RetryIdle {
+            cut: IdleCut::Ready,
+            promoted: true,
+            restart: IdleRestart::PeerConnection,
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn replacement_bootstrap_fm_restart_before_node_up_ack() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::NodeUpFmRestart)
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn replacement_bootstrap_fm_restart_before_retry_replica_up_ack() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RetryIdle {
+            cut: IdleCut::Ready,
+            promoted: true,
+            restart: IdleRestart::ReplicaUp,
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn pending_launch_fm_restart_before_publishing_replacement_configuration() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::BeforeLaunchFmRestart)
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn pending_launch_fm_restart_after_publishing_retry_configuration() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RetryIdle {
+            cut: IdleCut::Queued,
+            promoted: true,
+            restart: IdleRestart::Launch,
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn first_retry_build_fm_restart_after_ready_idle_removal() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RetryIdle {
+            cut: IdleCut::Ready,
+            promoted: false,
+            restart: IdleRestart::FirstBuild,
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn first_retry_build_fm_restart_after_interrupted_copy_under_promoted_primary() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RetryIdle {
+            cut: IdleCut::Copy,
+            promoted: true,
+            restart: IdleRestart::FirstBuild,
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn retried_idle_fm_restart_replays_build_without_recopying() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RetryIdle {
+            cut: IdleCut::Ready,
+            promoted: false,
+            restart: IdleRestart::Build,
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn retried_idle_fm_restart_commits_admission_under_promoted_primary() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RetryIdle {
+            cut: IdleCut::Queued,
+            promoted: true,
+            restart: IdleRestart::Admission,
+        })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn healthy_fm_restart_after_two_primary_repairs() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::RepeatedRepairFmRestart)
+        .unwrap();
 }
 
 #[test]
@@ -105,6 +390,24 @@ fn logical_fm_replays_a_drained_build_without_superseding_a_reply() {
 #[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
 fn logical_fm_negotiates_during_copy_but_waits_for_the_original_result() {
     Cluster::from_env().unwrap().logical_during_copy().unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn first_build_fm_restart_after_secondary_removal() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::FirstBuildFmRestart { promoted: false })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn first_build_fm_restart_after_primary_failover() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::FirstBuildFmRestart { promoted: true })
+        .unwrap();
 }
 
 #[test]
@@ -228,6 +531,51 @@ fn removed_secondary_fm_restart_replays_two_survivors_before_replacement() {
     Cluster::from_env()
         .unwrap()
         .scenario(Scenario::RemovedSecondaryFmRestart)
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn voter_cleanup_fm_restart_during_secondary_pod_finalization() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::VoterFinalizerFmRestart)
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn voter_cleanup_fm_restart_before_primary_vacancy_commit() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::PendingVoterVacancyFmRestart)
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn voter_cleanup_fm_restart_after_secondary_vacancy_commit() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::VacatedVoterFmRestart)
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn reserved_replacement_fm_restart_after_secondary_removal() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::ReservedReplacementFmRestart { promoted: false })
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires an explicitly owned KinD cluster; run just kind-test"]
+fn reserved_replacement_fm_restart_after_primary_failover() {
+    Cluster::from_env()
+        .unwrap()
+        .scenario(Scenario::ReservedReplacementFmRestart { promoted: true })
         .unwrap();
 }
 

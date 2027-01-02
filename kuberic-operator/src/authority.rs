@@ -89,6 +89,24 @@ impl<'a> AuthorityView<'a> {
             "native work no longer matches committed C, intent or repair"
         );
         let mut next = self.status.clone();
+        if self.status.pending_node_up().is_some() && proposal.completes_replacement_bootstrap() {
+            let pair = proposal
+                .status()
+                .pair_replacement
+                .as_ref()
+                .context("missing bootstrap assignment")?;
+            ensure!(
+                self.status.phase == ControllerPhase::Restoring
+                    && proposal.before() == &self.projection
+                    && proposal.after() == &self.projection
+                    && proposal.status().bootstrapped_nodes == 3
+                    && config.nodes.contains(&pair.replacement),
+                "bootstrap changed the bound replacement or committed repair"
+            );
+            // Commit before allowing the empty inventory ACK. Past this point
+            // the Node may attach and can no longer repeat fresh bootstrap.
+            next.pair_retirement.as_mut().unwrap().node_up_pending = false;
+        }
         if proposal.before() == &self.projection && proposal.after() != &self.projection {
             next.native_authority
                 .as_mut()
@@ -108,6 +126,9 @@ impl<'a> AuthorityView<'a> {
                     .position(|node| *node == receipt.placement)
                     .context("foreign terminated placement")?;
                 next.pair_retirement = Some(Box::new(crate::PairRetirement {
+                    launch_pending: false,
+                    node_up_pending: false,
+                    cleanup_started: false,
                     container_id: None,
                     node_id: receipt.placement.identity.id.clone(),
                     predecessor: cohort.bindings[index].clone(),
@@ -187,6 +208,17 @@ impl<'a> AuthorityView<'a> {
                 next.service_endpoint = None;
             }
             next.reason = None;
+        }
+        // Reusing a committed reservation changes the live assignment, not the projection.
+        if proposal.replayed_idle().is_some()
+            || (self.status.phase == ControllerPhase::Recovering
+                && matches!(
+                    proposal.pair_event(),
+                    Some(kuberic_fm::PairEvent::Replace { .. })
+                ))
+        {
+            next.phase = ControllerPhase::Restoring;
+            next.service_endpoint = None;
         }
         if let Some(node) = proposal.deletion_receipt() {
             let teardown = next

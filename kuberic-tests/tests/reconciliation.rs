@@ -9,6 +9,21 @@ use kuberic_fm::{AcceptedIntent, Phase, State};
 
 use support::*;
 
+fn stable_recovery(state: &State) -> kuberic_fm::Recovery {
+    kuberic_fm::Recovery {
+        launch_pending: false,
+        node_up_pending: false,
+        reserved_successor: None,
+        idle_retirement: None,
+        pending_removal: None,
+        pending_build: None,
+        pending_admission: None,
+        removed: None,
+        expected: state.status().completed_configuration.unwrap(),
+        names: (1..=3).map(|i| format!("node{i}")).collect(),
+    }
+}
+
 #[test]
 fn healthy_replay_recovers_only_the_exact_original_admission() {
     let mut config = config();
@@ -25,14 +40,7 @@ fn healthy_replay_recovers_only_the_exact_original_admission() {
     let original = decode_do_reconfiguration(&admission.message).unwrap().0;
     let reply = completion(&admission.message);
     state.observe(admission.node, &reply).unwrap();
-    let recovery = kuberic_fm::Recovery {
-        pending_removal: None,
-        pending_build: None,
-        pending_admission: None,
-        removed: None,
-        expected: state.status().completed_configuration.unwrap(),
-        names: (1..=3).map(|i| format!("node{i}")).collect(),
-    };
+    let recovery = stable_recovery(&state);
     let mut members = decode_do_reconfiguration_reply(&reply)
         .unwrap()
         .0
@@ -58,6 +66,59 @@ fn healthy_replay_recovers_only_the_exact_original_admission() {
     let mut later = recovery;
     later.expected.configuration_epoch += 1;
     assert!(later.replay(&config, &members).is_err());
+}
+
+#[test]
+fn healthy_replay_tracks_the_latest_admission_across_repeated_pair_losses() {
+    let mut config = config();
+    config.schema_version = kuberic_fm::Lifetime::DisposablePair as u32;
+    let mut state = State::new(config.clone()).unwrap();
+    bootstrap(&mut state, &config);
+    let mut committed = decode_do_reconfiguration_reply(&serving(&mut state)[3].1)
+        .unwrap()
+        .0;
+    let inventory = replica_up_message(
+        &ReplicaUp {
+            last: true,
+            ..Default::default()
+        },
+        Owner::Fm,
+    )
+    .unwrap();
+    for victim in [2, 2, 1, 0, 2, 1] {
+        let receipt = pair_termination(&config, &committed, victim);
+        state.confirm_pair_termination(receipt.clone()).unwrap();
+        let removal = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
+        state
+            .observe(removal.node, &completion(&removal.message))
+            .unwrap();
+        let epoch = state.status().configuration_epoch.unwrap();
+        state.begin_pair_repair(receipt, epoch).unwrap();
+        config.nodes[victim] = state.status().pair_replacement.unwrap().replacement;
+        state.observe(victim, &node_up(&config, victim)).unwrap();
+        state.observe(victim, &inventory).unwrap();
+        let build = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
+        state
+            .observe(build.node, &completion(&build.message))
+            .unwrap();
+        let admission = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
+        let original = decode_do_reconfiguration(&admission.message).unwrap().0;
+        let pending = state.authority_projection();
+        let reply = completion(&admission.message);
+        state.observe(admission.node, &reply).unwrap();
+        let mut recovery = stable_recovery(&state);
+        assert!(recovery.replay(&config, &committed.replicas.0).is_err());
+        committed = decode_do_reconfiguration_reply(&reply).unwrap().0;
+        committed.replicas.0.reverse();
+        assert_eq!(
+            recovery.replay(&config, &committed.replicas.0).unwrap(),
+            original
+        );
+        if config.nodes.iter().any(|n| n.identity.instance > 2) {
+            recovery.pending_admission = Some(Box::new(pending));
+            assert!(recovery.validate(&config).is_err());
+        }
+    }
 }
 
 #[test]
@@ -106,14 +167,7 @@ fn healthy_replay_reproduces_first_pair_readmission_after_either_role_is_lost() 
         let original = decode_do_reconfiguration(&admission.message).unwrap().0;
         let reply = completion(&admission.message);
         state.observe(admission.node, &reply).unwrap();
-        let mut recovery = kuberic_fm::Recovery {
-            pending_removal: None,
-            pending_build: None,
-            pending_admission: None,
-            removed: None,
-            expected: state.status().completed_configuration.unwrap(),
-            names: (1..=3).map(|i| format!("node{i}")).collect(),
-        };
+        let mut recovery = stable_recovery(&state);
         let mut members = decode_do_reconfiguration_reply(&reply)
             .unwrap()
             .0
@@ -195,6 +249,10 @@ fn build_replay_matches_the_original_request_only_for_consistent_idle_views() {
         let pair = state.status().pair_replacement.unwrap();
         config.nodes[victim] = pair.replacement.clone();
         let recovery = kuberic_fm::Recovery {
+            launch_pending: false,
+            node_up_pending: false,
+            reserved_successor: None,
+            idle_retirement: None,
             pending_removal: None,
             pending_build: Some(Box::new(pair)),
             pending_admission: None,
@@ -272,6 +330,10 @@ fn removed_pair_replay_requires_the_committed_exit_and_both_survivors() {
             .unwrap();
         let removed = proposal.removed_pair();
         let recovery = kuberic_fm::Recovery {
+            launch_pending: false,
+            node_up_pending: false,
+            reserved_successor: None,
+            idle_retirement: None,
             pending_removal: None,
             pending_build: None,
             pending_admission: None,
@@ -295,6 +357,28 @@ fn removed_pair_replay_requires_the_committed_exit_and_both_survivors() {
         pending.pending_removal = Some(Box::new(loss.after().clone()));
         assert_eq!(loss.loss_replay(), recovery.removed.as_ref());
         assert_eq!(pending.replay(&config, &members).unwrap(), original);
+        let mut reserved = recovery.clone();
+        reserved.reserved_successor = Some(
+            kuberic_fm::next_replica_identity(
+                config
+                    .nodes
+                    .iter()
+                    .map(|n| (n.replica_id, n.replica_instance)),
+            )
+            .unwrap(),
+        );
+        assert_eq!(reserved.replay(&config, &members).unwrap(), original);
+        reserved
+            .pending_removal
+            .clone_from(&pending.pending_removal);
+        assert!(reserved.replay(&config, &members).is_err());
+        reserved.pending_removal = None;
+        reserved
+            .reserved_successor
+            .as_mut()
+            .unwrap()
+            .replica_instance += 1;
+        assert!(reserved.replay(&config, &members).is_err());
         for fault in 0..7 {
             let mut changed = pending.clone();
             let before = changed.pending_removal.as_mut().unwrap();
@@ -471,7 +555,7 @@ fn failed_idle_requires_exit_and_exact_primary_removal_before_one_new_assignment
             state.observe(removal.node, &survivors).unwrap();
             let survivors = decode_do_reconfiguration_reply(&survivors).unwrap().0;
             let epoch = survivors.unit.current.configuration;
-            state.begin_pair_repair(original, epoch).unwrap();
+            state.begin_pair_repair(original.clone(), epoch).unwrap();
             let inventory = replica_up_message(
                 &ReplicaUp {
                     last: true,
@@ -519,7 +603,49 @@ fn failed_idle_requires_exit_and_exact_primary_removal_before_one_new_assignment
             state.observe(build.node, &add).unwrap();
             let remove = state.reconcile(Duration::ZERO).unwrap().pop().unwrap();
             let request = decode_remove_replica(&remove.message).unwrap().0;
+            let mut recovery = stable_recovery(&state);
+            let retirement = kuberic_fm::IdleRetirement {
+                vacated: false,
+                assignment: state.status().pair_replacement.unwrap(),
+                exit: idle.clone(),
+                before: state.authority_projection(),
+            };
+            assert_eq!(
+                retirement
+                    .request(survivors.unit.clone(), config.service.native())
+                    .unwrap(),
+                request
+            );
+            recovery.idle_retirement = Some(Box::new(retirement));
+            recovery.validate(&config).unwrap();
+            assert!(recovery.replay(&config, &survivors.replicas.0).is_err());
+            let mut changed = recovery.clone();
+            changed
+                .idle_retirement
+                .as_mut()
+                .unwrap()
+                .exit
+                .placement
+                .identity
+                .instance += 1;
+            assert!(changed.validate(&config).is_err());
             let mut reply = decode_add_replica_reply(&add).unwrap().0;
+            let retirement = recovery.retiring_idle().unwrap();
+            let service = config.service.native();
+            assert!(retirement.unremoved_idle(&service, &reply.replica));
+            let mut stale = reply.replica.clone();
+            stale.node.instance -= 1;
+            assert!(!retirement.unremoved_idle(&service, &stale));
+            let mut wrong_endpoint = reply.replica.clone();
+            wrong_endpoint.replication_endpoint.clear();
+            assert!(!retirement.unremoved_idle(&service, &wrong_endpoint));
+            if cut == "ready" {
+                wrong_endpoint.replication_endpoint = "changed".into();
+                assert!(!retirement.unremoved_idle(&service, &wrong_endpoint));
+            }
+            let mut already_removed = retirement.clone();
+            already_removed.before.repair.as_mut().unwrap().idle_removed = Some(true);
+            assert!(!already_removed.unremoved_idle(&service, &reply.replica));
             assert_eq!(
                 request.replica,
                 if cut == "ready" {
@@ -571,6 +697,10 @@ fn failed_idle_requires_exit_and_exact_primary_removal_before_one_new_assignment
                 )
                 .is_err());
             state.accept_native_proposal(accepted, now).unwrap();
+            let history = recovery.idle_retirement.as_mut().unwrap();
+            history.before = state.authority_projection();
+            history.vacated = true;
+            recovery.validate(&config).unwrap();
             state.begin_pair_repair(idle.clone(), epoch).unwrap();
             let assignment = state.status().pair_replacement.unwrap();
             assert!(assignment
@@ -579,26 +709,89 @@ fn failed_idle_requires_exit_and_exact_primary_removal_before_one_new_assignment
             assignment
                 .validate_for(&config.deployment, &config.partition, true)
                 .unwrap();
+            recovery.idle_retirement.as_mut().unwrap().before = state.authority_projection();
+            // A.3 is reserved but the current binding and peer evidence still name A.2.
+            recovery.validate(&config).unwrap();
+            assert_eq!(recovery.exited(), Some(&idle));
+            let mut skipped = recovery.clone();
+            let reservation = skipped.idle_retirement.as_mut().unwrap();
+            reservation.vacated = false;
+            assert!(skipped.validate(&config).is_err());
+            let mut skipped = recovery.clone();
+            let reservation = skipped
+                .idle_retirement
+                .as_mut()
+                .unwrap()
+                .before
+                .repair
+                .as_mut()
+                .unwrap()
+                .successor
+                .as_mut()
+                .unwrap();
+            reservation.replica_id += 1;
+            reservation.replica_instance += 1;
+            assert!(skipped.validate(&config).is_err());
+            recovery.pending_build = Some(Box::new(assignment.clone()));
+            assert_eq!(recovery.removed_voter(), Some(&original));
+            assert_eq!(recovery.exited(), None);
             config.nodes[victim] = assignment.replacement;
             assert_eq!(config.nodes[victim].identity.instance, 3);
             assert!(config.nodes[victim].replica_id > idle.placement.replica_id);
             state.observe(victim, &node_up(&config, victim)).unwrap();
             state.observe(victim, &inventory).unwrap();
             let fresh = state.reconcile(now).unwrap().pop().unwrap();
+            let fresh_reply = completion(&fresh.message);
+            let mut views = vec![survivors.replicas.0.clone(); 3];
+            let mut ready = decode_add_replica_reply(&fresh_reply).unwrap().0.replica;
+            views[fresh.node].push(ready.clone());
+            ready.state = NativeReplicaState::InBuild;
+            views[victim] = vec![ready];
+            assert_eq!(
+                recovery.replay_build(&config, &views).unwrap(),
+                decode_add_replica(&fresh.message).unwrap().0
+            );
+            let mut stale = views.clone();
+            stale[victim][0].node = idle.placement.identity.native().unwrap();
+            assert!(recovery.replay_build(&config, &stale).is_err());
+            for fault in 0..4 {
+                let mut changed = recovery.clone();
+                let history = changed.idle_retirement.as_mut().unwrap();
+                match fault {
+                    0 => history.before.repair.as_mut().unwrap().idle_removed = Some(false),
+                    1 => history.exit.configuration_epoch += 1,
+                    2 => history.assignment.predecessor.placement.replica_instance += 1,
+                    _ => changed.idle_retirement = None,
+                }
+                assert!(changed.validate(&config).is_err(), "fault {fault}");
+            }
             state.observe(build.node, &result).unwrap();
             state.observe(build.node, &add).unwrap();
             assert!(state.clone().disconnected(victim).is_err());
             assert!(state.propose_admission().unwrap().is_none());
-            state
-                .observe(fresh.node, &completion(&fresh.message))
-                .unwrap();
+            state.observe(fresh.node, &fresh_reply).unwrap();
             let admission = state.reconcile(now).unwrap().pop().unwrap();
             assert_eq!(state.authority_projection().completed, before.completed);
-            state
-                .observe(admission.node, &completion(&admission.message))
-                .unwrap();
+            let pending = state.authority_projection();
+            recovery.pending_build = None;
+            recovery.pending_admission = Some(Box::new(pending.clone()));
+            recovery.idle_retirement.as_mut().unwrap().before = pending;
+            assert_eq!(recovery.removed_voter(), None);
+            let reply = completion(&admission.message);
+            state.observe(admission.node, &reply).unwrap();
             assert_eq!(state.phase(), Phase::Serving);
             assert_eq!(state.status().configuration_epoch, Some(epoch + 1));
+            let stable = stable_recovery(&state);
+            recovery.expected = stable.expected.clone();
+            let members = decode_do_reconfiguration_reply(&reply).unwrap().0.replicas;
+            assert_eq!(
+                recovery.replay(&config, &members.0).unwrap(),
+                decode_do_reconfiguration(&admission.message).unwrap().0
+            );
+            assert_eq!(
+                stable.replay(&config, &members.0).unwrap(),
+                recovery.replay(&config, &members.0).unwrap()
+            );
         }
     }
 }

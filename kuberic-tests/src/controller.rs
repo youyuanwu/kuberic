@@ -787,13 +787,36 @@ impl Fixture {
 
     pub async fn exit_pair(&self, node: usize) {
         let cohort = self.set().await.status.unwrap().cohort().unwrap();
-        *self.processes.exit.lock().await = Some(kuberic_operator::PairExit {
+        let exit = kuberic_operator::PairExit {
             pod_uid: cohort.bindings[node].pod_uid.clone(),
             placement: cohort.fm_config().unwrap().nodes[node].clone(),
             container_id: Some(format!("containerd://{}", cohort.bindings[node].pod_uid)),
             host_pid: 42,
             application_pid: 43,
+        };
+        let pods = Api::<Pod>::namespaced(self.client.clone(), NAMESPACE);
+        let name = &cohort.allocation.nodes[node].pod_name;
+        let mut pod = pods.get(name).await.unwrap();
+        let status = pod.status.as_mut().unwrap();
+        status.phase = Some("Failed".into());
+        status.container_statuses.as_mut().unwrap()[0].state = Some(ContainerState {
+            terminated: Some(ContainerStateTerminated {
+                container_id: exit.container_id.clone(),
+                finished_at: Some(serde_json::from_str("\"2026-01-01T00:00:00Z\"").unwrap()),
+                exit_code: 1,
+                message: Some(serde_json::json!({
+                    "resource_uid": cohort.allocation.resource_uid, "deployment": cohort.allocation.deployment,
+                    "pod_uid": exit.pod_uid, "placement": exit.placement,
+                    "host_pid": exit.host_pid, "application_pid": exit.application_pid
+                }).to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
         });
+        pods.replace_status(name, &PostParams::default(), &pod)
+            .await
+            .unwrap();
+        *self.processes.exit.lock().await = Some(exit);
     }
 
     pub async fn propose_exit(&self, node: usize) {

@@ -124,6 +124,67 @@ fault cycles. The two repaired cases first crash a Primary or Secondary
 application and wait for a replacement at a new IP. They restart the
 operator, then crash the current Primary's RA host and require a second
 repair. In the Secondary case the rebuilt member must become Primary.
+`healthy_fm_restart_after_failed_idle_readmission` waits for A.3 admission
+under a promoted Primary, restarts the operator, then forces A.3 to take
+over. `healthy_fm_restart_after_two_primary_repairs` waits for both repairs
+before restarting, with an earlier replacement now serving as Primary.
+
+## Restart during Idle retirement
+
+### Unsent removal reply (negative probe)
+
+Use a fresh dedicated cluster with the environment from [Run](#run).
+This probe is separate from `just kind-test`: a blocked set retains its
+finalizers, so the namespace remains for inspection until cluster deletion.
+
+```sh
+just create-kind-cluster
+cargo test --locked -p kuberic-kind-tests --test idle_removal -- --ignored --nocapture
+just delete-kind-cluster
+```
+
+Kill A.2 before admission, either with its Add result waiting at the
+original FM or after the promoted Primary's Ready build was accepted.
+Hold the Primary's `local-idle-removal` callback for that replica ID.
+Restart the operator and finish the callback only after the Primary's
+original FM route disconnects.
+Require the [native replay refusal](../docs/replica-manager/failed-idle-retirement.md#remaining-fube-boundary),
+the unsent reply still queued, unchanged voters and pending removal,
+disabled routing and no A.3. A timeout alone does not pass this probe.
+
+### Recoverable retirement boundaries
+
+`before_idle_remove_fm_restart` holds the original operator after the
+retirement commit but before dispatch. The host verifies a successful
+Ready build, a drained FM route and no removal on the Primary. Test both
+an Add reply queued at the original FM and one it already accepted.
+
+`idle_retirement_fm_restart` exercises two restart points. After promotion,
+reject the status write accepting removal of a Ready Idle. With the original
+Primary, lose the Idle while its build reply is queued, then withhold Pod
+deletion after native removal commits. Both cases restart the operator with
+the failed Pod retained, require the same two survivor processes, admit A.3
+and then promote it after another Primary failure.
+
+`idle_cleanup_fm_restart` waits for committed cleanup intent and rejects
+the first operator's Pod finalizer release, ConfigMap deletion or vacancy
+status write. The successor must recover with a terminating Pod, only the
+ConfigMap, or neither resource, respectively.
+
+`vacant_idle_fm_restart` blocks either creation of A.3's ConfigMap after
+committed cleanup or publication of its binding after allocation. Recovery
+must preserve both voters and any staged Pod UID, ConfigMap UID and replica
+identity. The failed A.2 Pod is no longer available in either case.
+
+`first_retry_build_fm_restart` stops the operator after A.3 completes
+NodeUp but before its first Add. Exercise a Ready A.2 under the original
+Primary and an interrupted A.2 copy under a promoted Primary. Require one
+fresh A.3 build and admission on the same binding.
+
+`retried_idle_fm_restart` interrupts the next stage with A.3 bound. With the
+original Primary, withhold the admission intent after copy. With a promoted
+Primary, withhold the three-voter status write after native admission.
+Both cases keep A.3 and both survivors across the restart and then promote A.3.
 
 ## Restart with two survivors
 
@@ -136,6 +197,16 @@ operator and restores the normal Role. The driver checks the retirement,
 two-member configuration, successor term and single admission epoch. The
 host compares survivor PIDs, runtime roots, roles and endpoints. A subsequent
 Primary host crash must promote the rebuilt member without losing writes.
+
+`voter_cleanup_fm_restart` leaves deletion enabled. Namespace-scoped
+admission policies hold the failed Secondary's Pod finalizer, the failed
+Primary's vacancy write, or creation of the new Secondary's ConfigMap
+after vacancy. The same two survivors must complete replay before repair.
+
+`reserved_replacement_fm_restart` rejects the first operator's A.2 binding
+write after Secondary removal or Primary failover. The driver checks the
+staged Pod and ConfigMap before restart and requires the same UIDs and
+reserved replica identity at admission.
 
 ## Restart during the Secondary removal status commit
 
@@ -160,6 +231,32 @@ progress samples and `GetLSN` counts across restart and repair. A second
 Primary crash must promote the rebuilt member and preserve writes.
 
 ## Logical FM recovery
+
+`pending_launch_fm_restart` blocks publication of A.2's ConfigMap or the
+release of A.3 after its ConfigMap is immutable. The two survivors must
+recover before the bound Node bootstraps under the new FM. Require the
+same binding, one build, admission and subsequent promotion.
+
+`peer_connection_fm_restart` holds the second voter's peer listener while
+A.2 or A.3 connects to the first voter. Release it on local FM loss,
+before waiting for the new owner. Require the same binding, both voter processes, one
+build and subsequent promotion.
+
+`replacement_bootstrap_fm_restart` holds A.2's NodeUp before acknowledgment
+or A.3's final empty ReplicaUp before acceptance. Both survivors must have
+two peer links before FM loss. The replacement must register under the
+new owner on its existing binding, build once and later take over as Primary.
+
+`lost_replica_up_reply_fm_restart` holds the final empty ReplicaUp reply
+**after** its status commit on A.2 or A.3. Both voters must stay live and
+the same replacement must register and build once without restoring the
+cleared checkpoint.
+
+`first_build_fm_restart` holds the first repair `AddReplica` before
+dispatch, after A.2 has connected to both voters and bootstrapped with
+an empty RA. Under both the original and promoted Primary, require one
+new build callback, one written reply, no supersession and admission of
+that same bound replacement before a subsequent failover.
 
 Use the isolated cluster above and run:
 

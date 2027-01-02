@@ -10,6 +10,7 @@ use crate::{
 pub(crate) enum NativeDecision {
     ReplayedAdmission,
     ReplayedRemoval(Box<crate::RemovedPair>),
+    ReplayedIdle(Box<crate::PairTermination>),
     Pair(crate::PairEvent, Option<Box<crate::RemovedPair>>),
     Operation(Box<OperationProposal>),
     Observation(ObservationProposal),
@@ -43,6 +44,13 @@ impl PartialEq for NativeProposal {
 impl Eq for NativeProposal {}
 
 impl NativeProposal {
+    pub fn replayed_idle(&self) -> Option<&crate::PairTermination> {
+        match &self.decision {
+            NativeDecision::ReplayedIdle(exit) => Some(exit),
+            _ => None,
+        }
+    }
+
     pub fn is_replayed_admission(&self) -> bool {
         matches!(self.decision, NativeDecision::ReplayedAdmission)
     }

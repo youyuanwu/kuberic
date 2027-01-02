@@ -106,9 +106,9 @@ held result without the terminated Node's links. See [logical KinD journeys](../
 ### Healthy admitted membership
 
 The [opt-in implementation](../../kuberic-operator/README.md#healthy-fm-restart)
-accepts the original fully admitted schema 2 configuration or the first
-completed pair repair. The parent must have three exact bindings and the
-corresponding completed epoch, with no T, outstanding repair,
+accepts the original fully admitted schema 2 configuration or a stable
+configuration after one or more pair repairs. The parent must have three
+exact bindings and the corresponding completed epoch, with no T, outstanding repair,
 switchover, teardown or requested role change. The [claim](../../kuberic-operator/src/reconciler.rs)
 re-reads the parent and changes the holder, instance and generation together
 without changing C. `configuring` covers the child writer barriers; only
@@ -133,13 +133,19 @@ after the Service is disabled and discovery points to the successor does
    exact successful reply matching C restores FM membership and permits
    publication. No fresh bootstrap or new replica epoch is used.
 
-For the first repair, exactly one Node instance advances to 2 with the
-next replica identity from the original allocation. Secondary loss advances
-the configuration epoch by two. Primary loss advances it by `0x1_0000_0001` for
-the first candidate, then by one for admission. A redirected candidate or
-another replacement is outside this cut. Survivors must have observed the
-peer update before handover; a completed failover may remain in RA history
-only behind the current completed admission.
+Every new binding increments its slot's Node instance and consumes the
+next global replica ID, including an Idle that never became a voter.
+The latest admitted replacement therefore has the highest ID. Its ID must
+equal the original maximum plus the sum of all Node instance increments.
+Earlier replacements replay as ordinary voters, even when one is now Primary.
+
+Each removal and admission advances the epoch's low word once. Primary loss
+also advances the high word once for the first candidate. An A.2 retirement
+and A.3 rebuild consume an extra identity but no extra epoch. Takeover requires
+the final admission commit, not just a Ready Idle. Candidate redirection is
+outside this cut. Survivors must have observed the peer updates before
+handover; a completed failover may remain in RA history only behind the
+current completed admission.
 
 LFUM omits LSNs. New disposable-pair repair requests order the Primary,
 surviving Secondary and built Idle as P/P, S/S, I/S and omit historical
@@ -153,17 +159,20 @@ The [role-specific opt-ins](../../kuberic-operator/README.md#restart-after-pair-
 cover **one** failed pair from the initial configuration. The parent must
 already contain the two-member C, the exact predecessor at `0x1_0000_0002`
 and its [retirement record](authority.md#pair-authority-records). No pending
-T, vacated slot, successor allocation, handoff or deletion is allowed.
+T, successor binding, handoff or set deletion is allowed.
 
 | Failed role | Required C | Replayed roles in initial admission order |
 |---|---|---|
 | Secondary | `0x1_0000_0003`, original Primary | P/P, S/S for the survivor, S/None for the failed Secondary |
 | Primary | `0x2_0000_0003`, first nominated survivor | P/None, S/P, S/S |
 
-1. Before the owner CAS and again before FM launch, check the retained
-   failed Pod, container ID, kubelet termination and supervisor report.
-   The successor inherits the old owner's committed observation of the
-   running container ID, not a presumption that a missing process is dead.
+1. Before the owner CAS and again before FM launch, check the original
+   container ID, kubelet termination and supervisor report against any
+   retained failed Pod. A deleting or absent Pod requires committed
+   `pairRetirement.cleanupStarted` and the original removal receipt.
+   The immutable ConfigMap cannot disappear before the Pod. After
+   `vacated`, require the predecessor ConfigMap absent and any staged
+   resources to identify the predecessor UID with no launch configuration.
 2. Fence the children and negotiate the new generation with exactly the
    two survivors. Each requires the other peer live and the removed peer
    disconnected and marked Dropped in its completed request. Reject a
@@ -172,9 +181,14 @@ T, vacated slot, successor allocation, handoff or deletion is allowed.
    endpoints. The current Primary checks the full request against its
    retained intent. Its native duplicate reply must match both inventories,
    including the two active replicas, roles, endpoints and committed epoch.
-4. Restore `Degraded`, not `Serving`. Keep the removed slot closed until
-   normal replacement allocation. After binding, the committed Primary
-   may serve with the surviving quorum during copy. Only final admission
+4. Restore `Degraded`, not `Serving`. If `repair.successor` is already
+   reserved, require committed vacancy, the next replica ID and instance,
+   a staged Pod with its UID label and IP, and an empty ConfigMap. Preserve
+   that reservation through replay. Do not create missing resources or
+   include the unbound Pod in either inventory. Otherwise resume cleanup
+   and normal allocation.
+5. Bind the exact replacement before launch. The committed Primary may
+   then serve with the surviving quorum during copy. Only final admission
    advances C again, by one.
 
 **Primary failover is not an admission replay.** Both RAs must retain a
@@ -323,17 +337,128 @@ The [KinD cases](../../kuberic-kind-tests/README.md#retry-a-failed-idle)
 keep the original FM owner and interrupt repair before `admitRepair`.
 
 **Automatic retry.** Physical exit does not prove that the Primary retired
-its remote Idle. The [original logical FM](failed-idle-retirement.md)
-must accept native removal and separately authorize A.3.
+its remote Idle. The [logical FM](failed-idle-retirement.md)
+must accept native removal and separately authorize A.3. A successor can
+[start or replay removal](failed-idle-retirement.md#fm-restart-during-retirement)
+while A.2 is retained. Only completed removal can be replayed during
+checkpointed cleanup or after vacancy commits, before A.3 is bound.
 Neither A.2's loss nor A.3's build changes the two voters or their epoch.
+
+### Bound replacement waiting for launch
+
+For a deployed repair, the binding commit sets `pairRetirement.launchPending`
+for A.2 or A.3. Publishing `node.json` does not release the binding. The
+replacement waits before dialing, and both survivors keep the previous peer
+placement until the operator clears the checkpoint.
+
+The [build opt-in](../../kuberic-operator/README.md#restart-after-copy-before-admission)
+allows takeover with either the empty bound ConfigMap or its exact immutable
+launch configuration. Check both resource UIDs, the Pod IP, predecessor
+annotations and disabled routing. Only the two voters negotiate. They must
+agree on the removal epoch and keep the old peer disconnected; the Primary
+must also prove A.2's removal before an A.3 launch.
+
+Restore the assignment without marking the target bootstrapped. Once the
+FM and immutable map match the binding, clear `launchPending` by parent
+compare-and-swap. The survivors can now rebind, and the same Pod must
+complete fresh NodeUp and empty ReplicaUp under the current generation
+before the first Add. A missing connection alone never permits another
+bootstrap or allocation.
+
+### Interrupted replacement registration
+
+Launch release atomically switches `pairRetirement.launchPending` to
+`nodeUpPending`. This second checkpoint ends when the FM accepts the
+bound replacement's final empty ReplicaUp by parent compare-and-swap,
+**before** sending its reply. NodeUpAck alone cannot clear the checkpoint.
+
+If the FM fails while the replacement is connecting to the voters, keep
+each live link and finish the missing connection within the original
+startup deadline. A voter that missed launch release must verify the
+exact predecessor, unchanged survivor and replacement binding before
+rebinding. An interrupted registration can continue under the fenced
+`Recovering` owner only for the same pending assignment. Both voters must
+have live replacement links before they confirm inventory. The replacement
+rereads the parent after connecting and waits for `Restoring` before its
+first FM dial. It never votes or starts an RA while waiting.
+
+If the original FM transport fails during `bootstrap_fresh`, the replacement
+has not created an RA or started the application. The [build opt-in](../../kuberic-operator/README.md#restart-after-copy-before-admission)
+allows one retry within the original startup deadline. While
+`nodeUpPending` is still set:
+
+1. Keep the same replacement Pod and both live peer links. Only the voters
+   negotiate the successor generation. They must retain the replacement
+   placement, agree on membership and prove the build has not started.
+   For A.3 the Primary also checks the completed removal of A.2.
+2. The operator returns to `Restoring` with disabled routing and the
+   checkpoint still set. The replacement checks the exact successor,
+   unchanged bindings and retirement, then rereads the parent, joins the
+   failed FM transport and replaces only that target.
+3. Repeat fresh NodeUp and empty ReplicaUp on the new FM link. Apply only
+   the new generation's acknowledgments. A separate FM decision still
+   authorizes the first Add.
+
+### Final ReplicaUp reply lost after commit
+
+The status commit permits sending the reply but does not prove the
+replacement received it. For a bound build with both startup checkpoints
+clear, the FM challenges the replacement on the [readiness channel](fm-handover.md#recovery-barrier)
+before proposing a generation. The host checks the current parent and
+answers with the exact recovery grant and its local attachment state.
+
+- An attached Node must negotiate and upload its own LFUM, even when it
+  has no replica yet. It never repeats fresh registration.
+- Only the original host still inside `bootstrap_fresh`, after transport
+  loss and before RA creation, can report that it is awaiting the reply.
+  It joins the failed FM link and retains both peer connections. The FM
+  requires both voters' inventories, confirmation of the unstarted build,
+  and a second successful parent check on the same channel before releasing
+  the replacement to repeat NodeUp and empty ReplicaUp. The committed
+  checkpoint stays clear throughout.
+
+No response, a stale grant, conflicting Idle evidence or a missing peer
+does not authorize a retry. This exchange does not extend the original
+startup deadline or apply to initial cluster bootstrap.
+
+### Before the first build
+
+After A.2 or A.3 binds and finishes fresh NodeUp, all three live Nodes can change
+FM generation before the first `AddReplica`. The [build opt-in](../../kuberic-operator/README.md#restart-after-copy-before-admission)
+requires the same assignment, two committed voters and no admission intent.
+
+1. Both voters retain the completed removal or promotion of A.1 and live
+   links to the bound replacement. Their inventories must agree on exactly
+   the two voters at the removal epoch. The Primary must have no undelivered
+   FM result and no remote Idle record for the new Node instance.
+2. For A.2, the Primary must have no remote Idle for that Node ID. For
+   A.3, require exactly one: A.2 with its original Add, successful Open,
+   and matching completed removal. Verify the Dropped endpoint against
+   Open even when the original FM requested removal with an empty endpoint.
+   A.2's removal must also be committed and its resources vacated. Do not
+   send another Remove on the A.3 binding.
+3. Only the bound replacement may report no local entity. Require an unfenced,
+   bootstrapped Node and a correlated LFUM with `anyReplicaFound` false
+   and no units. Freeze that empty snapshot through the same inventory and
+   consumption barrier as the two voters. A missing Node is not an empty vote.
+4. Restore the assignment without a build result. The normal native
+   proposal barrier must approve the first `AddReplica`. Only its matching
+   successful reply permits a separate admission intent.
+
+An opened Idle is not empty. An unattached Pod cannot vote here. Routing
+for A.3 remains disabled until admission commits.
 
 ### Completed build before admission
 
 The [build opt-in](../../kuberic-operator/README.md#restart-after-copy-before-admission)
-covers the first bound replacement when C contains two voters and there is
-no `admitRepair` intent yet. Losing the FM loses any in-memory build reply.
+covers the first bound replacement or its verified retry when C contains
+two voters and there is no `admitRepair` intent yet. Losing the FM loses
+any in-memory build reply.
 The parent retains the predecessor, removal epoch and exact successor, not
-the reply or an RA snapshot.
+the reply or an RA snapshot. For A.3, verify both A.1 to A.2 and A.2 to
+A.3 assignments, committed A.2 removal and cleanup. The survivors retain
+the voter removal of A.1 but their live peer is A.3. A.2 is neither a
+participant nor an absent voter. Never replay its removal after rebind.
 
 1. Withdraw routing and negotiate a new generation on all three current
    Nodes. The [controlled owner](../../fube/crates/libs/fube-node/src/control/controlled.rs)
@@ -353,8 +478,9 @@ the reply or an RA snapshot.
 4. Require the exact successful `AddReplicaReply` matching both Idle views.
    Restore the completed build, not a third vote. The normal reconciler must
    commit `admitRepair` before dispatching admission at C's next epoch.
-   The surviving Primary can serve during normal repair; only the final
-   native result and status CAS admit the replacement.
+   The surviving Primary can serve during normal repair, but A.3 recovery
+   keeps routing disabled until admission. Only the final native result
+   and status CAS admit the replacement.
 
 ### Copy in progress at FM disconnect
 
@@ -379,6 +505,8 @@ handles the gap between successful native repair admission and the parent
 CAS. C still lists two members. T is `admitRepair` at C's next same-Primary
 epoch. The retired slot is vacated and its exact allocated successor is
 already bound. The new owner must not infer that T ran from the binding.
+If this is the retry, keep both retirement records until A.3 admission
+commits. Do not allocate another replica or rerun copy.
 
 1. Claim the successor term without changing C, T, the predecessor or the
    allocation. Disable routing and fence the current children. All three

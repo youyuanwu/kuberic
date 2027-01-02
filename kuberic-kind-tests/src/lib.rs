@@ -102,17 +102,50 @@ impl ConfigurationCut {
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdleRestart {
+    None,
+    BeforeRemove,
+    UnsentRemoval,
+    PendingRemoval,
+    Removed,
+    PodFinalizer,
+    ConfigMapDeletion,
+    PendingVacancy,
+    Vacated,
+    Reserved,
+    Launch,
+    PeerConnection,
+    ReplicaUp,
+    LostReplicaUpReply,
+    FirstBuild,
+    Build,
+    Admission,
+    Admitted,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scenario {
     Bootstrap,
     NodeAuthority,
     DeleteDuringBootstrap,
     StaggeredShutdown,
     DisposablePairs,
-    RetryIdle { cut: IdleCut, promoted: bool },
+    RetryIdle {
+        cut: IdleCut,
+        promoted: bool,
+        restart: IdleRestart,
+    },
     HealthyFmRestart,
     RepairedFmRestart,
     SecondaryRepairedFmRestart,
+    RepeatedRepairFmRestart,
     RemovedSecondaryFmRestart,
+    VoterFinalizerFmRestart,
+    PendingVoterVacancyFmRestart,
+    VacatedVoterFmRestart,
+    ReservedReplacementFmRestart {
+        promoted: bool,
+    },
     PendingRemovalFmRestart,
     PendingPromotionFmRestart,
     ActivePromotionFmRestart,
@@ -120,6 +153,13 @@ pub enum Scenario {
     PeerPromotionFmRestart(PeerCut),
     RemovedPrimaryFmRestart,
     BuildFmRestart,
+    BeforeLaunchFmRestart,
+    PeerConnectionFmRestart,
+    NodeUpFmRestart,
+    LostReplicaUpReplyFmRestart,
+    FirstBuildFmRestart {
+        promoted: bool,
+    },
     LostBuildReplyFmRestart,
     LostConfigurationReply(ConfigurationCut),
     ActivationFmRestart,
@@ -129,18 +169,121 @@ pub enum Scenario {
 }
 
 impl Scenario {
+    fn retirement_restart(self) -> Option<IdleRestart> {
+        match self {
+            Self::RetryIdle {
+                restart:
+                    cut @ (IdleRestart::BeforeRemove
+                    | IdleRestart::UnsentRemoval
+                    | IdleRestart::PendingRemoval
+                    | IdleRestart::Removed
+                    | IdleRestart::PodFinalizer
+                    | IdleRestart::ConfigMapDeletion
+                    | IdleRestart::PendingVacancy
+                    | IdleRestart::Vacated
+                    | IdleRestart::Reserved),
+                ..
+            } => Some(cut),
+            _ => None,
+        }
+    }
+
     fn restarts_fm(self) -> bool {
         self == Self::HealthyFmRestart
             || self.activation_slots().is_some()
             || self.holds_repair_commit()
+            || self.first_build()
+            || self.needs_bootstrap()
             || self == Self::LostBuildReplyFmRestart
             || self.lost_configuration().is_some()
             || self.removed_slot().is_some()
-            || self.restart_after_repair()
+            || self.repairs_before_restart() > 0
+            || self.retirement_restart().is_some()
     }
 
-    fn replays_build(self) -> bool {
-        matches!(self, Self::BuildFmRestart | Self::LostBuildReplyFmRestart)
+    fn first_build(self) -> bool {
+        matches!(
+            self,
+            Self::FirstBuildFmRestart { .. }
+                | Self::RetryIdle {
+                    restart: IdleRestart::FirstBuild,
+                    ..
+                }
+        )
+    }
+
+    fn pending_launch(self) -> bool {
+        matches!(
+            self,
+            Self::BeforeLaunchFmRestart
+                | Self::RetryIdle {
+                    restart: IdleRestart::Launch,
+                    ..
+                }
+        )
+    }
+
+    fn bootstrap_cut(self) -> Option<&'static str> {
+        match self {
+            Self::NodeUpFmRestart => Some("node-up"),
+            Self::LostReplicaUpReplyFmRestart => Some("lost-reply"),
+            Self::RetryIdle {
+                restart: IdleRestart::LostReplicaUpReply,
+                ..
+            } => Some("lost-retry-reply"),
+            Self::RetryIdle {
+                restart: IdleRestart::ReplicaUp,
+                ..
+            } => Some("replica-up"),
+            _ => None,
+        }
+    }
+
+    fn held_peer_instance(self) -> Option<u64> {
+        match self {
+            Self::PeerConnectionFmRestart => Some(2),
+            Self::RetryIdle {
+                restart: IdleRestart::PeerConnection,
+                ..
+            } => Some(3),
+            _ => None,
+        }
+    }
+
+    fn node_up_pending(self) -> bool {
+        self.held_peer_instance().is_some()
+            || matches!(self.bootstrap_cut(), Some("node-up" | "replica-up"))
+    }
+
+    fn needs_bootstrap(self) -> bool {
+        self.pending_launch()
+            || self.held_peer_instance().is_some()
+            || self.bootstrap_cut().is_some()
+    }
+
+    fn recovers_build(self) -> bool {
+        self.needs_bootstrap()
+            || self.first_build()
+            || matches!(
+                self,
+                Self::BuildFmRestart
+                    | Self::LostBuildReplyFmRestart
+                    | Self::RetryIdle {
+                        restart: IdleRestart::Build,
+                        ..
+                    }
+            )
+    }
+
+    fn replays_admission(self) -> bool {
+        matches!(
+            self,
+            Self::AdmissionFmRestart
+                | Self::RetryIdle {
+                    restart: IdleRestart::Admission,
+                    ..
+                }
+        )
     }
 
     fn lost_configuration(self) -> Option<ConfigurationCut> {
@@ -151,12 +294,41 @@ impl Scenario {
     }
 
     fn holds_repair_commit(self) -> bool {
+        self.replays_admission()
+            || self.pending_launch()
+            || self.voter_cleanup()
+            || self.retirement_restart().is_some_and(|cut| {
+                !matches!(
+                    cut,
+                    IdleRestart::Removed | IdleRestart::BeforeRemove | IdleRestart::UnsentRemoval
+                )
+            })
+            || matches!(
+                self,
+                Self::PendingRemovalFmRestart
+                    | Self::RetryIdle {
+                        restart: IdleRestart::Build,
+                        ..
+                    }
+                    | Self::PendingPromotionFmRestart
+                    | Self::BuildFmRestart
+            )
+    }
+
+    fn voter_cleanup(self) -> bool {
         matches!(
             self,
-            Self::PendingRemovalFmRestart
-                | Self::PendingPromotionFmRestart
-                | Self::BuildFmRestart
-                | Self::AdmissionFmRestart
+            Self::VoterFinalizerFmRestart
+                | Self::PendingVoterVacancyFmRestart
+                | Self::VacatedVoterFmRestart
+                | Self::ReservedReplacementFmRestart { .. }
+        )
+    }
+
+    fn retains_voter_pod(self) -> bool {
+        matches!(
+            self,
+            Self::RemovedPrimaryFmRestart | Self::RemovedSecondaryFmRestart
         )
     }
 
@@ -199,8 +371,13 @@ impl Scenario {
     fn removed_slot(self) -> Option<usize> {
         match self {
             Self::LostConfigurationReply(cut) if !cut.admission() => Some(1 - cut.primary()),
-            Self::RemovedSecondaryFmRestart | Self::PendingRemovalFmRestart => Some(0),
+            Self::ReservedReplacementFmRestart { promoted } => Some(usize::from(promoted)),
+            Self::RemovedSecondaryFmRestart
+            | Self::PendingRemovalFmRestart
+            | Self::VoterFinalizerFmRestart
+            | Self::VacatedVoterFmRestart => Some(0),
             Self::RemovedPrimaryFmRestart
+            | Self::PendingVoterVacancyFmRestart
             | Self::PendingPromotionFmRestart
             | Self::ActivePromotionFmRestart
             | Self::CatchupFmRestart(_)
@@ -215,22 +392,36 @@ impl Scenario {
             || matches!(
                 self,
                 Self::SecondaryRepairedFmRestart
+                    | Self::BeforeLaunchFmRestart
+                    | Self::PeerConnectionFmRestart
+                    | Self::NodeUpFmRestart
+                    | Self::LostReplicaUpReplyFmRestart
+                    | Self::FirstBuildFmRestart { promoted: false }
+                    | Self::ReservedReplacementFmRestart { promoted: false }
                     | Self::RetryIdle {
                         promoted: false,
                         ..
                     }
                     | Self::RemovedSecondaryFmRestart
+                    | Self::VoterFinalizerFmRestart
+                    | Self::VacatedVoterFmRestart
                     | Self::PendingRemovalFmRestart
                     | Self::LostBuildReplyFmRestart
                     | Self::ActivationFmRestart
             )
     }
 
-    fn restart_after_repair(self) -> bool {
-        matches!(
-            self,
-            Self::RepairedFmRestart | Self::SecondaryRepairedFmRestart
-        )
+    fn repairs_before_restart(self) -> usize {
+        match self {
+            Self::RepairedFmRestart
+            | Self::SecondaryRepairedFmRestart
+            | Self::RetryIdle {
+                restart: IdleRestart::Admitted,
+                ..
+            } => 1,
+            Self::RepeatedRepairFmRestart => 2,
+            _ => 0,
+        }
     }
 
     fn repairs_pair(self) -> bool {
@@ -244,11 +435,89 @@ impl Scenario {
             Self::DeleteDuringBootstrap => "delete-during-bootstrap",
             Self::StaggeredShutdown => "staggered-shutdown",
             Self::DisposablePairs => "disposable-pairs",
+            Self::RetryIdle {
+                restart: IdleRestart::Admitted,
+                ..
+            } => "retry-idle-fm-restart",
+            Self::RetryIdle {
+                restart: IdleRestart::BeforeRemove,
+                ..
+            } => "before-idle-remove-fm-restart",
+            Self::RetryIdle {
+                restart: IdleRestart::UnsentRemoval,
+                ..
+            } => "unsent-idle-removal-fm-restart",
+            Self::RetryIdle {
+                restart: IdleRestart::PendingRemoval,
+                ..
+            } => "pending-idle-removal-fm-restart",
+            Self::RetryIdle {
+                restart: IdleRestart::Removed,
+                ..
+            } => "removed-idle-fm-restart",
+            Self::RetryIdle {
+                restart: IdleRestart::PodFinalizer,
+                ..
+            } => "idle-finalizer-fm-restart",
+            Self::RetryIdle {
+                restart: IdleRestart::ConfigMapDeletion,
+                ..
+            } => "idle-map-fm-restart",
+            Self::RetryIdle {
+                restart: IdleRestart::PendingVacancy,
+                ..
+            } => "pending-vacancy-fm-restart",
+            Self::RetryIdle {
+                restart: IdleRestart::Vacated,
+                ..
+            } => "vacated-idle-fm-restart",
+            Self::RetryIdle {
+                restart: IdleRestart::Reserved,
+                ..
+            } => "reserved-retry-fm-restart",
+            Self::RetryIdle {
+                restart: IdleRestart::Launch,
+                ..
+            } => "before-retry-launch-fm-restart",
+            Self::RetryIdle {
+                restart: IdleRestart::PeerConnection,
+                ..
+            } => "retry-peer-connection-fm-restart",
+            Self::RetryIdle {
+                restart: IdleRestart::LostReplicaUpReply,
+                ..
+            } => "lost-retry-replica-up-reply-fm-restart",
+            Self::RetryIdle {
+                restart: IdleRestart::ReplicaUp,
+                ..
+            } => "retry-replica-up-fm-restart",
+            Self::RetryIdle {
+                restart: IdleRestart::FirstBuild,
+                ..
+            } => "first-retry-build-fm-restart",
+            Self::RetryIdle {
+                restart: IdleRestart::Build,
+                ..
+            } => "retry-build-fm-restart",
+            Self::RetryIdle {
+                restart: IdleRestart::Admission,
+                ..
+            } => "retry-admission-fm-restart",
             Self::RetryIdle { .. } => "retry-idle",
             Self::HealthyFmRestart => "healthy-fm-restart",
             Self::RepairedFmRestart => "repaired-fm-restart",
             Self::SecondaryRepairedFmRestart => "secondary-repaired-fm-restart",
+            Self::RepeatedRepairFmRestart => "repeated-repair-fm-restart",
             Self::RemovedSecondaryFmRestart => "removed-secondary-fm-restart",
+            Self::VoterFinalizerFmRestart => "voter-finalizer-fm-restart",
+            Self::PendingVoterVacancyFmRestart => "pending-voter-vacancy-fm-restart",
+            Self::VacatedVoterFmRestart => "vacated-voter-fm-restart",
+            Self::ReservedReplacementFmRestart { promoted: false } => {
+                "reserved-replacement-fm-restart"
+            }
+            Self::ReservedReplacementFmRestart { promoted: true } => {
+                "promoted-reserved-replacement-fm-restart"
+            }
             Self::PendingRemovalFmRestart => "pending-removal-fm-restart",
             Self::PendingPromotionFmRestart => "pending-promotion-fm-restart",
             Self::ActivePromotionFmRestart => "active-promotion-fm-restart",
@@ -259,6 +528,12 @@ impl Scenario {
             Self::PeerPromotionFmRestart(PeerCut::Activation) => "promotion-activation-fm-restart",
             Self::RemovedPrimaryFmRestart => "removed-primary-fm-restart",
             Self::BuildFmRestart => "build-fm-restart",
+            Self::BeforeLaunchFmRestart => "before-launch-fm-restart",
+            Self::PeerConnectionFmRestart => "peer-connection-fm-restart",
+            Self::NodeUpFmRestart => "node-up-fm-restart",
+            Self::LostReplicaUpReplyFmRestart => "lost-replica-up-reply-fm-restart",
+            Self::FirstBuildFmRestart { promoted: false } => "first-build-fm-restart",
+            Self::FirstBuildFmRestart { promoted: true } => "promoted-first-build-fm-restart",
             Self::LostBuildReplyFmRestart => "lost-build-reply-fm-restart",
             Self::LostConfigurationReply(cut) => match cut {
                 ConfigurationCut::Removal => "lost-removal-reply-fm-restart",

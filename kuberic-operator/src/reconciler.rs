@@ -141,24 +141,38 @@ impl Reconciler {
                 "restart at this repair stage is disabled"
             );
         }
-        if let Some(removed) = &recovery.removed {
+        if let Some(exit) = recovery.exited() {
             let retired = next
                 .pair_retirement
                 .as_ref()
                 .context("missing retirement")?;
-            let slot = allocation
+            let index = allocation
                 .nodes
                 .iter()
-                .find(|n| n.node_id == retired.node_id)
+                .position(|n| n.node_id == retired.node_id)
                 .context("missing retired slot")?;
-            let pod = self.pods.get(&slot.pod_name).await?;
-            crate::plan::metadata(&pod.metadata, set, &allocation, false)?;
-            crate::processes::PodProcesses::confirmed_removal(
-                &pod,
-                &next.cohort().context("missing cohort")?,
-                retired,
-                removed,
-            )?;
+            let slot = &allocation.nodes[index];
+            let cohort = next.cohort().context("missing cohort")?;
+            if next.cleanup_binding().is_some() {
+                if next.vacated_binding().is_some() {
+                    let previous = resources::incarnation_config_map_name(
+                        &slot.config_map_name,
+                        cohort.bindings[index].pair.node_instance,
+                    );
+                    ensure!(
+                        self.maps.get_opt(&previous).await?.is_none(),
+                        "vacated pair ConfigMap still exists"
+                    );
+                }
+                let map = resources::config_map_name(set, index, &slot.config_map_name)?;
+                let pod = self.pods.get_opt(&slot.pod_name).await?;
+                let map = self.maps.get_opt(&map).await?;
+                crate::pairs::cleanup_exit(set, &cohort, index, pod.as_ref(), map.as_ref())?;
+            } else {
+                let pod = self.pods.get(&slot.pod_name).await?;
+                crate::plan::metadata(&pod.metadata, set, &allocation, false)?;
+                crate::processes::PodProcesses::confirmed_removal(&pod, &cohort, &next, exit)?;
+            }
         }
         let native = next
             .native_authority

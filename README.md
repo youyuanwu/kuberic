@@ -51,19 +51,28 @@ own FM-core and durable-reconciler work, with explicit fube recovery gates.
 KubericSets use [logical FM routing](kuberic-operator/README.md#logical-fm-routing)
 to finish eligible peer work and replay a completed, unsent result after FM loss.
 An additional [healthy FM restart](kuberic-operator/README.md#healthy-fm-restart)
-opt-in supports a single takeover after initial admission or the first completed pair repair.
+opt-in supports a single takeover after initial admission or completed pair
+repairs, including admission after a failed Idle.
+A separate [Idle retirement opt-in](kuberic-operator/README.md#restart-during-idle-retirement)
+can start removal of a verified failed Ready Idle if the old FM never
+started it, or replay completed removal up to the retry's Pod binding.
 With [role-specific restart flags](kuberic-operator/README.md#restart-after-pair-removal),
 two survivors can also resume repair after committed Secondary removal or
-Primary failover, before the failed Pod is deleted.
+Primary failover, including interrupted cleanup and a reserved but unbound
+first replacement.
 Separate opt-ins cover a lost status write after the first native
 [Secondary removal](kuberic-operator/README.md#restart-before-the-secondary-removal-status-commit)
 or [Primary promotion](kuberic-operator/README.md#restart-before-the-promotion-status-commit).
 A [build restart](kuberic-operator/README.md#restart-after-copy-before-admission)
-can replay a completed copy before the first replacement's admission intent
-is committed. Logical routing lets the original copy finish; it does not start another copy.
+can release a bound replacement still waiting for launch, resume interrupted
+registration with both peer links intact, start the first copy on an empty
+replacement, or replay a completed copy before admission. This includes
+A.3 after verified A.2 removal. Logical routing
+lets an active copy finish; it does not start another copy.
 An [admission restart](kuberic-operator/README.md#restart-before-the-admission-status-commit)
-can recover the first replacement's completed native result if the parent
-status write was interrupted.
+can recover the replacement's completed native result if the parent
+status write was interrupted. Both apply to the first repair and its
+bound retry after a failed Idle.
 The same gate covers [interrupted activation](kuberic-operator/README.md#restart-during-secondary-activation):
 the original or newly promoted Primary must finish the peer exchange
 before the Nodes upload their inventories.

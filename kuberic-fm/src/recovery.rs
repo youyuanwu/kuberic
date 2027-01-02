@@ -8,7 +8,7 @@ use tokio::net::TcpListener;
 use crate::{
     operations::{Command, Delivery, Evidence},
     AcceptedIntent, AuthorityProjection, CompletedConfiguration, Config, Lifetime, PairReplacement,
-    PairTermination, State,
+    PairTermination, Placement, State,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -19,13 +19,179 @@ pub struct RemovedPair {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct IdleRetirement {
+    pub assignment: PairReplacement,
+    pub exit: PairTermination,
+    pub before: AuthorityProjection,
+    pub vacated: bool,
+}
+
+impl IdleRetirement {
+    /// Before the first Remove, only the Primary can still report the dead
+    /// Idle. Its Ready descriptor must agree with any accepted Add reply.
+    pub fn unremoved_idle(&self, service: &Service, ready: &Replica) -> bool {
+        let Some(repair) = &self.before.repair else {
+            return false;
+        };
+        if self.vacated
+            || self.before.accepted.is_some()
+            || repair.idle_removed != Some(false)
+            || ready.replication_endpoint.is_empty()
+            || repair
+                .idle_ready_endpoint
+                .as_ref()
+                .is_some_and(|e| *e != ready.replication_endpoint)
+        {
+            return false;
+        }
+        let Ok(mut expected) = crate::state::repair_target(&self.assignment.replacement, service)
+        else {
+            return false;
+        };
+        expected.state = NativeReplicaState::Ready;
+        expected
+            .replication_endpoint
+            .clone_from(&ready.replication_endpoint);
+        *ready == expected
+    }
+
+    /// A.3's identity may have committed before its Pod binding.
+    pub(crate) fn reservation(&self) -> Option<&crate::ReplicaIdentity> {
+        self.before
+            .repair
+            .as_ref()?
+            .successor
+            .as_ref()
+            .filter(|s| s.replica_id != self.exit.placement.replica_id)
+    }
+
+    pub fn request(&self, unit: FailoverUnit, service: Service) -> Result<RemoveReplica> {
+        let repair = self
+            .before
+            .repair
+            .as_ref()
+            .context("missing Idle retirement")?;
+        let mut replica = crate::state::repair_target(&self.assignment.replacement, &service)?;
+        if let Some(endpoint) = &repair.idle_ready_endpoint {
+            ensure!(!endpoint.is_empty(), "empty Ready Idle endpoint");
+            replica.state = NativeReplicaState::Ready;
+            replica.replication_endpoint.clone_from(endpoint);
+        }
+        Ok(RemoveReplica {
+            unit,
+            service,
+            replica,
+        })
+    }
+
+    pub fn retry_assignment(&self, replacement: Placement) -> PairReplacement {
+        PairReplacement {
+            predecessor: self.exit.clone(),
+            removal_epoch: self.assignment.removal_epoch,
+            survivors: self.assignment.survivors.clone(),
+            replacement,
+        }
+    }
+
+    fn validate(&self, config: &Config, recovery: &Recovery) -> Result<()> {
+        let old = &self.assignment.predecessor;
+        let idle = &self.assignment.replacement;
+        let index = config
+            .nodes
+            .iter()
+            .position(|n| n.identity.id == idle.identity.id)
+            .context("missing failed Idle slot")?;
+        let bound = &config.nodes[index];
+        let repair = self
+            .before
+            .repair
+            .as_ref()
+            .context("missing Idle retirement")?;
+        let baseline_matches = match &recovery.pending_admission {
+            Some(admission) => admission.as_ref() == &self.before,
+            None => {
+                self.before.completed.as_ref() == Some(&recovery.expected)
+                    && self.before.accepted.is_none()
+            }
+        };
+        ensure!(
+            baseline_matches
+                && repair.idle_removed.is_some()
+                && repair
+                    .idle_ready_endpoint
+                    .as_ref()
+                    .is_none_or(|e| !e.is_empty())
+                && repair.node_id == idle.identity.id
+                && repair.predecessor.configuration_epoch == old.configuration_epoch
+                && repair.predecessor.identity.replica_id == old.placement.replica_id
+                && repair.predecessor.identity.replica_instance == old.placement.replica_instance
+                && !repair.predecessor_deleted
+                && (!self.vacated || repair.idle_removed == Some(true))
+                && repair.successor.is_some()
+                && self.exit.deployment == old.deployment
+                && self.exit.partition == old.partition
+                && self.exit.configuration_epoch == self.assignment.removal_epoch
+                && self.exit.placement == *idle
+                && self.exit.host_pid > 1
+                && self.exit.application_pid > 1
+                && self.exit.host_pid != self.exit.application_pid,
+            "changed failed Idle assignment, termination or voters"
+        );
+        if recovery.retiring_idle().is_some() {
+            ensure!(bound == idle, "retirement changed the failed Idle binding");
+            if let Some(reserved) = self.reservation() {
+                ensure!(
+                    self.vacated
+                        && *reserved
+                            == crate::next_replica_identity(
+                                config
+                                    .nodes
+                                    .iter()
+                                    .map(|n| (n.replica_id, n.replica_instance))
+                            )?,
+                    "invalid unbound retry reservation"
+                );
+                return Ok(());
+            }
+        } else {
+            let retry = self.retry_assignment(bound.clone());
+            retry.validate_for(&config.deployment, &config.partition, true)?;
+            ensure!(
+                self.vacated
+                    && recovery
+                        .pending_build
+                        .as_deref()
+                        .is_none_or(|pair| pair == &retry),
+                "retry changed the removed voter or skipped Idle retirement"
+            );
+        }
+        ensure!(
+            repair
+                .successor
+                .as_ref()
+                .is_some_and(|s| s.replica_id == bound.replica_id
+                    && s.replica_instance == bound.replica_instance),
+            "changed repair successor"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Recovery {
     /// Required replay result, not authority to publish it.
     pub expected: CompletedConfiguration,
     pub names: Vec<String>,
     pub removed: Option<RemovedPair>,
+    /// The first replacement's identity committed while its predecessor is still bound.
+    pub reserved_successor: Option<crate::ReplicaIdentity>,
     pub pending_removal: Option<Box<AuthorityProjection>>,
+    /// Only the two voters participate; the bound target still owes a fresh NodeUp.
+    pub launch_pending: bool,
+    /// Both peer links are required, but the replacement owes a new FM bootstrap.
+    pub node_up_pending: bool,
     pub pending_build: Option<Box<PairReplacement>>,
+    pub idle_retirement: Option<Box<IdleRetirement>>,
     pub pending_admission: Option<Box<AuthorityProjection>>,
 }
 
@@ -43,8 +209,76 @@ pub(crate) struct BuildReplay {
 }
 
 impl Recovery {
+    /// Once A.3 is bound, A.2 is history, not an absent participant.
+    pub fn retiring_idle(&self) -> Option<&IdleRetirement> {
+        self.idle_retirement
+            .as_deref()
+            .filter(|_| self.pending_build.is_none() && self.pending_admission.is_none())
+    }
+
     pub fn repairing(&self) -> bool {
-        self.removed.is_some() || self.pending_build.is_some() || self.pending_admission.is_some()
+        self.removed.is_some()
+            || self.repair_assignment().is_some()
+            || self.pending_admission.is_some()
+    }
+
+    pub fn repair_assignment(&self) -> Option<&PairReplacement> {
+        self.pending_build
+            .as_deref()
+            .or_else(|| self.retiring_idle().map(|r| &r.assignment))
+    }
+
+    /// Only the bound build target can vote with an empty RA. For a retry
+    /// the Primary must independently confirm the previous Idle's removal.
+    pub fn first_build_target(&self) -> Option<&Placement> {
+        self.pending_build.as_ref().map(|pair| &pair.replacement)
+    }
+
+    pub fn build_peer(&self) -> Option<&Placement> {
+        self.repair_assignment().map(|pair| {
+            if self.launch_pending {
+                &pair.predecessor.placement
+            } else {
+                &pair.replacement
+            }
+        })
+    }
+
+    pub fn needs_bootstrap(&self) -> bool {
+        self.launch_pending || self.node_up_pending
+    }
+
+    pub fn checks_attachment(&self, node: &Placement) -> bool {
+        !self.needs_bootstrap() && self.first_build_target() == Some(node)
+    }
+
+    pub(crate) fn participates(&self, node: &Placement) -> bool {
+        self.expected.members.contains_key(&node.identity.id) || self.checks_attachment(node)
+    }
+
+    fn first_assignment(&self) -> Option<&PairReplacement> {
+        self.idle_retirement
+            .as_ref()
+            .map(|idle| &idle.assignment)
+            .or(self.pending_build.as_deref())
+    }
+
+    /// A.2 was never a voter. During an A.3 build the retained loss is still A.1.
+    pub fn removed_voter(&self) -> Option<&PairTermination> {
+        if self.pending_admission.is_some() {
+            return None;
+        }
+        self.removed
+            .as_ref()
+            .map(|r| &r.termination)
+            .or_else(|| self.first_assignment().map(|p| &p.predecessor))
+    }
+
+    pub fn exited(&self) -> Option<&PairTermination> {
+        self.removed
+            .as_ref()
+            .map(|r| &r.termination)
+            .or_else(|| self.retiring_idle().map(|r| &r.exit))
     }
 
     pub fn primary_removed(&self) -> bool {
@@ -57,8 +291,87 @@ impl Recovery {
         self.layout(config).map(|_| ())
     }
 
+    fn admitted_primary(
+        &self,
+        config: &Config,
+        original: usize,
+        latest: usize,
+        allocations: i64,
+    ) -> Result<usize> {
+        let primary = config
+            .nodes
+            .iter()
+            .position(|node| node.identity.id == self.expected.primary_node_id)
+            .context("missing committed Primary")?;
+        // Removal and admission each advance the low word. Only the first
+        // repair of a slot can consume an extra identity without an epoch.
+        let epoch = self.expected.configuration_epoch;
+        let changes = (epoch & 0xffff_ffff) - 2;
+        let repairs = changes / 2;
+        let promotions = (epoch >> 32) - 1;
+        let retry_slots = config
+            .nodes
+            .iter()
+            .filter(|node| config.retry_failed_idle && node.identity.instance >= 3)
+            .count();
+        ensure!(
+            changes > 0
+                && changes % 2 == 0
+                && repairs <= allocations
+                && allocations - repairs <= i64::try_from(retry_slots)?
+                && (0..=repairs).contains(&promotions),
+            "completed epoch contradicts replacement history"
+        );
+        // Without redirection the first surviving slot wins. Subsequent
+        // Primary losses alternate between slots zero and one.
+        let first = usize::from(original == 0);
+        let candidate = match promotions {
+            0 => original,
+            n if n % 2 == 1 => first,
+            _ => 1 - first,
+        };
+        ensure!(
+            primary != latest
+                && primary == candidate
+                && (promotions == 0) == (config.nodes[original].identity.instance == 1),
+            "completed Primary contradicts replacement history"
+        );
+        Ok(primary)
+    }
+
     fn layout(&self, config: &Config) -> Result<(usize, Option<usize>)> {
         config.validate()?;
+        ensure!(
+            !self.needs_bootstrap()
+                || (self.launch_pending != self.node_up_pending && self.pending_build.is_some()),
+            "pending bootstrap requires a single stage and a bound build assignment"
+        );
+        if let Some(reserved) = &self.reserved_successor {
+            ensure!(
+                self.removed.is_some()
+                    && self.pending_removal.is_none()
+                    && self.pending_build.is_none()
+                    && self.pending_admission.is_none()
+                    && *reserved
+                        == crate::next_replica_identity(
+                            config
+                                .nodes
+                                .iter()
+                                .map(|n| (n.replica_id, n.replica_instance))
+                        )?,
+                "invalid unbound replacement reservation"
+            );
+        }
+        if let Some(idle) = &self.idle_retirement {
+            ensure!(
+                config.retry_failed_idle
+                    && self.removed.is_none()
+                    && !(self.pending_build.is_some() && self.pending_admission.is_some())
+                    && self.pending_removal.is_none(),
+                "Idle retirement overlaps another recovery"
+            );
+            idle.validate(config, self)?;
+        }
         ensure!(
             self.pending_removal.is_none()
                 || (self.removed.is_some()
@@ -70,14 +383,15 @@ impl Recovery {
             config.schema_version == Lifetime::DisposablePair as u32
                 && self.names.len() == 3
                 && self.expected.members.len()
-                    == 3 - usize::from(self.removed.is_some() || self.pending_build.is_some())
+                    == 3 - usize::from(
+                        self.removed.is_some() || self.repair_assignment().is_some()
+                    )
                 && config.nodes.iter().all(|node| self
                     .removed
                     .as_ref()
                     .is_some_and(|r| r.termination.placement == *node)
                     || self
-                        .pending_build
-                        .as_ref()
+                        .repair_assignment()
                         .is_some_and(|p| p.replacement == *node)
                     || self
                         .expected
@@ -88,7 +402,6 @@ impl Recovery {
             "recovery requires the exact surviving pairs"
         );
         let original = config.primary_index()?;
-        let mut replacement = None;
         let initial_epoch = 0x1_0000_0002;
         if let Some(removed) = &self.removed {
             let receipt = &removed.termination;
@@ -142,23 +455,50 @@ impl Recovery {
                 );
             }
         }
+        let mut replacement = None;
+        let mut allocations = 0_i64;
         for (index, node) in config.nodes.iter().enumerate() {
-            if node.identity.instance == 1 && node.replica_instance == 1 {
+            if node.identity.instance == 1 {
+                ensure!(
+                    node.replica_instance == 1,
+                    "changed original replica instance"
+                );
                 continue;
             }
             ensure!(
-                self.removed.is_none()
-                    && replacement.is_none()
-                    && node.identity.instance == 2
+                node.identity.instance > 1
                     && node.replica_instance == node.replica_id
-                    && node.replica_id > 1
-                    && config
-                        .nodes
-                        .iter()
-                        .all(|other| other.replica_id <= node.replica_id),
-                "recovery supports only the first completed pair replacement"
+                    && node.replica_id > 1,
+                "invalid replacement identity"
             );
-            replacement = Some(index);
+            allocations = allocations
+                .checked_add(i64::try_from(node.identity.instance - 1)?)
+                .context("replacement count overflow")?;
+            if replacement.is_none_or(|i: usize| node.replica_id > config.nodes[i].replica_id) {
+                replacement = Some(index);
+            }
+        }
+        if let Some(latest) = replacement {
+            ensure!(
+                config
+                    .nodes
+                    .iter()
+                    .all(|node| node.replica_id <= config.nodes[latest].replica_id),
+                "replacement is not the newest replica"
+            );
+            if !self.repairing() {
+                // Earlier replacements are now ordinary voters. Only the
+                // highest issued ID was an Idle in the last admission.
+                let primary = self.admitted_primary(config, original, latest, allocations)?;
+                return Ok((primary, replacement));
+            }
+            let retry = self.idle_retirement.is_some() && self.retiring_idle().is_none();
+            ensure!(
+                self.removed.is_none()
+                    && allocations == 1 + i64::from(retry)
+                    && config.nodes[latest].identity.instance == 2 + u64::from(retry),
+                "interrupted repair replay requires the first repair or its verified retry"
+            );
         }
         let (primary, mut epoch) = if self.primary_removed() || replacement == Some(original) {
             // Only the first candidate is replayable; never infer a redirection.
@@ -171,26 +511,30 @@ impl Recovery {
         } else {
             (original, initial_epoch)
         };
-        if let Some(pair) = &self.pending_build {
-            let index = replacement.context("build has no bound replacement")?;
-            pair.validate(&config.deployment, &config.partition)?;
-            let old = &pair.predecessor;
+        if let Some(first) = self.first_assignment() {
+            let index = replacement.context("repair has no bound replacement")?;
+            first.validate(&config.deployment, &config.partition)?;
+            let old = &first.predecessor;
             ensure!(
-                self.pending_admission.is_none()
-                    && pair.replacement == config.nodes[index]
-                    && pair.survivors
+                !(self.pending_build.is_some() && self.pending_admission.is_some())
+                    && first.replacement.identity.id == config.nodes[index].identity.id
+                    && self
+                        .repair_assignment()
+                        .is_none_or(|pair| pair.replacement == config.nodes[index])
+                    && first.survivors
                         == std::array::from_fn(
                             |i| config.nodes[if i < index { i } else { i + 1 }].clone()
                         )
-                    && pair.removal_epoch == epoch
+                    && first.removal_epoch == epoch
                     && old.configuration_epoch == initial_epoch
                     && old.placement.replica_instance == 1
                     && old.host_pid > 1
                     && old.application_pid > 1
                     && old.host_pid != old.application_pid,
-                "build changed the first repair assignment"
+                "replay changed the first repair assignment"
             );
-        } else if replacement.is_some() {
+        }
+        if self.pending_admission.is_some() {
             epoch += 1;
         }
         ensure!(
@@ -214,6 +558,7 @@ impl Recovery {
                             configuration_epoch: epoch
                         })
                     && repair.node_id == config.nodes[index].identity.id
+                    && repair.idle_removed == self.idle_retirement.as_ref().map(|_| true)
                     && repair.successor.as_ref() == Some(&fresh)
                     && repair.predecessor.configuration_epoch == initial_epoch
                     && repair.predecessor.identity.replica_instance == 1
@@ -295,8 +640,8 @@ impl Recovery {
     fn reconstruct(&self, config: &Config, members: &[Replica]) -> Result<Replay> {
         let (primary, replacement) = self.layout(config)?;
         ensure!(
-            self.pending_build.is_none(),
-            "build requires AddReplica replay"
+            self.repair_assignment().is_none(),
+            "an unadmitted Idle cannot replay a voter configuration"
         );
         let service = config.service.native();
         let mut unit = self.unit(config)?;
@@ -388,12 +733,7 @@ impl Recovery {
         })
     }
 
-    fn inventory<'a>(
-        &self,
-        config: &Config,
-        index: usize,
-        body: &'a LfumUpload,
-    ) -> Result<&'a FailoverUnitInfo> {
+    fn inventory(&self, config: &Config, index: usize, body: &LfumUpload) -> Result<Vec<Replica>> {
         let expected = NodeUp::fresh_stateless(
             self.names[index].clone(),
             Lifetime::DisposablePair.node_type().into(),
@@ -401,21 +741,20 @@ impl Recovery {
             FabricVersionInstance::native_default(),
         )?;
         ensure!(
-            body.generation == config.generation()?.number
-                && body.node == expected.node
-                && body.any_replica_found
-                && body.units.0.len() == 1,
+            body.generation == config.generation()?.number && body.node == expected.node,
             "unexpected recovery Node or generation at slot {index}"
         );
-        Ok(&body.units.0[0])
-    }
-
-    fn stable_inventory(
-        &self,
-        config: &Config,
-        index: usize,
-        info: &FailoverUnitInfo,
-    ) -> Result<Vec<Replica>> {
+        if !body.any_replica_found
+            && body.units.0.is_empty()
+            && self.first_build_target() == Some(&config.nodes[index])
+        {
+            return Ok(Vec::new());
+        }
+        ensure!(
+            body.any_replica_found && body.units.0.len() == 1,
+            "missing recovery unit at slot {index}"
+        );
+        let info = &body.units.0[0];
         let members: Vec<_> = info
             .replicas
             .0
@@ -423,7 +762,8 @@ impl Recovery {
             .map(|r| r.description.clone())
             .collect();
         ensure!(
-            !info.local_deleted
+            !members.is_empty()
+                && !info.local_deleted
                 && info.service == config.service.native()
                 && info.unit == self.unit(config)?
                 && info.intermediate == Epoch::default()
@@ -439,33 +779,63 @@ impl Recovery {
         Ok(members)
     }
 
-    fn build_replay(&self, config: &Config, inventories: &[Vec<Replica>]) -> Result<BuildReplay> {
+    fn repair_voters(
+        &self,
+        config: &Config,
+        inventories: &[Vec<Replica>],
+        built: bool,
+    ) -> Result<(usize, usize, ConfigurationReply)> {
         let (primary, replacement) = self.layout(config)?;
-        let node = replacement.context("missing build slot")?;
-        let pair = self
-            .pending_build
-            .as_ref()
-            .context("missing build assignment")?;
+        let node = replacement.context("missing repair slot")?;
+        let building = usize::from(built);
         let secondary = (0..3)
             .find(|i| *i != primary && *i != node)
             .context("missing Secondary")?;
+        let unremoved = self.retiring_idle().is_some_and(|idle| {
+            inventories.get(primary).is_some_and(|view| {
+                view.len() == 3
+                    && view
+                        .iter()
+                        .any(|replica| idle.unremoved_idle(&config.service.native(), replica))
+            })
+        });
         ensure!(
             inventories.len() == 3
-                && inventories[primary].len() == 3
+                && inventories[primary].len() == 2 + building + usize::from(unremoved)
                 && inventories[secondary].len() == 2
-                && inventories[node].len() == 1,
-            "unexpected build inventories"
+                && inventories[node].len() == building,
+            "unexpected repair inventories"
         );
         let mut voters = Vec::new();
         for index in [primary, secondary] {
             let voter = self.stable_replica(config, index, &inventories[primary])?;
             ensure!(
                 voter == self.stable_replica(config, index, &inventories[secondary])?,
-                "build survivors disagree"
+                "repair survivors disagree"
             );
             voters.push(voter);
         }
-        let unit = self.unit(config)?;
+        Ok((
+            primary,
+            node,
+            ConfigurationReply {
+                unit: self.unit(config)?,
+                replicas: ObjectArray(voters),
+                error: 0,
+            },
+        ))
+    }
+
+    fn build_replay(&self, config: &Config, inventories: &[Vec<Replica>]) -> Result<BuildReplay> {
+        ensure!(
+            !self.needs_bootstrap(),
+            "unregistered replacement cannot replay a build"
+        );
+        let pair = self
+            .pending_build
+            .as_ref()
+            .context("missing build assignment")?;
+        let (primary, node, baseline) = self.repair_voters(config, inventories, true)?;
         let service = config.service.native();
         let target = crate::state::repair_target(&pair.replacement, &service)?;
         // Copy completion changes the Primary's view, not the local Idle's.
@@ -483,20 +853,16 @@ impl Recovery {
         );
         Ok(BuildReplay {
             request: AddReplica {
-                unit: unit.clone(),
+                unit: baseline.unit.clone(),
                 service,
                 replica: target,
             },
             expected: AddReplicaReply {
-                unit: unit.clone(),
+                unit: baseline.unit.clone(),
                 replica: idle,
                 error: 0,
             },
-            baseline: ConfigurationReply {
-                unit,
-                replicas: ObjectArray(voters),
-                error: 0,
-            },
+            baseline,
             node,
         })
     }
@@ -509,12 +875,19 @@ impl Recovery {
         state: &State,
         scope: crate::RecoveryScope,
     ) -> Result<State> {
-        let (primary_index, _) = self.layout(config)?;
+        let (primary_index, replacement) = self.layout(config)?;
         let generation = config.generation()?;
         let mut descriptions = vec![None; 3];
         let mut inventories = vec![Vec::new(); 3];
         let mut replay = None;
-        for _ in 0..3 - usize::from(self.removed.is_some()) {
+        let mut remaining = config
+            .nodes
+            .iter()
+            .filter(|node| self.participates(node))
+            .count();
+        let mut checked_attachment = false;
+        let mut awaiting_reply = None;
+        while remaining != 0 {
             let (stream, source) = listener.accept().await?;
             let index = config
                 .nodes
@@ -522,14 +895,20 @@ impl Recovery {
                 .position(|p| source.ip() == *p.address.ip())
                 .context("foreign recovery source")?;
             ensure!(
-                (self.pending_build.is_some()
-                    || self
-                        .expected
-                        .members
-                        .contains_key(&config.nodes[index].identity.id))
-                    && links[index].is_none(),
+                self.participates(&config.nodes[index]) && links[index].is_none(),
                 "retired or duplicate recovery channel"
             );
+            if self.checks_attachment(&config.nodes[index]) {
+                ensure!(awaiting_reply.is_none(), "duplicate unattached replacement");
+                if !checked_attachment {
+                    checked_attachment = true;
+                    awaiting_reply = scope.attachment(index, stream).await?;
+                    if awaiting_reply.is_some() {
+                        remaining -= 1;
+                    }
+                    continue;
+                }
+            }
             let channel = wire::accept(stream, wire::Role::Fm, wire::deadline())
                 .await
                 .map_err(anyhow::Error::msg)?;
@@ -545,6 +924,7 @@ impl Recovery {
                 )
                 .map_err(anyhow::Error::msg)?,
             );
+            remaining -= 1;
         }
         for link in links.iter().flatten() {
             confirm_generation(link, &generation).await?;
@@ -574,9 +954,8 @@ impl Recovery {
                 .prepare_lfum_upload(link)
                 .await
                 .map_err(anyhow::Error::msg)?;
-            let info = self.inventory(config, index, &body)?;
-            inventories[index] = self.stable_inventory(config, index, info)?;
-            if self.pending_build.is_none() {
+            inventories[index] = self.inventory(config, index, &body)?;
+            if self.repair_assignment().is_none() {
                 let request = self.reconstruct(config, &inventories[index])?;
                 ensure!(
                     replay.as_ref().is_none_or(|old| old == &request),
@@ -600,23 +979,54 @@ impl Recovery {
             "lost a participant before replay"
         );
         let primary = links[primary_index].as_ref().context("missing Primary")?;
+        if self.first_build_target().is_some()
+            && replacement.is_some_and(|index| inventories[index].is_empty())
+        {
+            // Both voters have confirmed the old configuration. Let the normal
+            // native proposal barrier dispatch AddReplica, not the replay path.
+            let (_, node, voters) = self.repair_voters(config, &inventories, false)?;
+            if let Some(release) = awaiting_reply {
+                // The parent and grants still record acceptance. Only this
+                // round's checked, unattached host owes a new empty bootstrap.
+                let mut registration = self.clone();
+                registration.node_up_pending = true;
+                let restored =
+                    state.restore_build_assignment(&registration, descriptions, node, voters)?;
+                release.consumed().await?;
+                return Ok(restored);
+            }
+            return state.restore_build_assignment(self, descriptions, node, voters);
+        }
         let build = self
             .pending_build
             .as_ref()
             .map(|_| self.build_replay(config, &inventories))
             .transpose()?;
-        let request = if let Some(build) = &build {
-            Command::AddReplica(build.request.clone())
+        let mut retiring = None;
+        let delivery = if self.retiring_idle().is_some() {
+            let (_, node, voters) = self.repair_voters(config, &inventories, false)?;
+            let (restored, request) =
+                state.restore_retiring_idle(self, descriptions.clone(), node, voters)?;
+            retiring = Some(restored);
+            request
+        } else if let Some(build) = &build {
+            Delivery::new(
+                primary_index,
+                generation,
+                Command::AddReplica(build.request.clone()),
+            )?
         } else {
             let request = &replay
                 .as_ref()
                 .context("missing recovery inventory")?
                 .request;
-            Command::DoReconfiguration(request.clone())
+            Delivery::new(
+                primary_index,
+                generation,
+                Command::DoReconfiguration(request.clone()),
+            )?
         };
-        Delivery::new(primary_index, generation, request)?
-            .send(primary, None)
-            .await?;
+        delivery.send(primary, None).await?;
         let incoming = primary
             .receive(wire::deadline())
             .await
@@ -627,7 +1037,20 @@ impl Recovery {
             "lost a survivor before replay"
         );
         let (evidence, _) = Evidence::receive(primary_index, primary, incoming).await?;
-        if let Some(build) = build {
+        if let Some(mut restored) = retiring {
+            if let Some(ready) = inventories[primary_index]
+                .iter()
+                .find(|r| r.current_role == NativeReplicaRole::Idle)
+            {
+                ensure!(
+                    matches!(evidence.report.as_ref(), crate::operations::Report::RemoveReplicaReply(reply)
+                    if crate::matches_idle_removal(&self.unit(config)?, ready, reply)),
+                    "removal reply changed the Ready Idle reported by the Primary"
+                );
+            }
+            restored.accept_idle_replay(&evidence)?;
+            Ok(restored)
+        } else if let Some(build) = build {
             state.restored_build(self, descriptions, build, evidence)
         } else {
             state.restored_configuration(

@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 use fube_node::control::{
     controlled::{BindingId, PendingWork},
@@ -91,6 +91,62 @@ pub(super) fn completed_build(remote: &ra::RemoteIdle, body: &AddReplica) -> boo
         })
 }
 
+fn completed_idle_removal(remote: &ra::RemoteIdle, request: &RemoveReplica) -> bool {
+    remote.target == request.replica.node
+        && remote
+            .removal
+            .as_ref()
+            .and_then(|r| r.fm_request.as_deref())
+            == Some(request)
+        && remote.remove_reply().is_some_and(|reply| {
+            kuberic_fm::matches_idle_removal(&request.unit, &request.replica, &reply)
+        })
+}
+
+pub(super) fn unstarted_build(
+    remotes: &[ra::RemoteIdle],
+    target: &NodeInstance,
+    retired: Option<&RemoveReplica>,
+) -> bool {
+    let mut slot = remotes.iter().filter(|r| r.target.id == target.id);
+    let Some(request) = retired else {
+        return slot.next().is_none();
+    };
+    // The RA keeps A.2 until the first Add of A.3 supersedes it. Peer
+    // rebind alone does not establish that A.2 was opened and removed.
+    let Some(old) = slot.next() else {
+        return false;
+    };
+    if slot.next().is_some()
+        || old.target.instance >= target.instance
+        || !completed_idle_removal(old, request)
+    {
+        return false;
+    }
+    let mut add = request.clone();
+    add.replica.state = NativeReplicaState::InBuild;
+    add.replica.replication_endpoint.clear();
+    old.fm_request.as_deref() == Some(&add)
+        && old.reply.as_ref().is_some_and(|opened| {
+            let mut dropped = opened.replica.clone();
+            dropped.state = NativeReplicaState::Dropped;
+            opened.error == 0
+                && opened.unit == add.unit
+                && opened.replica.state == NativeReplicaState::InBuild
+                && old.removal.as_ref().is_some_and(|r| r.replica == dropped)
+        })
+}
+
+fn unstarted_idle_removal(remote: &ra::RemoteIdle, request: &RemoveReplica) -> bool {
+    if remote.removal.is_some() || !remote.ready || remote.fm_operation.is_none() {
+        return false;
+    }
+    let mut add = request.clone();
+    add.replica.state = NativeReplicaState::InBuild;
+    add.replica.replication_endpoint.clear();
+    completed_build(remote, &add)
+}
+
 pub(super) fn success(body: &Configuration) -> ConfigurationReply {
     ConfigurationReply {
         unit: body.unit.clone(),
@@ -140,6 +196,100 @@ fn delayed_activation_requires_the_stable_reply_from_the_exact_replacement() {
     }
 }
 
+#[cfg(test)]
+fn removed_idle() -> (RemoveReplica, ra::RemoteIdle) {
+    let mut request = RemoveReplica::default();
+    request.replica.node.instance = 2;
+    request.replica.current_role = NativeReplicaRole::Idle;
+    request.replica.state = NativeReplicaState::InBuild;
+    let mut dropped = request.replica.clone();
+    dropped.state = NativeReplicaState::Dropped;
+    dropped.replication_endpoint = "opened".into();
+    let mut opened = request.replica.clone();
+    opened
+        .replication_endpoint
+        .clone_from(&dropped.replication_endpoint);
+    let remote = ra::RemoteIdle {
+        target: request.replica.node.clone(),
+        body: CreateReplica::new(request.clone(), Default::default()).into(),
+        reply: Some(AddReplicaReply {
+            unit: request.unit.clone(),
+            replica: opened,
+            error: 0,
+        }),
+        build: None,
+        fm_request: Some(request.clone().into()),
+        fm_operation: Some(1),
+        ready: false,
+        removal: Some(ra::RemoteRemoval {
+            body: request.clone().into(),
+            replica: dropped,
+            fm_request: Some(request.clone().into()),
+            result: Some(0),
+            detail: Default::default(),
+        }),
+    };
+    (request, remote)
+}
+
+#[test]
+fn first_retry_build_requires_one_exact_retired_idle_for_the_same_slot() {
+    let (mut request, mut old) = removed_idle();
+    let mut target = old.target.clone();
+    target.instance += 1;
+    let eligible = |records: &[ra::RemoteIdle], request: &RemoveReplica| {
+        unstarted_build(records, &target, Some(request))
+    };
+    assert!(unstarted_build(&[], &target, None));
+    assert!(!unstarted_build(std::slice::from_ref(&old), &target, None));
+    assert!(!eligible(&[], &request));
+    assert!(!eligible(&[old.clone(), old.clone()], &request));
+    assert!(eligible(std::slice::from_ref(&old), &request));
+    request.replica.state = NativeReplicaState::Ready;
+    request.replica.replication_endpoint = "opened".into();
+    assert!(!eligible(std::slice::from_ref(&old), &request));
+    old.removal.as_mut().unwrap().fm_request = Some(request.clone().into());
+    assert!(eligible(std::slice::from_ref(&old), &request));
+    for fault in 0..7 {
+        let mut changed = old.clone();
+        match fault {
+            0 => changed.target = target.clone(),
+            1 => changed.fm_request = None,
+            2 => changed.reply = None,
+            3 => changed
+                .reply
+                .as_mut()
+                .unwrap()
+                .replica
+                .replication_endpoint
+                .push('x'),
+            4 => changed.removal.as_mut().unwrap().result = None,
+            5 => changed.removal.as_mut().unwrap().result = Some(-1),
+            _ => changed.removal.as_mut().unwrap().replica.instance += 1,
+        }
+        assert!(!eligible(&[changed], &request), "fault {fault}");
+    }
+}
+
+#[test]
+fn idle_replay_requires_a_completed_removal_of_the_exact_opened_idle() {
+    let (request, mut remote) = removed_idle();
+    assert!(completed_idle_removal(&remote, &request));
+    assert!(!unstarted_idle_removal(&remote, &request));
+    let mut changed = request.clone();
+    changed.replica.state = NativeReplicaState::Ready;
+    changed.replica.replication_endpoint = "opened".into();
+    assert!(!completed_idle_removal(&remote, &changed));
+    for result in [None, Some(-1)] {
+        remote.removal.as_mut().unwrap().result = result;
+        assert!(!completed_idle_removal(&remote, &request));
+        assert!(!unstarted_idle_removal(&remote, &request));
+    }
+    remote.removal.as_mut().unwrap().result = Some(0);
+    remote.removal.as_mut().unwrap().replica.instance += 1;
+    assert!(!completed_idle_removal(&remote, &request));
+}
+
 #[test]
 fn build_replay_needs_the_exact_terminal_success_even_for_an_opened_idle() {
     let mut request = AddReplica::default();
@@ -171,12 +321,18 @@ fn build_replay_needs_the_exact_terminal_success_even_for_an_opened_idle() {
     for result in [None, Some(-1)] {
         remote.build.as_mut().unwrap().result = result;
         assert!(!completed_build(&remote, &request));
+        assert!(!unstarted_idle_removal(&remote, &request));
     }
     remote.build.as_mut().unwrap().result = Some(0);
     assert!(completed_build(&remote, &request));
+    assert!(unstarted_idle_removal(&remote, &request));
+    let mut ready = request.clone();
+    ready.replica = remote.add_reply().unwrap().replica;
+    assert!(unstarted_idle_removal(&remote, &ready));
     let mut changed = request.clone();
     changed.replica.instance += 1;
     assert!(!completed_build(&remote, &changed));
+    assert!(!unstarted_idle_removal(&remote, &changed));
     remote.reply.as_mut().unwrap().error = -1;
     assert!(!completed_build(&remote, &request));
     remote.reply = None;
@@ -247,6 +403,19 @@ fn local_work_pending(pending: &PendingWork) -> bool {
 pub(super) enum Replay {
     Configuration,
     Build,
+    IdleRemoval,
+}
+
+impl Replay {
+    fn for_recovery(recovery: &Recovery) -> Self {
+        if recovery.retiring_idle().is_some() {
+            Self::IdleRemoval
+        } else if recovery.pending_build.is_some() {
+            Self::Build
+        } else {
+            Self::Configuration
+        }
+    }
 }
 
 pub(super) struct Coordination {
@@ -255,7 +424,8 @@ pub(super) struct Coordination {
     grant: Grant,
     until: Instant,
     exchange: Exchange,
-    inventory: Option<Arc<ra::EntityState>>,
+    // An empty RA is itself a vote, distinct from not having voted yet.
+    inventory: Option<ra::Snapshot>,
 }
 
 enum Exchange {
@@ -270,7 +440,7 @@ impl Coordination {
     pub(super) fn check_inventory(&self, node: &ControlledNode) -> Result<()> {
         if let Some(voted) = &self.inventory {
             let snapshot = node.snapshot();
-            if snapshot.fenced || snapshot.committed.as_ref() != Some(voted) {
+            if snapshot.fenced || snapshot.committed != voted.committed {
                 return Err("committed inventory changed after readiness".into());
             }
         }
@@ -297,7 +467,12 @@ impl Coordination {
 pub(super) enum Handover {
     #[default]
     Original,
-    Requested(Fm, Box<Recovery>, Grant),
+    Requested(
+        Fm,
+        Box<Recovery>,
+        Grant,
+        Option<BoxFuture<'static, Result<()>>>,
+    ),
     Redial(Replay, Instant),
     Negotiating(Replay),
     Proposed(Replay),
@@ -312,7 +487,7 @@ pub(super) enum Handover {
 impl Handover {
     pub fn request(&mut self, successor: Fm, recovery: Box<Recovery>, grant: Grant) {
         if matches!(self, Self::Original) {
-            *self = Self::Requested(successor, recovery, grant);
+            *self = Self::Requested(successor, recovery, grant, None);
         }
     }
 }
@@ -346,22 +521,41 @@ impl Host {
             let Binding::Closed(previous) = self.fm_binding else {
                 return Ok(());
             };
-            let Handover::Requested(_, _, grant) = &mut self.handover else {
+            let Handover::Requested(_, recovery, grant, attachment) = &mut self.handover else {
                 unreachable!()
             };
-            if !grant.ready()? {
-                return Ok(());
+            if attachment.is_none() {
+                if !grant.ready()? {
+                    return Ok(());
+                }
+                if recovery.checks_attachment(&self.config.node) {
+                    let connect = grant.connect_attachment(recovery, &self.config.node);
+                    let check = grant.read();
+                    *attachment = Some(
+                        async move {
+                            tokio::time::timeout(Duration::from_secs(45), async {
+                                connect.await?.attached(check).await
+                            })
+                            .await
+                            .map_err(err)?
+                            .map_err(err)
+                        }
+                        .boxed(),
+                    );
+                }
             }
-            let Handover::Requested(successor, recovery, grant) =
+            if let Some(task) = attachment {
+                let Some(result) = task.now_or_never() else {
+                    return Ok(());
+                };
+                result?;
+            }
+            let Handover::Requested(successor, recovery, grant, _) =
                 std::mem::take(&mut self.handover)
             else {
                 unreachable!()
             };
-            let replay = if recovery.pending_build.is_some() {
-                Replay::Build
-            } else {
-                Replay::Configuration
-            };
+            let replay = Replay::for_recovery(&recovery);
             let until = Instant::now() + Duration::from_secs(45);
             let binding = self.grant_logical(previous, successor, until)?;
             self.coordination = Some(Coordination {
@@ -541,8 +735,7 @@ impl Host {
                 };
                 if let Some(result) = task.now_or_never() {
                     round.exchange = Exchange::Connected(result?);
-                    round.inventory =
-                        Some(node.snapshot().committed.ok_or("missing voted inventory")?);
+                    round.inventory = Some(node.snapshot());
                     self.handover = Handover::Ready(replay);
                 }
             }
@@ -588,9 +781,9 @@ impl Host {
                 };
                 result?;
                 round.exchange = Exchange::Confirmed;
-                let state = node.snapshot().committed.ok_or("missing survivor")?;
-                if state.body.replica.current_role == NativeReplicaRole::Primary
-                    && node.pending_fm_replies().next().is_some()
+                if node.snapshot().committed.is_some_and(|state| {
+                    state.body.replica.current_role == NativeReplicaRole::Primary
+                }) && node.pending_fm_replies().next().is_some()
                 {
                     self.handover = Handover::Replay(replay);
                 } else {
@@ -607,9 +800,24 @@ impl Host {
     fn recovery_replay(&self, recovery: &Recovery) -> Result<Replay> {
         let node = self.node.as_ref().expect("started Node");
         let snapshot = node.snapshot();
+        if snapshot.committed.is_none()
+            && !snapshot.fenced
+            && self.bootstrapped
+            && recovery.first_build_target() == Some(&self.config.node)
+            && self
+                .peers
+                .iter()
+                .all(|p| p.link.as_ref().is_some_and(Link::is_live))
+        {
+            return Ok(Replay::Build);
+        }
         let state = snapshot.committed.ok_or("missing stable replica")?;
         let epoch = recovery.expected.configuration_epoch;
-        let removed = recovery.removed.as_ref().map(|r| &r.termination.placement);
+        let removed = if recovery.launch_pending {
+            recovery.build_peer()
+        } else {
+            recovery.exited().map(|r| &r.placement)
+        };
         let build = recovery.pending_build.as_deref();
         let idle = build.is_some_and(|p| p.replacement == self.config.node);
         let failover = state
@@ -648,14 +856,9 @@ impl Host {
                     }
                 }
             }
-            let lost = recovery
-                .removed
-                .as_ref()
-                .map(|r| &r.termination)
-                .or_else(|| build.map(|p| &p.predecessor));
-            if let Some(lost) = lost {
+            if let Some(lost) = recovery.removed_voter() {
                 let old = &lost.placement;
-                let peer = build.map_or(old, |p| &p.replacement);
+                let peer = recovery.build_peer().unwrap_or(old);
                 if !self.config.peers.contains(peer)
                     || request.unit.previous.configuration != lost.configuration_epoch
                     || (!failover
@@ -681,6 +884,29 @@ impl Host {
                     return Err("recovery changed the retained removal".into());
                 }
             }
+            if let Some(retirement) = recovery.retiring_idle() {
+                if self.config.node.identity.id == recovery.expected.primary_node_id {
+                    let request = retirement
+                        .request(state.body.unit.clone(), state.body.service.clone())
+                        .map_err(err)?;
+                    let remote = state
+                        .remote_idle(&request.replica.node)
+                        .ok_or("missing retired Idle")?;
+                    let unstarted = unstarted_idle_removal(remote, &request)
+                        && remote.add_reply().is_some_and(|reply| {
+                            retirement.unremoved_idle(&request.service, &reply.replica)
+                                && state.configuration.as_ref().is_some_and(|c| {
+                                    c.replicas.0.len() == 3 && c.replicas.0.contains(&reply.replica)
+                                })
+                        });
+                    if !state.fm_primary || !(completed_idle_removal(remote, &request) || unstarted)
+                    {
+                        return Err(
+                            "expected an exact completed removal or an untouched Ready Idle".into(),
+                        );
+                    }
+                }
+            }
         }
         if snapshot.fenced
             || state.phase != ra::Phase::Ready
@@ -695,10 +921,6 @@ impl Host {
         {
             return Err("FM recovery requires the quiescent committed membership".into());
         }
-        Ok(if build.is_some() {
-            Replay::Build
-        } else {
-            Replay::Configuration
-        })
+        Ok(Replay::for_recovery(recovery))
     }
 }

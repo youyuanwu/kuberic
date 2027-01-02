@@ -214,29 +214,46 @@ absence is not an acceptable substitute.
 ### 5. FM restart (partial)
 
 The [healthy membership cut](reconfiguration.md#healthy-admitted-membership)
-supports one restart after initial admission or the first completed pair
-repair. The operator and all three Nodes must have the current implementation.
+supports one restart after initial admission or multiple completed pair
+repairs, including a successful retry after Idle loss. The operator and all
+three Nodes must have the current implementation.
 The replay uses the current bindings, completed epoch and Primary without
 persisting RA state. The [two-survivor cut](reconfiguration.md#completed-pair-removal)
-supports the first completed Secondary removal or Primary failover before
-Pod deletion, with separate opt-ins. [Pending Secondary removal](reconfiguration.md#pending-secondary-removal)
+supports the first completed Secondary removal or Primary failover through
+cleanup, vacancy and reservation before replacement binding, with separate opt-ins.
+[Pending Secondary removal](reconfiguration.md#pending-secondary-removal)
 and [pending Primary promotion](reconfiguration.md#pending-primary-promotion)
 cover a lost two-voter status write when the accepted loss retains the
 dropped endpoints and supervisor evidence. Promotion requires the first
 nominated candidate's completed swap and original progress exchange.
+[Pending launch](reconfiguration.md#bound-replacement-waiting-for-launch)
+keeps a bound successor out of negotiation until the two voters recover.
+[Interrupted registration](reconfiguration.md#interrupted-replacement-registration)
+can finish connecting to the two voters or repeat NodeUp and empty
+ReplicaUp under the new FM before attachment.
+After the final status commit, require [live attachment evidence](reconfiguration.md#final-replicaup-reply-lost-after-commit)
+before choosing fresh registration or logical handover.
+[Before the first build](reconfiguration.md#before-the-first-build), the
+successor can dispatch Add for a connected, empty A.2 or for A.3 with
+the Primary's retained proof of A.2 removal.
 [Completed build before admission](reconfiguration.md#completed-build-before-admission)
 replays the exact successful `AddReplica` after the old FM lost its result
 and before `admitRepair` was committed. [Completed admission with pending
 status](reconfiguration.md#completed-admission-with-pending-status) supports
-the first bound successor when all three native participants have completed
-T but its final status write was interrupted. [Activation](reconfiguration.md#interrupted-secondary-activation)
+the first bound successor or its verified retry when all three native
+participants have completed T but its final status write was interrupted.
+[Activation](reconfiguration.md#interrupted-secondary-activation)
 must complete on the original peers before inventory. Candidate redirection,
-multiple repairs, switchover and teardown remain unsupported.
+interruption of later repairs, switchover and teardown remain unsupported.
 
 ### Remaining recovery blockers
 
-The remaining gaps include takeover across multiple repairs and
-interruption of failed Idle retirement.
+[Failed Idle takeover](failed-idle-retirement.md#fm-restart-during-retirement)
+covers the first dispatch against a successful Ready build and completed
+native removal through cleanup and vacancy, including a reserved but
+unbound A.3. Once A.3 is bound, the build and admission gates above apply.
+[In-flight removal and unsent replies](failed-idle-retirement.md#remaining-fube-boundary)
+remain unsupported.
 
 [The R10 recovery contract](fm-handover.md#r10-recovery-contract) provides typed bindings,
 membership-aware replay, fenced replacement and attach-first startup.

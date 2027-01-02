@@ -140,16 +140,40 @@ The Kubernetes journeys use disposable pairs and logical routing throughout.
   [KinD](../../kuberic-kind-tests/README.md#retry-a-failed-idle) exercises all
   three failure points on both Primary histories with the standard runtime.
 - [x] **Healthy FM restart:** the [KinD restart journeys](../../kuberic-kind-tests/README.md#healthy-fm-restart)
-  restart once after initial admission, first Primary repair or first
-  Secondary repair. They preserve all three current replicas, the Primary
-  endpoint and acknowledged data across generation negotiation. Each then
-  requires another repair and Service write. In the Secondary case the
-  rebuilt member takes over from the failed Primary.
+  restart once after initial admission, Primary or Secondary repair, A.3
+  admission after an Idle failure, or two successive Primary repairs.
+  They preserve all three current replicas, the Primary endpoint and
+  acknowledged data across generation negotiation and require a new Service
+  write. The A.3 case then promotes the rebuilt member in another repair.
+- [x] **FM restart before Idle removal:** [KinD](../../kuberic-kind-tests/README.md#restart-during-idle-retirement)
+  holds dispatch after the retirement commit. Require the original Ready
+  build, no previous removal and a successful successor-generation reply.
+- [x] **FM restart during Idle retirement:** [KinD](../../kuberic-kind-tests/README.md#restart-during-idle-retirement)
+  interrupts the removal status write or holds cleanup of the failed Pod.
+  Require exact successful native removal replay, unchanged voters and
+  epoch, fresh A.3 admission and continuing writes after promoting A.3.
+- [x] **FM restart during Idle cleanup:** [KinD](../../kuberic-kind-tests/README.md#restart-during-idle-retirement)
+  interrupts finalizer release, ConfigMap deletion or the vacancy commit.
+  Require the cleanup checkpoint and native replay before resuming cleanup.
+- [x] **FM restart after committed Idle cleanup:** [KinD](../../kuberic-kind-tests/README.md#restart-during-idle-retirement)
+  holds the first retry resource creation or the binding write. Require
+  two-survivor removal replay and reuse of any reserved A.3 identity.
+- [x] **FM restart with A.3 bound:** [KinD](../../kuberic-kind-tests/README.md#restart-during-idle-retirement)
+  interrupts the first A.3 Add, its admission intent or the final membership
+  write. Require the same bound retry, one copy and a single admission before
+  promoting A.3.
 - [x] **FM restart with one removed pair:** [KinD](../../kuberic-kind-tests/README.md#restart-with-two-survivors)
   holds the failed Pod after Secondary removal or completed Primary failover.
   It restarts the operator, checks the committed Primary and both surviving
   processes, and requires one admission followed by successful promotion of
   the rebuilt member and further writes.
+- [x] **FM restart during voter cleanup:** [KinD](../../kuberic-kind-tests/README.md#restart-with-two-survivors)
+  interrupts Pod finalization or either side of the vacancy commit. Require
+  the committed exit and cleanup checkpoint, two surviving processes and
+  replay of the same removal or promotion before replacement.
+- [x] **FM restart after A.2 reservation:** [KinD](../../kuberic-kind-tests/README.md#restart-with-two-survivors)
+  holds the first binding write after either voter loss. Require the
+  original reserved replica and staged resource UIDs after admission.
 - [x] **Secondary removal before status commit:** [KinD](../../kuberic-kind-tests/README.md#restart-during-the-secondary-removal-status-commit)
   rejects the first owner's two-voter write. Keep the original bindings
   and accepted three-voter loss until both survivors prove removal. Require
@@ -167,6 +191,24 @@ The Kubernetes journeys use disposable pairs and logical routing throughout.
   interrupts copy and the final removal, promotion and admission callbacks.
   A matching unsubmitted reply requires one proven replay, unchanged
   assignments and no duplicate build, role change or election.
+- [x] **Bound replacement before launch:** [KinD](../../kuberic-kind-tests/README.md#logical-fm-recovery)
+  holds A.2's launch map or A.3's release write. Require two-voter
+  negotiation followed by fresh bootstrap and one copy on the same binding.
+- [x] **Partial peer connection:** [KinD](../../kuberic-kind-tests/README.md#logical-fm-recovery)
+  holds the second voter before peer acceptance for A.2 and A.3. Require
+  one connected voter before FM loss, both links before inventory and
+  one build on the original binding after recovery.
+- [x] **Interrupted replacement registration:** [KinD](../../kuberic-kind-tests/README.md#logical-fm-recovery)
+  holds A.2's NodeUp or A.3's empty ReplicaUp before acceptance. Require
+  two live peer links, fresh registration under the successor, one copy
+  and admission on the same binding.
+- [x] **Lost registration reply after commit:** [KinD](../../kuberic-kind-tests/README.md#logical-fm-recovery)
+  interrupts A.2 and A.3 after authority acceptance but before the ACK.
+  Require a verified unattached host, both voter confirmations, unchanged
+  binding and one build without rolling back the checkpoint.
+- [x] **Before first Add:** [KinD](../../kuberic-kind-tests/README.md#logical-fm-recovery)
+  interrupts both Primary histories with A.2 bootstrapped but empty. Require
+  one fresh copy, the original bound placement and one admission.
 - [x] **Drained build:** the Primary replays the same successful Add without another copy.
 - [x] **Interrupted activation:** the replacement completes its original callback
   before inventory. Both Primary histories require one replay, stable membership

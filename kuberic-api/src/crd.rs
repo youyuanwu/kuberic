@@ -165,6 +165,15 @@ pub struct PairIdentity {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PairRetirement {
+    /// The successor is bound, but neither its Node nor its peers may start the new link yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub launch_pending: bool,
+    /// Launch was released, but the FM has not authorized the final empty ReplicaUp reply.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub node_up_pending: bool,
+    /// The terminated voter and completed removal were rechecked before cleanup.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cleanup_started: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_id: Option<String>,
     pub node_id: String,
@@ -179,6 +188,9 @@ pub struct PairRetirement {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FailedReplacement {
+    /// Exact exit and native removal rechecked before deleting the failed pair.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cleanup_started: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub vacated: bool,
     pub binding: Binding,
@@ -439,6 +451,8 @@ pub struct NativePredecessor {
 pub struct NativeRepairIntent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_removed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_ready_endpoint: Option<String>,
     pub node_id: String,
     pub predecessor: NativePredecessor,
     pub successor: Option<NativeReplicaIdentity>,
@@ -501,6 +515,7 @@ impl NativeAuthority {
         });
         self.repair = projection.repair.as_ref().map(|repair| NativeRepairIntent {
             idle_removed: repair.idle_removed,
+            idle_ready_endpoint: repair.idle_ready_endpoint.clone(),
             node_id: repair.node_id.clone(),
             predecessor: NativePredecessor {
                 replica_id: repair.predecessor.identity.replica_id,
@@ -553,6 +568,24 @@ pub struct KubericSetStatus {
 }
 
 impl KubericSetStatus {
+    pub fn pending_node_up(&self) -> Option<&PairRetirement> {
+        self.pair_retirement
+            .as_deref()
+            .filter(|r| r.node_up_pending)
+    }
+
+    pub fn pending_launch(&self) -> Option<&PairRetirement> {
+        self.pair_retirement.as_deref().filter(|r| r.launch_pending)
+    }
+
+    pub fn cleanup_binding(&self) -> Option<&Binding> {
+        if let Some(failed) = &self.failed_replacement {
+            return failed.cleanup_started.then_some(&failed.binding);
+        }
+        let retired = self.pair_retirement.as_ref()?;
+        retired.cleanup_started.then_some(&retired.predecessor)
+    }
+
     pub fn vacated_binding(&self) -> Option<&Binding> {
         if let Some(failed) = &self.failed_replacement {
             return failed.vacated.then_some(&failed.binding);

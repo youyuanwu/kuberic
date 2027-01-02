@@ -19,16 +19,29 @@ replica identity alongside the Pod UID, ConfigMap UID, IP and control port.
 1. The process owner verifies physical exit for the bound UID. The loss
    status CAS retains `pairRetirement.predecessor` and the Node ID alongside
    the accepted transition. The local process backend keeps PIDs in memory.
-2. Exact two-survivor completion commits `removalEpoch`. Only then can the
-   operator delete the old Pod, release its cleanup finalizer and remove
+2. Exact two-survivor completion commits `removalEpoch`. For a deployed
+   repair, the operator rechecks the terminated container and supervisor
+   report and commits `pairRetirement.cleanupStarted` before deleting the
+   old Pod. It then releases the Pod's cleanup finalizer and removes
    its immutable ConfigMap. `vacated` records observation of both names
    absent. Neither normal receipt set credits the terminated pair.
 3. New resources carry the retired UID in the `operator.kuberic.io/replaces`
-   annotation. The operator commits the successor allocation and exact new
-   bindings before publishing a launch configuration. The local supervisor
-   relays the committed assignment to both survivors; deployed Nodes read
-   it directly from the named parent. The final three-member
-   completion clears the outstanding retirement.
+   annotation. The operator commits the successor identity in `repair.successor`,
+   then the exact new binding, before publishing a launch configuration.
+   Between those writes the old binding still identifies the removed voter.
+   A restart must preserve the reservation, not treat it as a built Idle.
+   The local supervisor relays the committed assignment to both survivors.
+   For deployed pairs the binding write sets `pairRetirement.launchPending`.
+   The new Node and both survivors wait for the operator to clear it after
+   checking the immutable launch map and the FM assignment. They read this
+   grant directly from the named parent. Launch release sets
+   `pairRetirement.nodeUpPending`. Only acceptance of the exact replacement's
+   final empty ReplicaUp clears it, before the FM may acknowledge that
+   inventory. A cleared checkpoint does not prove delivery. The
+   [attachment check](reconfiguration.md#final-replicaup-reply-lost-after-commit)
+   distinguishes a lost reply from an attached Node without another status
+   write. Neither checkpoint is evidence of copy or admission.
+   The final three-member completion clears the outstanding retirement.
 
 The deployed backend additionally checks the
 running and terminated container IDs and retains `pairRetirement.containerId`
@@ -46,11 +59,21 @@ If the [bound Idle fails before admission](reconfiguration.md#replacement-loss-d
 `failedReplacement` records its verified container exit without overwriting
 `pairRetirement`. Physical exit alone cannot authorize slot reuse.
 The original owner commits it together with `repair.idleRemoved: false`,
-excluding `admitRepair` for A.2. Native removal acceptance changes that
-field to `true` before cleanup can mark `failedReplacement.vacated`.
+excluding `admitRepair` for A.2. If it already accepted the Ready Idle,
+`repair.idleReadyEndpoint` freezes the endpoint for exact removal replay.
+Otherwise the request uses the original InBuild descriptor. Native removal
+acceptance changes `idleRemoved` to `true`. After rechecking A.2's exit,
+the operator commits `failedReplacement.cleanupStarted` before requesting
+deletion. Only observing both resources absent permits the separate
+`failedReplacement.vacated` commit.
 Only then can the FM allocate the next identity and bind new resource
-UIDs. A.1 and A.2 evidence stays until A.3 admission commits. This
-[protocol](failed-idle-retirement.md) does not support owner takeover.
+UIDs. A.1 and A.2 evidence stays until A.3 admission commits. The
+[retirement takeover](failed-idle-retirement.md#fm-restart-during-retirement)
+requires either an untouched Ready Idle and the retained A.2 Pod or the
+Primary's completed native removal. A deleting or missing Pod also requires
+committed exit, removal and cleanup intent. A missing Pod
+alone never proves cleanup. A.3's replica identity may already be reserved
+while the binding still describes A.2.
 
 ## Proposed durable state
 
