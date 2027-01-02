@@ -274,7 +274,7 @@ pub(super) fn prepare_replay(
                     crate::emit(
                         &mut std::io::stderr().lock(),
                         &serde_json::json!({
-                            "event": "idle_removal_replay_probe", "error": result.err(),
+                            "event": "idle_removal_replay_probe", "authorized": result.is_ok(), "error": result.err(),
                             "fm_instance": config.fm.identity.instance, "operation": held.operation,
                             "replica_id": idle.replica_id, "replica_instance": idle.replica_instance,
                             "epoch": state.body.unit.current.configuration, "retained": retained,

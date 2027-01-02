@@ -5,26 +5,29 @@
 **Configured runtime: `ControlledNode` is the sole dispatcher after attachment.**
 The [logical profile](fm-handover.md#connection-lifecycle) instead attaches
 `LogicalNode` at startup and uses its read-only control view.
-The current pin is `6e258b745d6f74857f53cac8fbafcf1a81bfda3f`
-([youyuanwu/fube#143](https://github.com/youyuanwu/fube/pull/143)). The
+The current pin is `fe112dc120389c852dcbf933dbca24f8adba6100`
+([youyuanwu/fube#145](https://github.com/youyuanwu/fube/pull/145)). The
 [downstream acceptance gate](#downstream-acceptance-gate) applies to both
 fixed Nodes and disposable pairs.
 
 ## What the new pin covers
 
-R12 adds [failed repair Idle retirement](failed-idle-retirement.md#fube-r12)
-to the existing [typed operations and logical FM routing](fm-handover.md#already-implemented-upstream).
-It does not require the persisted Node restart path from fube R11.
+R26 extends [failed repair Idle retirement](failed-idle-retirement.md#fube-r12)
+with [idempotent removal across FM handover](../../fube/docs/cluster/ExternalRaDispatch.md#r26-idempotent-removal-across-fm-handover).
+The original RAP result and a later request echo are distinct. Kuberic
+accepts the echo on retry; the [unsent-result probe](failed-idle-retirement.md#remaining-kuberic-boundary)
+checks the native grant separately from production recovery.
+Volatile pairs do not require the persisted Node restart path from fube R11.
 Existing sets cannot switch to `LogicalNode`. The configured
 profile retains the four methods introduced by
 [youyuanwu/fube#138](https://github.com/youyuanwu/fube/pull/138):
 
 | `ControlledNode` API | Kuberic use |
 |---|---|
-| [`local_status()`](../../fube/crates/libs/fube-node/src/control/controlled.rs#L453-L461) | Observe registration, runtime root, replacement history and pending commands. |
-| [`try_close_executor()`](../../fube/crates/libs/fube-node/src/control/controlled.rs#L516-L523) | Distinguish a pre-close refusal from a failure after shutdown starts. |
-| [`pending_fm_replies()`](../../fube/crates/libs/fube-node/src/control/controlled.rs#L216-L223) | Match the exact collected FM results without taking their payloads. |
-| [`fence_failure()`](../../fube/crates/libs/fube-node/src/control/controlled.rs#L495-L499) | Revoke local admission permanently, including queued host replacement. |
+| [`local_status()`](../../fube/crates/libs/fube-node/src/control/controlled.rs#L457-L465) | Observe registration, runtime root, replacement history and pending commands. |
+| [`try_close_executor()`](../../fube/crates/libs/fube-node/src/control/controlled.rs#L522-L529) | Distinguish a pre-close refusal from a failure after shutdown starts. |
+| [`pending_fm_replies()`](../../fube/crates/libs/fube-node/src/control/controlled.rs#L223-L230) | Match the exact collected FM results without taking their payloads. |
+| [`fence_failure()`](../../fube/crates/libs/fube-node/src/control/controlled.rs#L501-L505) | Revoke local admission permanently, including queued host replacement. |
 
 The lower-level RA features from [youyuanwu/fube#137](https://github.com/youyuanwu/fube/pull/137)
 remain separate from this live dispatch API:

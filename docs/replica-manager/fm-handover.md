@@ -3,8 +3,8 @@
 **KubericSets use logical FM routing.** Coordinate recovery across the surviving Pods without waiting for a
 terminated peer or persisting Reconfiguration Agent (RA) state on a Pod.
 
-**Status:** Kuberic pins `6e258b7` ([youyuanwu/fube#143](https://github.com/youyuanwu/fube/pull/143),
-R12), retaining the R10 [peer-exit contract](#r10-recovery-contract).
+**Status:** Kuberic pins `fe112dc` ([youyuanwu/fube#145](https://github.com/youyuanwu/fube/pull/145),
+R26), retaining the R10 [peer-exit contract](#r10-recovery-contract).
 Deployed Pods use the [logical owner](../../kuberic-node/src/logical.rs).
 FM takeover still requires the [restart flags](../../kuberic-operator/README.md#logical-fm-routing).
 Standalone Nodes use [`ControlledNode`](fube-node-api.md).
@@ -18,7 +18,7 @@ Standalone Nodes use [`ControlledNode`](fube-node-api.md).
 | [Exact replay][replay] can supersede one held successful build or final configuration result. | The host authorizes the held action on the candidate binding. The [core][supersede] requires the applied retry and its matching result. Reconnection, matching bytes or a write alone do not prove completion. |
 | [R10 replay after peer exit][exited] admits one fenced loss for a completed volatile 3/2 configuration. | Kuberic verifies physical exit and committed loss. An absent link alone is insufficient. |
 | [R10 process tests][cases] cover termination, recovery, replacement and another FM route loss. | The two embedded survivors use a test FM ledger. Kuberic separately exercises [real Pods and operator restart](../../kuberic-kind-tests/README.md#logical-fm-recovery). |
-| [R12 retires a failed repair Idle on a fresh Add](failed-idle-retirement.md#fube-r12). | The original FM must accept removal before reassignment. No takeover during retirement. |
+| [R26 distinguishes the first removal from a retry](../../fube/docs/cluster/ExternalRaDispatch.md#r26-idempotent-removal-across-fm-handover). | [Retirement takeover](failed-idle-retirement.md#fm-restart-during-retirement) still requires a drained route in production. The FM must accept removal before reassignment. |
 
 Keep these contracts. Do not add a second router, a host queue-discard
 operation or a persistent outbox. See [Kuberic integration](#kuberic-integration).
@@ -249,18 +249,18 @@ before proposing admission. Inventory alone is insufficient.
 
 [contract]: ../../fube/crates/libs/fube-node/src/control/wire/contract.rs
 [logical]: ../../fube/docs/cluster/ExternalRaDispatch.md#r9-logical-fm-transport
-[replay]: ../../fube/crates/libs/fube-node/src/control/controlled/logical/replay.rs#L13-L105
-[supersede]: ../../fube/crates/libs/fube-node/src/control/dispatch/core.rs#L153-L173
-[exited]: ../../fube/crates/libs/fube-node/src/control/controlled/logical/replay.rs#L46-L166
+[replay]: ../../fube/crates/libs/fube-node/src/control/controlled/logical/replay.rs#L55-L110
+[supersede]: ../../fube/crates/libs/fube-node/src/control/dispatch/core.rs#L153-L218
+[exited]: ../../fube/crates/libs/fube-node/src/control/controlled/logical/replay/evidence.rs#L166-L283
 [cases]: ../../fube/docs/cluster/ExternalRaDispatch.md#r10d-qualify-physical-loss
 [process]: ../../fube/crates/tools/fube-cluster/src/node/report_tests/controlled/logical/process.rs
-[replace]: ../../fube/crates/libs/fube-node/src/control/controlled/logical.rs#L473-L514
-[ra-replace]: ../../fube/crates/libs/fube-ra/src/peer.rs#L404-L457
-[start]: ../../fube/crates/libs/fube-node/src/control/controlled/logical.rs#L80-L88
-[inventory]: ../../fube/crates/libs/fube-node/src/control/controlled/logical.rs#L325-L337
-[admit]: ../../fube/crates/libs/fube-node/src/control/controlled/logical.rs#L258-L283
-[upload]: ../../fube/crates/libs/fube-node/src/control/controlled/logical.rs#L389-L411
-[dial]: ../../fube/crates/libs/fube-node/src/control/controlled/logical.rs#L129-L171
+[replace]: ../../fube/crates/libs/fube-node/src/control/controlled/logical.rs#L503-L544
+[ra-replace]: ../../fube/crates/libs/fube-ra/src/peer.rs#L428-L479
+[start]: ../../fube/crates/libs/fube-node/src/control/controlled/logical.rs#L86-L93
+[inventory]: ../../fube/crates/libs/fube-node/src/control/controlled/logical.rs#L346-L357
+[admit]: ../../fube/crates/libs/fube-node/src/control/controlled/logical.rs#L263-L300
+[upload]: ../../fube/crates/libs/fube-node/src/control/controlled/logical.rs#L416-L440
+[dial]: ../../fube/crates/libs/fube-node/src/control/controlled/logical.rs#L134-L176
 [sf-loss]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/fm/StateMachineTask.Test.cpp#L975-L993
 [sf-down]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/fm/RebuildContext.cpp#L252-L279
 [sf-lsn]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/ra/FailoverUnit.cpp#L3013-L3055

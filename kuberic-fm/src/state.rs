@@ -96,11 +96,22 @@ struct IdleLoss {
     target: Replica,
     started: Duration,
     termination: Option<PairTermination>,
+    retried: bool,
     removed: bool,
     reserved: Option<ReplicaIdentity>,
 }
 
 impl IdleLoss {
+    fn matches_reply(&self, unit: &FailoverUnit, reply: &RemoveReplicaReply) -> bool {
+        // The first RAP completion is Dropped. Once the Idle is absent,
+        // the RA echoes the exact retry descriptor instead.
+        matches_idle_removal(unit, &self.target, reply)
+            || (self.retried
+                && reply.error == 0
+                && &reply.unit == unit
+                && reply.replica == self.target)
+    }
+
     fn from_retirement(
         idle: &crate::IdleRetirement,
         unit: &FailoverUnit,
@@ -113,6 +124,7 @@ impl IdleLoss {
             target: idle.request(unit.clone(), service.clone())?.replica,
             started,
             termination: Some(idle.exit.clone()),
+            retried: false,
             removed,
             reserved: idle.reservation().cloned(),
         })
@@ -609,17 +621,14 @@ impl State {
         descriptions: Vec<Option<NodeDescription>>,
         node: usize,
         voters: ConfigurationReply,
+        completed: bool,
     ) -> Result<(Self, Delivery)> {
         let idle = recovery.retiring_idle().context("missing failed Idle")?;
         let mut restored = self.restore_nodes(recovery, descriptions)?;
         let service = &self.initial.service;
-        restored.idle_loss = Some(IdleLoss::from_retirement(
-            idle,
-            &voters.unit,
-            service,
-            self.now,
-            false,
-        )?);
+        let mut loss = IdleLoss::from_retirement(idle, &voters.unit, service, self.now, false)?;
+        loss.retried = completed;
+        restored.idle_loss = Some(loss);
         restored.configured = Some(voters);
         restored.disconnected[node] = true;
         restored.repair = Some(Repair {
@@ -1326,6 +1335,12 @@ impl State {
             .sent
             .is_none_or(|sent| now - sent >= Duration::from_millis(self.config.retry_interval_ms))
         {
+            if pending.operation == Operation::RemoveIdle && pending.sent.is_some() {
+                self.idle_loss
+                    .as_mut()
+                    .context("missing failed Idle")?
+                    .retried = true;
+            }
             pending.sent = Some(now);
             return Ok(vec![pending.outbound.clone()]);
         }
@@ -2626,6 +2641,18 @@ impl State {
         if self.completion_seen(evidence) {
             return Ok(None);
         }
+        if let (Some(loss), Report::RemoveReplicaReply(reply)) = (&self.idle_loss, report) {
+            // The other successful reply shape may arrive after A.3 starts.
+            if loss.removed
+                && node == self.primary
+                && loss.matches_reply(
+                    &self.configured.as_ref().context("missing survivors")?.unit,
+                    reply,
+                )
+            {
+                return Ok(None);
+            }
+        }
         if let (Some(loss), Report::AddReplicaReply(reply)) = (&self.idle_loss, report) {
             if node == self.primary
                 && reply.unit == self.configured.as_ref().context("missing survivors")?.unit
@@ -2649,8 +2676,8 @@ impl State {
                 let loss = self.retiring_idle().context("missing failed Idle")?;
                 let voters = self.configured.as_ref().context("missing survivors")?;
                 ensure!(
-                    node == self.primary && matches_idle_removal(&voters.unit, &loss.target, reply),
-                    "removal did not drop the exact opened repair Idle"
+                    node == self.primary && loss.matches_reply(&voters.unit, reply),
+                    "removal did not confirm the exact repair Idle"
                 );
                 LifecycleCompletion::RemoveIdle
             }
@@ -3309,6 +3336,7 @@ impl State {
                 .clone(),
             started: self.now,
             termination: None,
+            retried: false,
             removed: false,
         });
         self.pending = None;

@@ -1169,29 +1169,29 @@ impl Cluster {
                 "-c",
                 "node",
             ])?;
-            let refusal = logs
+            let probe = logs
                 .lines()
                 .filter_map(|line| serde_json::from_str::<Value>(line).ok())
                 .find(|entry| {
                     entry["event"] == "idle_removal_replay_probe" && entry["fm_instance"] == 2
                 })
-                .context("missing native replay refusal")?;
+                .context("missing native replay probe")?;
             let idle = &cohort.bindings[1 - primary].pair.replica;
             ensure!(
-                refusal["error"] == "expected one committed successful RAP result"
-                    && refusal["retained"] == true
-                    && refusal["replica_id"] == idle.replica_id
-                    && refusal["replica_instance"] == idle.replica_instance
-                    && refusal["epoch"] == status["replica_epoch"]["configuration"]
+                probe["authorized"] == true
+                    && probe["retained"] == true
+                    && probe["replica_id"] == idle.replica_id
+                    && probe["replica_instance"] == idle.replica_instance
+                    && probe["epoch"] == status["replica_epoch"]["configuration"]
                     && status["generations"]["send"] == 2
                     && status["generations"]["receive"] == 2
                     && status["control_pending"]["fm_replies"] == 1
                     && status["control_pending"]["uncertain"] == 0
                     && status["control_pending"]["in_flight"] == false
                     && status["logical_replays"] == 0,
-                "unexpected removal replay: {refusal}; {status}"
+                "unexpected removal replay: {probe}; {status}"
             );
-            eprintln!("{refusal}");
+            eprintln!("{probe}");
             return Ok(());
         }
         let completed = events

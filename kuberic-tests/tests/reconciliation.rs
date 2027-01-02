@@ -674,11 +674,28 @@ fn failed_idle_requires_exit_and_exact_primary_removal_before_one_new_assignment
                     )
                     .is_err());
             }
+            let mut echo = reply.clone();
+            echo.replica = request.replica.clone();
+            let echoed = remove_replica_reply_message(&echo, Owner::Fm).unwrap();
+            assert!(state.propose_observation(build.node, &echoed).is_err());
             let now = Duration::from_millis(config.retry_interval_ms);
             let retry = state.reconcile(now).unwrap().pop().unwrap();
             assert_eq!(remove, retry);
+            assert!(state.propose_observation(build.node, &result).is_ok());
+            echo.replica.instance += 1;
+            assert!(state
+                .propose_observation(
+                    build.node,
+                    &remove_replica_reply_message(&echo, Owner::Fm).unwrap()
+                )
+                .is_err());
             let accepted = state
-                .propose_native_observation(3, build.node, &result, now)
+                .propose_native_observation(
+                    3,
+                    build.node,
+                    if victim == 0 { &echoed } else { &result },
+                    now,
+                )
                 .unwrap();
             assert_eq!(
                 accepted.before().repair.as_ref().unwrap().idle_removed,
@@ -766,6 +783,7 @@ fn failed_idle_requires_exit_and_exact_primary_removal_before_one_new_assignment
                 assert!(changed.validate(&config).is_err(), "fault {fault}");
             }
             state.observe(build.node, &result).unwrap();
+            state.observe(build.node, &echoed).unwrap();
             state.observe(build.node, &add).unwrap();
             assert!(state.clone().disconnected(victim).is_err());
             assert!(state.propose_admission().unwrap().is_none());

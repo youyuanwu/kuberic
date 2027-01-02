@@ -2,9 +2,9 @@
 
 **Automatic for KubericSets under the original live operator.** See
 [logical FM routing](../../kuberic-operator/README.md#logical-fm-routing).
-The original Kuberic proposal called this work R11. Upstream used R11 for
-persisted Node restart and delivered the volatile RA change in
-[youyuanwu/fube#143](https://github.com/youyuanwu/fube/pull/143) (`6e258b7`).
+Kuberic pins [fube R26](#fube-r26) for idempotent removal retries.
+[FM restart during retirement](#fm-restart-during-retirement) is opt-in
+and still requires a drained original FM route.
 
 After voter A.1 exits, B and C complete removal or failover at epoch E.
 B is the Primary. A.2 starts empty on the same Node ID and dies during
@@ -36,7 +36,9 @@ SF implementation details.
    can set `IsPendingRemove` while the reconfiguration Primary is available,
    then clear the nonmember's roles. A [failed Add reply][add-failure] can
    also create this obligation. [PendingTask][pending] sends `RemoveReplica`
-   to the Primary. `DeleteReplica` targets the destination independently.
+   to the Primary. The FM [regenerates the request][send-remove] from
+   the [current replica record][descriptor] while removal is pending.
+   `DeleteReplica` targets the destination independently.
    Neither deletion nor observing process exit completes the other operation.
 2. **Cancellation is not removal.** [RA][remove] can reply locally for an
    unknown, InCreate or already-down remote. For a known up Idle it enters
@@ -152,11 +154,40 @@ It does not grant Kuberic permission to rebind on EOF, a local write or a
 queued reply. FM restart, partitions and further replacement failures are
 outside this recovery path.
 
-## Kuberic follow-up after upstream qualification
+## Fube R26
 
-This section and the restart procedure below describe the **current R12
-integration**. Its requirement for a Dropped reply on duplicate removal
-changes under the [SF-compatible proposal](#proposed-upstream-change).
+[youyuanwu/fube#144](https://github.com/youyuanwu/fube/pull/144) added
+recovery during repair Idle retirement. [youyuanwu/fube#145](https://github.com/youyuanwu/fube/pull/145)
+(`fe112dc`) aligned retries with Service Fabric. The same removal can
+produce two different successful `RemoveReplicaReply` bodies:
+
+| Operation | Reply for A.2 |
+|---|---|
+| Original RAP completion | Dropped, with the replication endpoint from Open |
+| FM retry after removal | The incoming replica description, including Ready with its endpoint or InBuild with no endpoint |
+
+The [RA][removal] keeps the original completion as evidence, not as
+the response to the retry. It acknowledges an absent Idle without a
+second application removal. An echo alone does not prove RAP completion.
+
+For an unsent removal result, the [logical owner][replay] requires the
+exact closed A.2 binding, the two surviving voters and the original
+successful removal. A.1's voter-loss proof is not interchangeable with
+A.2's exit. The [dispatch core][supersede-reply] checks each reply against
+its own operation, the same replica lifetime and the applied retry.
+Only activation can retire the verified queue prefix and expose the fresh
+reply for [dispatch][eligibility]. Add and reconfiguration retries still
+require identical results. [Peer replacement][logical] stays blocked
+while the removal reply is pending. A local write is not FM acceptance.
+
+## Kuberic integration
+
+The [FM matcher](../../kuberic-fm/src/state.rs#L105) accepts an exact
+request echo only on retry. It also accepts a delayed original Dropped
+result. Once removal commits, neither form can complete A.3's build.
+The [Primary's completion check](../../kuberic-node/src/handover.rs#L94)
+separately verifies the original request, ordered FM and RAP operations
+and the endpoint from Open. Neither the wire format nor Pod storage changes.
 
 The operator freezes version 3 of the parent authority at allocation. It does
 not adopt an existing `Blocked` set. [Blocking invalidates the FM][block].
@@ -175,7 +206,8 @@ without invalidating the survivor sessions. Disabled routing is not a writer fen
   Remove at E using the original InBuild descriptor if FM did not accept
   the build, otherwise the accepted Ready descriptor and endpoint. Require
   success from the exact Primary and generation for the right unit and A.2
-  incarnation, with Dropped state and matching known endpoint. Do not require
+  incarnation. The first RAP result is Dropped with the opened endpoint.
+  A retry can instead echo the exact frozen request. Do not require
   a reply from A.2. Do not rebind on queued, in-flight or uncertain delivery.
 - Only after both proofs may cleanup start. Recheck the failed Pod and
   commit `failedReplacement.cleanupStarted` before requesting its deletion.
@@ -215,9 +247,10 @@ does not let the successor skip replay.
    and A.2 as a Ready Idle only in B's inventory. It is not a third voter.
 3. Send the frozen InBuild or Ready request at B. This is a first dispatch
    or an exact duplicate, never a retry of a pending or failed RAP call.
-   Match the Dropped reply against the Ready endpoint if reported, even
-   if the old FM had not accepted the Add reply. Validate the new
-   generation's reply through the normal Idle removal completion checks.
+   For first dispatch, match the Dropped reply against the Ready endpoint
+   even if the old FM had not accepted the Add reply. For a completed
+   removal, verify the Primary's original FM and RAP operations and
+   opened endpoint separately from the new generation's request echo.
    Commit `idleRemoved: true` and return to `Restoring` before releasing
    A.2 or resuming interrupted cleanup. Commit vacancy only after both
    names are absent. No voter removal or second election is involved.
@@ -229,122 +262,33 @@ the repair record through replay and require the same allocation when
 binding the staged resources. Never roll the record back to A.2 or issue
 A.4. The launch configuration still waits for the binding commit.
 
-### Remaining fube boundary
+### Remaining Kuberic boundary
 
-The [KinD refusal probe](../../kuberic-kind-tests/README.md#unsent-removal-reply-negative-probe)
-reproduced this on `6e258b745d6f74857f53cac8fbafcf1a81bfda3f`. Kill A.2
-after its build, hold the application's removal callback for replica 31,
-and kill the original operator. Release the callback only after the
-Primary observes its FM route disconnected at generation 1. This leaves
-a successful local removal and one unsubmitted `RemoveReplicaReply`.
+**Replay authorization is not replay completion.** The [KinD grant
+probe](../../kuberic-kind-tests/README.md#unsent-removal-reply-grant-probe)
+kills A.2 after build and holds the application's removal callback for
+replica 31 until the Primary observes the generation-one FM disconnect.
+This leaves one successful, unsubmitted `RemoveReplicaReply`. After
+inventory upload, the `kind-faults` Node calls
+`authorize_replay_after_peer_exit` with the closed A.2 binding and that
+action.
 
-| Primary | Original FM removal descriptor | Voter configuration epoch | Native grant at generation 2 |
-|---|---|---|---|
-| Original | InBuild, Add result not accepted | `0x1_0000_0003` | Refused, same action retained |
-| Promoted | Ready, Add result accepted | `0x2_0000_0003` | Refused, same action retained |
+| Primary | Frozen request | Voter configuration epoch | R12 grant | R26 grant |
+|---|---|---|---|---|
+| Original | InBuild, Add result not accepted | `0x1_0000_0003` | Refused | Authorized, action retained |
+| Promoted | Ready, Add result accepted | `0x2_0000_0003` | Refused | Authorized, action retained |
 
-After the inventory upload, the explicitly armed `kind-faults` Node
-called `authorize_replay_after_peer_exit` with the closed A.2 binding and
-the sole queued action. Both calls returned `expected one committed
-successful RAP result`. The Node withheld its consumption confirmation;
-the FM reported that missing confirmation and the parent blocked with
-`idleRemoved: false`. The two voters, epoch and A.2 binding stayed fixed.
-No A.3 was reserved. Normal builds refuse the queued reply without probing
-the grant. In contrast, a [lost status write after delivery](../../kuberic-kind-tests/README.md#restart-during-idle-retirement)
-leaves the original route drained and can recover.
+R12 returned `expected one committed successful RAP result`. With R26,
+both [probe journeys](../../kuberic-kind-tests/tests/idle_removal.rs)
+report `authorized: true` and `retained: true` in generation 2. The
+[host](../../kuberic-node/src/logical.rs#L239-L285) still stops before
+submitting the retry. Production builds do not request this grant.
+Routing stays disabled, `idleRemoved` stays false, and neither voter
+changes. Kuberic does not reserve A.3.
 
-An in-flight removal must settle before [inventory readiness](../../fube/crates/libs/fube-node/src/control/controlled/bindings.rs#L333).
-If its successful reply remains queued after disconnect, R12 cannot
-supersede it. [Logical replay](../../fube/crates/libs/fube-node/src/control/controlled/logical/replay.rs)
-only allows a configuration result after peer exit, and the
-[exact retry check](../../fube/crates/libs/fube-node/src/control/controlled/incoming.rs#L162)
-does not match `RemoveReplica`.
-
-The [Node](../../fube/crates/libs/fube-node/src/local.rs#L2937) records
-applied FM commands and RAP completions for builds and reconfigurations,
-not removals. The [supersession check](../../fube/crates/libs/fube-node/src/control/dispatch/core.rs#L153)
-needs both identities. A matching RA snapshot cannot supply them. Do not
-discard a queued result in Kuberic or retry uncertain delivery.
-
-### Proposed upstream change
-
-**Fube should follow SF's idempotent removal semantics, not reproduce
-the first reply.** Keep the wire format. Change R12's [duplicate
-handling][removal] for ordinary retries as well as FM handover.
-
-#### Native removal
-
-The FM [regenerates RemoveReplica][send-remove] from the [current replica
-record][descriptor] while removal is pending. A new FM generation does
-not change the partition epoch or make the Idle a voter.
-
-| Primary RA view of the target | Expected behavior |
-|---|---|
-| Known, up, opened Idle | Enter InDrop and ask RAP to remove it. On success, remove it from the replica store and reply with RAP's remote description (Dropped). |
-| Build cancellation or failed removal | Do not report success. Leave removal pending for the FM to retry. RAP treats an already absent replicator entry as success. |
-| Unknown, including after successful removal | Reply successfully with the incoming replica description. Do not call RAP again or recreate the Idle. |
-| InCreate or already down | Clean up locally and echo the incoming replica description on success. |
-| Newer incarnation already present | Ignore the stale request. Never remove the newer replica. |
-
-Apply the normal authority, epoch and incarnation checks first. Keep
-RAP tombstones and any volatile completion evidence separate from live
-membership. A retained R12 removal record must not cause the RA to send
-the old Dropped description for an absent Idle. After [stale checks][stale],
-the FM [clears pending removal][ack] on success for the matching Node ID
-and replica instance. It must not require a Dropped state, nonempty
-endpoint or equality with a previous reply.
-Destination deletion and removal of a configured voter remain separate.
-
-#### Fube logical handover
-
-These are local delivery safeguards, not additional SF wire rules:
-
-1. Admit one **unsubmitted** successful `RemoveReplicaReply` only through
-   `authorize_replay_after_peer_exit`. Require the closed A.2 binding,
-   the same Primary and two Ready voters at E, a live link to the other
-   voter, and no unrelated work or uncertain delivery. Neither ordinary
-   `authorize_replay` nor configured negotiation with `held = None`
-   gains this permission. A.1's voter-loss proof cannot stand in for A.2.
-2. Record the original successful RAP removal operation and the applied
-   successor `RemoveReplica` command and operation separately. Match the
-   held effect to the completed removal of the opened A.2. An absent-Idle
-   echo alone does not prove that completion. Recheck the successor FM
-   binding and generation, peer bindings and membership before admitting
-   the retry and again before activation.
-3. For removal only, replace [whole-effect equality][supersede-reply]
-   with a typed check of both successful `RemoveReplicaReply` effects
-   against their respective operations. Require the same partition, E,
-   service, Node instance and replica ID/instance in the requests. The
-   original result must match RAP; the fresh result must echo the admitted
-   retry's replica description. For example, Dropped with the Open endpoint
-   followed by InBuild with an empty endpoint is valid. Check [send
-   eligibility][eligibility] against the fresh result too. Preserve the
-   existing action, ordering and two-result checks, and exact equality for
-   Add and reconfiguration. On mismatch retire neither result.
-4. Supersede only the unsent head; send only the fresh reply on the new
-   route. Make [peer replacement][logical] return `Busy` while the
-   removal reply is queued or in flight. Uncertain delivery fences the
-   route. A successful local write is not FM acceptance.
-
-#### Kuberic integration
-
-Kuberic still freezes its own Ready or InBuild request and verifies
-physical exit, the two voter inventories and the unchanged repair intent.
-Use [A.2's exit](../../kuberic-fm/src/recovery.rs#L277) for the held
-reply grant. An already drained route needs no supersession. In both
-cases the successor must accept the fresh reply for the outstanding
-removal before committing `idleRemoved: true`.
-
-Update the [FM matcher](../../kuberic-fm/src/state.rs#L34) to distinguish
-the first RAP result from a successful echo of Kuberic's frozen request.
-Keep the [Primary's completion check](../../kuberic-node/src/handover.rs#L94)
-separate from that wire check: require the original successful removal
-before authorizing replay of a held reply. Verify the opened
-Idle's endpoint against the Primary's retained Open and removal evidence,
-not an endpoint invented for an InBuild echo. Never use an echo, EOF or
-local completion alone as authority to reuse the slot. Only the parent
-commit and verified cleanup permit allocation of A.3. No Kubernetes types,
-durable RA state or persistent reply queue are needed in fube.
+In contrast, a [lost status write after delivery](../../kuberic-kind-tests/README.md#restart-during-idle-retirement)
+leaves the original route drained. The successor can retry, validate the
+echo and commit removal before cleanup and reassignment.
 
 ## Acceptance gates
 
@@ -381,12 +325,13 @@ durable RA state or persistent reply queue are needed in fube.
 [ra-tests]: ../../fube/crates/libs/fube-ra/tests/entity/repair_idle.rs
 [process-cuts]: ../../fube/crates/tools/fube-cluster/src/node/report_tests/controlled/logical/process/retirement.rs
 [executor]: ../../fube/crates/libs/fube-ra/src/peer.rs#L406-L458
-[logical]: ../../fube/crates/libs/fube-node/src/control/controlled/logical.rs#L473-L514
-[supersede-reply]: ../../fube/crates/libs/fube-node/src/control/dispatch/core.rs#L153-L173
+[logical]: ../../fube/crates/libs/fube-node/src/control/controlled/logical.rs#L503-L544
+[replay]: ../../fube/crates/libs/fube-node/src/control/controlled/logical/replay.rs#L96-L110
+[supersede-reply]: ../../fube/crates/libs/fube-node/src/control/dispatch/core.rs#L153-L218
 [eligibility]: ../../fube/crates/libs/fube-node/src/control/dispatch/eligibility.rs#L315-L346
 [wire]: ../../fube/crates/libs/fube-node/src/control/wire/contract.rs#L119-L167
 [runtime]: ../../fube/crates/libs/fube-runtime/src/remote_replicas.rs#L149-L253
-[removal]: ../../fube/crates/libs/fube-ra/src/peer.rs#L1452-L1632
+[removal]: ../../fube/crates/libs/fube-ra/src/peer.rs#L1527-L1741
 [late]: ../../fube/crates/libs/fube-ra/src/peer.rs#L1304-L1319
 [same-peer]: ../../fube/crates/libs/fube-ra/tests/entity.rs#L15320-L15418
 [sqlite]: ../../fube/crates/tools/fube-cluster/src/tests/restart.rs#L1681-L1970

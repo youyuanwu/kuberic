@@ -148,13 +148,17 @@ The Kubernetes journeys use disposable pairs and logical routing throughout.
 - [x] **FM restart before Idle removal:** [KinD](../../kuberic-kind-tests/README.md#restart-during-idle-retirement)
   holds dispatch after the retirement commit. Require the original Ready
   build, no previous removal and a successful successor-generation reply.
-- [ ] **Unsent Idle removal reply:** [negative KinD probe](../../kuberic-kind-tests/README.md#unsent-removal-reply-negative-probe)
-  on fube `6e258b7`. Disconnect during the application removal callback,
-  then finish it on the surviving Primary. R12 refuses the held result.
-  After the [native replay extension](failed-idle-retirement.md#proposed-upstream-change),
-  require the successor's retry to receive a successful echo of its Ready
-  or InBuild descriptor without a second application removal. Commit the
-  matching removal before cleanup and A.3 allocation.
+- [x] **R26 removal replies:** [FM reconciliation](../../kuberic-tests/tests/reconciliation.rs)
+  rejects an echo before retry and a changed replica instance. After retry,
+  accept the Dropped result or the exact request echo. Late replies for
+  A.2 must not complete A.3's build.
+- [x] **Native grant for an unsent removal:** the [KinD probe](../../kuberic-kind-tests/README.md#unsent-removal-reply-grant-probe)
+  finishes the application callback after disconnect. Under both Primary
+  histories, R26 grants replay and retains the action. The probe stops
+  before dispatch and verifies that Kuberic blocks reassignment.
+- [ ] **Production replay of an unsent removal:** require the successor's
+  retry to receive a successful echo without a second application removal.
+  Commit removal before cleanup, A.3 allocation, admission and promotion.
 - [x] **FM restart during Idle retirement:** [KinD](../../kuberic-kind-tests/README.md#restart-during-idle-retirement)
   interrupts the removal status write or holds cleanup of the failed Pod.
   Require exact successful native removal replay, unchanged voters and
