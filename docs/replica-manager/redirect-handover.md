@@ -47,24 +47,43 @@ There are two independent guards:
 
 ## Service Fabric semantics
 
-The historical Service Fabric source distinguishes three outcomes:
+**Validation against [the historical SF source][sf-source]:** the two
+election rounds and the need for a [successful final reply][sf-commit]
+match. R26 and Kuberic do not
+match every message field or retry rule. This is a source comparison,
+not an interoperability result or a claim about current SF binaries.
 
 1. [Phase 1][sf-quorum] checks previous and current configurations. If
    another replica wins, the [RA sends `ChangeConfiguration`][sf-finish]
    instead of starting local catch-up. It [restores previous roles and
-   clears LSNs][sf-revert] without undoing the attempted epoch.
+   clears LSNs][sf-revert] without undoing the attempted epoch. SF
+   [ends the round][sf-end] with [stage `None` and a retained result][sf-reset].
+   Fube's `SwapStage::ChangeConfiguration` represents that result, not
+   ongoing catch-up.
 2. The [recommendation][sf-selected] exposes progress only for the
    selected replica. On the live-candidate path the [FM changes Primary,
    advances the epoch and schedules `DoReconfiguration`][sf-fm]. The new
-   candidate must perform its own `GetLSN`. The FM must not rank raw
-   LSNs from different histories or transfer B's quorum result to C.
+   candidate must perform its own `GetLSN`. The RA, not the recovering
+   FM, applies [deactivation history and catch-up eligibility][sf-history].
 3. A [same-epoch retry][sf-retry] at B returns the recommendation, not
    `DoReconfigurationReply`. Although FM emits `ChangeConfigurationReply`,
    the RA [marks it deprecated][sf-deprecated] and [rejects it][sf-reject].
    Do not invent an acknowledgement gate or use it to retire queued work.
 
-The following two-survivor barrier and one-redirect limit are Kuberic
-policy, not requirements of every SF FM restart.
+### Compatibility requirements
+
+| Boundary | SF evidence and consequence for R27 |
+|---|---|
+| Recommendation | SF sends [current roles with previous role `None`][sf-roles], as the [native retry test][sf-repeat-test] shows. R26 [clones the attempted configuration][recommend] and Kuberic [checks the original roles][decision]. Validate the report against the correct projection; reconstruct previous roles from the frozen E1 intent, never from the recommendation. |
+| Redirected request | SF [keeps LSNs on the live redirect][sf-fm], [advances only the current epoch][sf-epoch] and [copies the replica descriptions into the request][sf-body]. Preserve C's selected range. It is input, not a quorum certificate: the RA [accepts supplied progress][sf-input] and [issues fresh local and peer queries][sf-round]. Kuberic currently [clears all ranges][clear-test]. Live dispatch and recovery must agree on the encoding. |
+| Retry ownership | SF [regenerates pending `DoReconfiguration` at the FM][sf-pending]. Its [RA resend path][sf-resend] does not periodically send a finished recommendation. Distinguish B receiving a repeated E1 request from the FM receiving a delayed E1 report after it has moved to E2. The latter is [stale][sf-stale], not another decision. Kuberic currently [replies to an exact retained duplicate][duplicate-test]. |
+| Upload and completion | SF [omits LSNs from LFUM][sf-lfum]. It also [completes the round before replying][sf-finish-reply], [clearing progress][sf-clear] from the [reply descriptors][sf-reply]. Kuberic currently [requires progress on replay][progress-check]. Validate election samples separately from the final wire reply; never substitute E1 samples for E2. |
+
+The two-survivor barrier, retained query evidence, one-redirect limit and
+physical exit proof are Kuberic policy. In particular, SF [installs the
+query epoch and clears the sender after replying][sf-query]; it need not
+retain a copy of C's reply for a future FM. The [generation ACK][sf-ack]
+advances the send generation, not the partition epoch or Primary role.
 
 ## Requested fube contract
 
@@ -84,11 +103,12 @@ B's attempt, **not** the partition reconfiguration. Do not merely add
    receipt, peer, delivery and generation checks. Recheck the evidence at upload
    and activation; an expired grant or changed snapshot invalidates the
    attempt. Do not mutate RA state to obtain a stable-looking inventory.
-3. Handle the [local retry timer][timer] explicitly. `ChangeConfiguration`
-   [remains retryable][retry]; a drained observation at disconnect does
-   not guarantee an empty queue at activation. During handover, defer
-   regeneration of this recommendation rather than dropping an effect.
-   Preserve ordinary same-epoch retries. An already queued, in-flight or
+3. Separate [automatic timer work][timer] from [explicit retry][retry-test].
+   R26 [schedules a retry][retry] even after B's round ends. For this
+   failover outcome, do not generate unsolicited recommendations on timer
+   ticks, including after activation. Preserve the initial send and
+   regenerate the saved report on an exact, still-current E1 request
+   without starting another election. An already queued, in-flight or
    uncertain report is outside this exception and must not be discarded,
    retargeted or treated as delivered. Do not pause unrelated peer work.
 4. After activation the selected candidate can receive the higher-epoch
@@ -115,28 +135,39 @@ B's attempt, **not** the partition reconfiguration. Do not merely add
    roster. Neither is a live-Primary report. Require both original
    survivors and reject any other disagreement. If E2 has already
    started, use the existing interrupted-swap path, never this shortcut.
-4. After both upload confirmations, restore the [accepted decision][decision]
-   including B's duplicate-report history. Revalidate the parent before
-   dispatching E2 to C through the ordinary proposal barrier. Reuse E0
-   as previous configuration, A's dropped descriptor and the original
-   survivor endpoints. Clear request LSNs as on live dispatch. A duplicate
-   E1 report must not allocate E3 or reset E2's retry budget.
-5. Only C's successful native result with both voters, progress and
-   endpoint permits the two-voter commit at E2. Then resume normal cleanup,
-   copy and separate admission at `0x3_0000_0005`. On conflicting evidence,
-   timeout or another loss, block without inventing a winner.
+4. After both upload confirmations, restore the [accepted decision][decision].
+   Fence stale E1 traffic before processing a candidate change. Revalidate
+   the parent before dispatching E2 to C through the ordinary proposal
+   barrier. Keep E0 as the previous configuration, A's dropped descriptor
+   and the original survivor endpoints. Use the same selected range as the SF-aligned
+   live request. Ignore a late E1 report without sending another ACK,
+   allocating E3 or resetting E2's retry budget.
+5. Require C's successful E2 result with the two exact voters and new
+   endpoint before committing membership. Verify progress from the
+   retained E2 exchange; do not require initialized LSNs in the reply.
+   Then resume normal cleanup, copy and separate admission at
+   `0x3_0000_0005`. On conflicting evidence, timeout or another loss,
+   block without inventing a winner.
 
 ## Acceptance gates
 
 - **Fube first:** extend the [logical process fixture][process] with both
   survivor arrival orders. Cross a retry interval during disconnection
   and negotiation. Prove unchanged E1 evidence, one correlated inventory
-  per survivor, no forced ACK, and one fresh E2 election at C. Count
-  election rounds, not retransmitted packets.
+  per survivor, no unsolicited recommendation, and one fresh E2 election
+  at C. Retry E1 at B before E2 and require the original recommendation
+  without a new election. Count election rounds, not retransmitted packets.
 - **Refusal cases:** stale generation, changed binding, missing or
   mismatched progress, unresolved delivery, a held report and an active
   nonterminal swap must not gain this permission. Preserve existing
   duplicate, ordinary rebind and completed-swap behavior.
+- **Wire compatibility:** exercise an SF-shaped report with no previous
+  roles, C's range in E2, a stale E1 report after E2, and a successful
+  final reply with invalid LSNs. Update live and recovered dispatch,
+  replay validation and their fixtures together. For an already completed
+  E2, verify the original request against C's retained swap intent: LFUM
+  cannot reconstruct the selected range. Do not weaken checks for wrong
+  source, incarnation, epoch, membership or absent E2 evidence.
 - **Kuberic after a reviewed pin:** reject mixed votes, a changed exit
   or candidate, and an uncommitted redirect. Repeat the KinD probe with
   no release to the old operator. Require no second E1 election, one
@@ -154,6 +185,31 @@ B's attempt, **not** the partition reconfiguration. Do not merely add
 [barrier]: ../../kuberic-fm/src/readiness.rs
 [decision]: ../../kuberic-fm/src/state.rs#L2047-L2227
 [process]: ../../fube/crates/tools/fube-cluster/src/node/report_tests/controlled/logical/process.rs
+[recommend]: ../../fube/crates/libs/fube-ra/src/swap.rs#L1502-L1534
+[retry-test]: ../../fube/crates/libs/fube-ra/tests/entity.rs#L8620-L8654
+[clear-test]: ../../kuberic-tests/tests/reconciliation.rs#L2084-L2110
+[duplicate-test]: ../../kuberic-tests/tests/wire.rs#L750-L762
+[progress-check]: ../../kuberic-fm/src/state.rs#L820-L834
+[sf-source]: https://github.com/microsoft/service-fabric/tree/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover
+[sf-commit]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/fm/FailoverUnitMessageProcessor.cpp#L413-L518
+[sf-end]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/ra/ReconfigurationState.cpp#L206-L215
+[sf-reset]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/ra/ReconfigurationState.cpp#L58-L64
+[sf-history]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/ra/FailoverUnit.cpp#L2094-L2158
+[sf-roles]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/ra/Replica.cpp#L183-L186
+[sf-repeat-test]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/ra/Test.StateMachine.DoReconfiguration.cpp#L221-L235
+[sf-epoch]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/fm/FailoverUnit.cpp#L878-L896
+[sf-body]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/fm/FailoverUnit.cpp#L1524-L1548
+[sf-input]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/ra/FailoverUnit.cpp#L1890-L1927
+[sf-round]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/ra/FailoverUnit.cpp#L2204-L2239
+[sf-pending]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/fm/PendingTask.cpp#L131-L137
+[sf-resend]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/ra/FailoverUnit.cpp#L3667-L3754
+[sf-stale]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/fm/FailoverUnitMessageTask.cpp#L195-L212
+[sf-lfum]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/ra/Replica.cpp#L217-L231
+[sf-finish-reply]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/ra/FailoverUnit.cpp#L3263-L3272
+[sf-clear]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/ra/FailoverUnit.cpp#L3376-L3425
+[sf-reply]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/ra/FailoverUnit.cpp#L3487-L3495
+[sf-query]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/ra/FailoverUnit.cpp#L624-L703
+[sf-ack]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/ra/GenerationStateManager.cpp#L315-L330
 [sf-quorum]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/ra/FailoverUnit.cpp#L3013-L3055
 [sf-finish]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/ra/FailoverUnit.cpp#L2902-L2923
 [sf-revert]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/ra/FailoverUnit.cpp#L3543-L3575
